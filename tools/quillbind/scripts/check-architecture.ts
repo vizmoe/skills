@@ -63,12 +63,6 @@ export const LEGACY_LARGE_FILE_CEILINGS: Readonly<Record<string, number>> = {
   "tools/quillbind/packages/core/src/pdf-shard.ts": 2333,
   "tools/quillbind/packages/core/src/pdf-epub.ts": 1845,
   "tools/quillbind/packages/core/src/pdf-repair.ts": 1357,
-  // Tranche 4 (#182): Kindle, Catalog, Bibliography decomposition
-  "tools/quillbind/packages/core/src/bibliography-file.ts": 1556,
-  "tools/quillbind/packages/core/src/kindle.ts": 1543,
-  "tools/quillbind/packages/core/src/catalog-parse.ts": 1215,
-  "tools/quillbind/packages/core/src/bibliography-normalize.ts": 1112,
-  "tools/quillbind/packages/core/src/catalog.ts": 886,
   // Tranche 5 (#183): Bilingual, skill-evals, delivery-audit decomposition (+59L from #186 originalDisposition audit; retired in #183)
   "skills/quillbind/scripts/delivery-audit.ts": 1670,
   "tools/quillbind/packages/core/src/bilingual-shard.ts": 1187,

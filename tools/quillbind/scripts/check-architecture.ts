@@ -58,8 +58,6 @@ export const FOUNDATION_CORE_MODULES: ReadonlySet<string> = new Set([
  * Entries must be removed once refactored <= DEFAULT_MAX_FILE_LINES (parent #178).
  */
 export const LEGACY_LARGE_FILE_CEILINGS: Readonly<Record<string, number>> = {
-  // Tranche 2 (#180): CLI modularization
-  "tools/quillbind/packages/cli/src/index.ts": 1178,
   // Tranche 3 (#181): PDF stack decomposition
   "tools/quillbind/packages/core/src/pdf-binary.ts": 3042,
   "tools/quillbind/packages/core/src/pdf-shard.ts": 2333,

@@ -82,6 +82,11 @@ describe("reference rule table parser", () => {
     ).toBe(true);
     expect(delivery.statuses.completed?.filesWritten).toBe(true);
     expect(delivery.statuses["plan-only"]?.filesWritten).toBe(false);
+    expect(delivery.originalDispositions).toEqual({
+      "deleted-after-verification": "replacement-workflows",
+      "preserved-by-user": "explicit-override",
+      "retained-manuscript-or-readonly": "non-replacement",
+    });
     expect(new Set(Object.keys(parallel.roles))).toEqual(
       new Set(["coordinator", "worker", "verifier"]),
     );
@@ -188,6 +193,23 @@ describe("reference rule table parser", () => {
       "utf8",
     );
     await expect(readNamingRules(copied5)).rejects.toMatchObject({
+      code: "RULE_TABLE_INVALID",
+    });
+
+    const tmp6 = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-rules-6-"));
+    tempDirs.push(tmp6);
+    const copied6 = path.join(tmp6, "references");
+    await fs.cp(refsDir, copied6, { recursive: true });
+    const qualityMd = path.join(copied6, "quality.md");
+    await fs.writeFile(
+      qualityMd,
+      (await fs.readFile(qualityMd, "utf8")).replace(
+        "| `deleted-after-verification` | `replacement-workflows` |",
+        "| `deleted-after-verification` | `never` |",
+      ),
+      "utf8",
+    );
+    await expect(readDeliveryRules(copied6)).rejects.toMatchObject({
       code: "RULE_TABLE_INVALID",
     });
   });
@@ -888,6 +910,107 @@ describe("delivery audit helper", () => {
         badCodes.has(expectedCode),
         `Expected issue code ${expectedCode}`,
       ).toBe(true);
+    }
+  });
+
+  it("audits post-verification original and backup deletion strictly on completed deliveries", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-delivery-orig-cleanup-"),
+    );
+    tempDirs.push(root);
+
+    // 1. Replacement workflow (new output path): original deleted after verification passes.
+    const oldMobi = path.join(root, "book.mobi");
+    const newEpub = path.join(root, "book.epub");
+    const oldHash = sha256("mobi-source-bytes");
+    await fs.writeFile(newEpub, "verified-epub-bytes");
+    const okReplace = path.join(root, "ok-replace.json");
+    await fs.writeFile(
+      okReplace,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            source: { path: oldMobi, sha256: oldHash },
+            final: { path: newEpub, sha256: sha256("verified-epub-bytes") },
+            originalDisposition: "deleted-after-verification",
+          },
+        ],
+      }),
+    );
+    const okReplaceRes = await runDeliveryCli(["audit", "--input", okReplace]);
+    expect(okReplaceRes.rc, JSON.stringify(okReplaceRes.payload)).toBe(0);
+
+    // 2. In-place metadata replacement: verified backup deleted after verification passes.
+    const inPlaceBook = path.join(root, "inplace.epub");
+    const removedBackup = path.join(root, "inplace.backup.epub");
+    await fs.writeFile(inPlaceBook, "updated-epub-bytes");
+    const okInPlace = path.join(root, "ok-inplace.json");
+    await fs.writeFile(
+      okInPlace,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            source: { path: inPlaceBook, sha256: sha256("orig-epub-bytes") },
+            backup: { path: removedBackup, sha256: sha256("orig-epub-bytes") },
+            final: {
+              path: inPlaceBook,
+              sha256: sha256("updated-epub-bytes"),
+            },
+            originalDisposition: "deleted-after-verification",
+          },
+        ],
+      }),
+    );
+    const okInPlaceRes = await runDeliveryCli(["audit", "--input", okInPlace]);
+    expect(okInPlaceRes.rc, JSON.stringify(okInPlaceRes.payload)).toBe(0);
+
+    // 3. Rejects claiming deleted-after-verification on non-completed runs or when original/backup still exist.
+    await fs.writeFile(oldMobi, "still-present");
+    await fs.writeFile(removedBackup, "still-present-backup");
+    const badCleanup = path.join(root, "bad-cleanup.json");
+    await fs.writeFile(
+      badCleanup,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "partial",
+        items: [
+          {
+            source: { path: oldMobi, sha256: oldHash },
+            final: { path: newEpub, sha256: sha256("verified-epub-bytes") },
+            originalDisposition: "deleted-after-verification",
+          },
+          {
+            source: { path: inPlaceBook, sha256: sha256("orig-epub-bytes") },
+            backup: { path: removedBackup, sha256: sha256("orig-epub-bytes") },
+            final: {
+              path: inPlaceBook,
+              sha256: sha256("updated-epub-bytes"),
+            },
+            originalDisposition: "deleted-after-verification",
+          },
+          {
+            source: { path: newEpub, sha256: sha256("verified-epub-bytes") },
+            originalDisposition: "delete-immediately",
+          },
+        ],
+      }),
+    );
+    const badRes = await runDeliveryCli(["audit", "--input", badCleanup]);
+    expect(badRes.rc).toBe(1);
+    const badCodes = new Set(
+      (badRes.payload.issues as Array<{ code: string }>).map((i) => i.code),
+    );
+    for (const expectedCode of [
+      "ORIGINAL_DELETE_REQUIRES_COMPLETED",
+      "ORIGINAL_NOT_DELETED",
+      "BACKUP_NOT_DELETED",
+      "UNKNOWN_ORIGINAL_DISPOSITION",
+    ]) {
+      expect(badCodes.has(expectedCode), `Expected ${expectedCode}`).toBe(true);
     }
   });
 });

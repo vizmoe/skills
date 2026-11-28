@@ -41,6 +41,7 @@ export interface ProtectedSidecarRule {
 export interface DeliveryRules {
   statuses: Record<string, DeliveryStatusRule>;
   protectedSidecars: ProtectedSidecarRule[];
+  originalDispositions: Record<string, string>;
 }
 
 export interface ParallelRoleRule {
@@ -376,7 +377,35 @@ export async function readDeliveryRules(
       `quality.md must declare protected Calibre file "${expected}"`,
     );
   }
-  return { statuses, protectedSidecars };
+
+  const cleanupRows = parseMarkdownSectionTables(
+    content,
+    "Original cleanup policy",
+  );
+  const originalDispositions: Record<string, string> = {};
+  for (const row of cleanupRows) {
+    const disposition = singleCode(row["Disposition"], "Disposition");
+    checkRule(
+      !Object.hasOwn(originalDispositions, disposition),
+      `Duplicate original cleanup disposition: ${disposition}`,
+    );
+    originalDispositions[disposition] = singleCode(
+      row["Default scope"],
+      "Default scope",
+    );
+  }
+  const expectedDispositions: Record<string, string> = {
+    "deleted-after-verification": "replacement-workflows",
+    "preserved-by-user": "explicit-override",
+    "retained-manuscript-or-readonly": "non-replacement",
+  };
+  for (const [key, expectedScope] of Object.entries(expectedDispositions)) {
+    checkRule(
+      originalDispositions[key] === expectedScope,
+      `quality.md must declare original cleanup disposition "${key}" as "${expectedScope}"`,
+    );
+  }
+  return { statuses, protectedSidecars, originalDispositions };
 }
 
 export async function readParallelWorkflowRules(

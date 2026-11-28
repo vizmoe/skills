@@ -58,15 +58,13 @@ export const FOUNDATION_CORE_MODULES: ReadonlySet<string> = new Set([
  * Entries must be removed once refactored <= DEFAULT_MAX_FILE_LINES (parent #178).
  */
 export const LEGACY_LARGE_FILE_CEILINGS: Readonly<Record<string, number>> = {
-  // Tranche 2 (#180): CLI modularization
-  "tools/quillbind/packages/cli/src/index.ts": 1178,
   // Tranche 3 (#181): PDF stack decomposition
   "tools/quillbind/packages/core/src/pdf-binary.ts": 3042,
   "tools/quillbind/packages/core/src/pdf-shard.ts": 2333,
   "tools/quillbind/packages/core/src/pdf-epub.ts": 1845,
   "tools/quillbind/packages/core/src/pdf-repair.ts": 1357,
-  // Tranche 5 (#183): Bilingual, skill-evals, delivery-audit decomposition
-  "skills/quillbind/scripts/delivery-audit.ts": 1610,
+  // Tranche 5 (#183): Bilingual, skill-evals, delivery-audit decomposition (+59L from #186 originalDisposition audit; retired in #183)
+  "skills/quillbind/scripts/delivery-audit.ts": 1670,
   "tools/quillbind/packages/core/src/bilingual-shard.ts": 1187,
   "tools/quillbind/scripts/skill-evals.ts": 1070,
   "tools/quillbind/packages/core/src/bilingual-plan.ts": 1060,

@@ -60,11 +60,6 @@ export const FOUNDATION_CORE_MODULES: ReadonlySet<string> = new Set([
 export const LEGACY_LARGE_FILE_CEILINGS: Readonly<Record<string, number>> = {
   // Tranche 2 (#180): CLI modularization
   "tools/quillbind/packages/cli/src/index.ts": 1178,
-  // Tranche 3 (#181): PDF stack decomposition
-  "tools/quillbind/packages/core/src/pdf-binary.ts": 3042,
-  "tools/quillbind/packages/core/src/pdf-shard.ts": 2333,
-  "tools/quillbind/packages/core/src/pdf-epub.ts": 1845,
-  "tools/quillbind/packages/core/src/pdf-repair.ts": 1357,
   // Tranche 4 (#182): Kindle, Catalog, Bibliography decomposition
   "tools/quillbind/packages/core/src/bibliography-file.ts": 1556,
   "tools/quillbind/packages/core/src/kindle.ts": 1543,

@@ -71,8 +71,8 @@ export const LEGACY_LARGE_FILE_CEILINGS: Readonly<Record<string, number>> = {
   "tools/quillbind/packages/core/src/catalog-parse.ts": 1215,
   "tools/quillbind/packages/core/src/bibliography-normalize.ts": 1112,
   "tools/quillbind/packages/core/src/catalog.ts": 886,
-  // Tranche 5 (#183): Bilingual, skill-evals, delivery-audit decomposition
-  "skills/quillbind/scripts/delivery-audit.ts": 1610,
+  // Tranche 5 (#183): Bilingual, skill-evals, delivery-audit decomposition (+59L from #186 originalDisposition audit; retired in #183)
+  "skills/quillbind/scripts/delivery-audit.ts": 1670,
   "tools/quillbind/packages/core/src/bilingual-shard.ts": 1187,
   "tools/quillbind/scripts/skill-evals.ts": 1070,
   "tools/quillbind/packages/core/src/bilingual-plan.ts": 1060,

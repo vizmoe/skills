@@ -26,8 +26,18 @@ Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and enfor
 | `plan-only` | `no` | Read-only audit or naming/tag/bibliography plan produced; no target or output ebook written. |
 | `staged-only` | `no` | Staged candidate built/validated in staging area, but final destination was not written or installed. |
 | `partial` | `no` | Batch completed authorized writes on a subset of items while reporting blocked/unresolved items explicitly (`items[].final` present only on completed items). |
-| `completed` | `yes` | Every scoped file write passed validation, independent readback and SHA-256 verification (with `backup` retained for any in-place replacement). |
+| `completed` | `yes` | Every scoped file write passed validation, independent readback and SHA-256 verification; replaced original source file(s) or in-place `backup` are deleted only after all validations and audit pass (`originalDisposition: "deleted-after-verification"`) unless the user explicitly requested preservation (`preserved-by-user`). |
 | `blocked` | `no` | Missing validator, encrypted/signed book, ambiguous metadata or collision prevented writing; originals untouched. |
+
+### Original cleanup policy
+
+Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and enforced by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+
+| Disposition | Default scope | Rule |
+| --- | --- | --- |
+| `deleted-after-verification` | `replacement-workflows` | Default after `status: "completed"` passes every required validator, independent readback and pre-cleanup `delivery-audit.ts audit`: delete replaced original source file(s), scan inputs or in-place `backup` (retaining pre-deletion `source.sha256` and verified `final` on disk). Forbidden on non-`completed` runs, Markdown manuscripts, read-only checks or Calibre sidecars. |
+| `preserved-by-user` | `explicit-override` | Keep original file(s) and any in-place `backup` on disk with verified `source.sha256` when the user explicitly requests keeping originals. |
+| `retained-manuscript-or-readonly` | `non-replacement` | Always keep Markdown authoring sources (`init`/`preview`/`build`), read-only inspection inputs (`inspect`/`audit`/`check-notes`), and originals on `plan-only` / `staged-only` / `partial` / `blocked` runs untouched. |
 
 ### Protected Calibre sidecars
 

@@ -537,6 +537,7 @@ async function auditItemFileChain(
   label: string,
   reportStatus: string,
   statusRule: DeliveryStatusRule | undefined,
+  originalDispositions: Record<string, string>,
 ): Promise<AuditIssue[]> {
   const finalObj = object(item.final) ? item.final : null;
   const backupObj = object(item.backup) ? item.backup : null;
@@ -546,18 +547,73 @@ async function auditItemFileChain(
     typeof finalObj.path === "string" &&
     path.resolve(finalObj.path) === path.resolve(sourcePath);
 
+  const rawDisposition = item.originalDisposition;
+  const issues: AuditIssue[] = [];
+  if (rawDisposition !== undefined) {
+    if (
+      typeof rawDisposition !== "string" ||
+      !Object.hasOwn(originalDispositions, rawDisposition)
+    ) {
+      issues.push({
+        code: "UNKNOWN_ORIGINAL_DISPOSITION",
+        item: label,
+        disposition: formatUnknownValue(rawDisposition),
+      });
+    }
+  }
+  const deletedAfterVerification =
+    rawDisposition === "deleted-after-verification";
+  if (deletedAfterVerification && (reportStatus !== "completed" || !finalObj)) {
+    issues.push({
+      code: "ORIGINAL_DELETE_REQUIRES_COMPLETED",
+      item: label,
+      status: reportStatus,
+    });
+  }
+
   const hashChecks: Array<[string, unknown]> = [];
-  if (!inPlace) hashChecks.push(["source", item.source]);
-  if (item.backup) hashChecks.push(["backup", item.backup]);
+  if (!inPlace && !deletedAfterVerification) {
+    hashChecks.push(["source", item.source]);
+  }
+  if (item.backup && !(inPlace && deletedAfterVerification)) {
+    hashChecks.push(["backup", item.backup]);
+  }
   if (item.staged) hashChecks.push(["staged", item.staged]);
   if (item.final) hashChecks.push(["final", item.final]);
 
   const hashResults = await Promise.all(
     hashChecks.map(([role, ref]) => verifyFileRefHash(label, role, ref)),
   );
-  const issues = hashResults.filter(
-    (issue): issue is AuditIssue => issue !== null,
+  issues.push(
+    ...hashResults.filter((issue): issue is AuditIssue => issue !== null),
   );
+
+  if (deletedAfterVerification) {
+    if (
+      typeof sourceObj.sha256 !== "string" ||
+      !/^[a-f0-9]{64}$/u.test(sourceObj.sha256)
+    ) {
+      issues.push({ code: "INVALID_FILE_REF", item: label, role: "source" });
+    }
+    if (!inPlace) {
+      if (await lstatIfExists(path.resolve(sourcePath))) {
+        issues.push({
+          code: "ORIGINAL_NOT_DELETED",
+          item: label,
+          path: sourcePath,
+        });
+      }
+    } else if (backupObj && typeof backupObj.path === "string") {
+      if (await lstatIfExists(path.resolve(backupObj.path))) {
+        issues.push({
+          code: "BACKUP_NOT_DELETED",
+          item: label,
+          path: backupObj.path,
+        });
+      }
+    }
+  }
+
   issues.push(
     ...auditItemWriteInvariants({
       item,
@@ -1448,6 +1504,7 @@ async function auditDeliveryItem(
   index: number,
   reportStatus: string,
   statusRule: DeliveryStatusRule | undefined,
+  originalDispositions: Record<string, string>,
   bibRules: BibliographyRules,
   pdfRules: PdfRules,
   translationRules: BilingualTranslationRules,
@@ -1468,6 +1525,7 @@ async function auditDeliveryItem(
     label,
     reportStatus,
     statusRule,
+    originalDispositions,
   );
   issues.push(
     ...auditItemIsbn(rawItem.isbn, format, label, bibRules),
@@ -1522,6 +1580,7 @@ async function auditDelivery(reportPath: string, beforePath?: string) {
         index,
         reportStatus,
         statusRule,
+        deliveryRules.originalDispositions,
         bibRules,
         pdfRules,
         translationRules,

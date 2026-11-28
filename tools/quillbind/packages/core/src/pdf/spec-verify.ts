@@ -1,9 +1,9 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import { fail } from "../errors.js";
 import { exists, readSourceFile } from "../files.js";
 import { sha256 } from "../hash.js";
 import { readJson, stable } from "../json.js";
+import { assertNewOutputPath, isDistinctActor } from "../shard-common.js";
 import {
   pageRequiresOcrVerification,
   pdfRenderManifestSchema,
@@ -366,18 +366,14 @@ export function verifyPdfSpecPages(
       });
     }
 
-    const transcriber = (
-      page.transcription?.transcribedBy ?? record.transcribedBy
-    )
-      .trim()
-      .toLowerCase();
-    const verifier = record.verifiedBy.trim().toLowerCase();
-    if (!transcriber || !verifier || transcriber === verifier) {
+    const transcriberRaw =
+      page.transcription?.transcribedBy ?? record.transcribedBy;
+    if (!isDistinctActor(transcriberRaw, record.verifiedBy)) {
       issues.push({
         code: "PDF_SELF_APPROVAL_FORBIDDEN",
         severity: "error",
         page: page.page,
-        message: `Page ${page.page} verification requires verifiedBy ("${record.verifiedBy}") to differ from transcribedBy ("${page.transcription?.transcribedBy ?? record.transcribedBy}")`,
+        message: `Page ${page.page} verification requires verifiedBy ("${record.verifiedBy}") to differ from transcribedBy ("${transcriberRaw}")`,
       });
     }
 
@@ -560,12 +556,7 @@ export function stitchPdfPagesInPlace(pages: PdfSpecPage[]): void {
 }
 
 export async function assertNewOutput(outputPath: string): Promise<string> {
-  const resolved = path.resolve(outputPath);
-  if (await exists(resolved)) {
-    fail("OUTPUT_EXISTS", `Refusing to overwrite existing output: ${resolved}`);
-  }
-  await fs.mkdir(path.dirname(resolved), { recursive: true });
-  return resolved;
+  return assertNewOutputPath(outputPath);
 }
 
 export function guessLanguage(sample: string, fallback = "zh-Hans"): string {

@@ -19,7 +19,7 @@
 
 ### Maintenance delivery statuses
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and enforced by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and enforced by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts) (backed by [scripts/audit-shared.ts](../scripts/audit-shared.ts), [scripts/audit-sidecars.ts](../scripts/audit-sidecars.ts), and [scripts/audit-evidence.ts](../scripts/audit-evidence.ts)):
 
 | Status | Files written | Meaning |
 | --- | --- | --- |

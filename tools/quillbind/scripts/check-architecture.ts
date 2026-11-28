@@ -58,13 +58,7 @@ export const FOUNDATION_CORE_MODULES: ReadonlySet<string> = new Set([
  * Entries must be removed once refactored <= DEFAULT_MAX_FILE_LINES (parent #178).
  */
 export const LEGACY_LARGE_FILE_CEILINGS: Readonly<Record<string, number>> = {
-  // Tranche 5 (#183): Bilingual, skill-evals, delivery-audit decomposition (+59L from #186 originalDisposition audit; retired in #183)
-  "skills/quillbind/scripts/delivery-audit.ts": 1670,
-  "tools/quillbind/packages/core/src/bilingual-shard.ts": 1187,
-  "tools/quillbind/scripts/skill-evals.ts": 1070,
-  "tools/quillbind/packages/core/src/bilingual-plan.ts": 1060,
-  "tools/quillbind/packages/core/src/bilingual-build.ts": 924,
-  // Tracked shrink-only moderate legacy files
+  // Tracked shrink-only moderate legacy files (all > 800L monoliths retired under #178)
   "tools/quillbind/packages/core/src/tags-file.ts": 795,
   "tools/quillbind/packages/core/src/markdown.ts": 787,
   "tools/quillbind/packages/core/src/repair.ts": 763,

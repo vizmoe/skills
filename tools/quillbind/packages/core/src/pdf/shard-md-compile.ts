@@ -1,4 +1,4 @@
-import { parseYaml } from "../config.js";
+import { extractYamlFrontmatter } from "../shard-common.js";
 import {
   pdfBlockSchema,
   type PdfBlock,
@@ -44,38 +44,22 @@ export function compilePdfPageMarkdown(
   fileLabel = "page.md",
 ): CompiledMarkdownPage {
   const diagnostics: PdfDiagnostic[] = [];
-  const normalized = markdown.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-  const fmMatch = /^---\n([\s\S]*?)\n---\n?/.exec(normalized);
-  if (!fmMatch) {
+  const extracted = extractYamlFrontmatter(markdown);
+  if (!extracted.ok) {
     diagnostics.push({
       code: "PDF_MD_FRONTMATTER",
       severity: "error",
       file: fileLabel,
-      line: 1,
+      line: extracted.line,
       message:
-        "Per-page Markdown must start with YAML frontmatter (--- ... ---)",
+        extracted.reason === "missing"
+          ? "Per-page Markdown must start with YAML frontmatter (--- ... ---)"
+          : extracted.message,
     });
     return { pageNumber: 0, blocks: [], footnotes: [], diagnostics };
   }
 
-  let fm: Record<string, unknown>;
-  try {
-    const parsed = parseYaml(fmMatch[1]);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("Frontmatter must be a YAML mapping");
-    }
-    fm = parsed as Record<string, unknown>;
-  } catch (err) {
-    diagnostics.push({
-      code: "PDF_MD_FRONTMATTER",
-      severity: "error",
-      file: fileLabel,
-      line: 2,
-      message: `Invalid YAML frontmatter: ${String(err)}`,
-    });
-    return { pageNumber: 0, blocks: [], footnotes: [], diagnostics };
-  }
-
+  const fm = extracted.frontmatter;
   const pageNumber = Number(fm.page);
   if (!Number.isInteger(pageNumber) || pageNumber < 1) {
     diagnostics.push({
@@ -88,8 +72,7 @@ export function compilePdfPageMarkdown(
     return { pageNumber: 0, blocks: [], footnotes: [], diagnostics };
   }
 
-  const lineOffset = fmMatch[0].split("\n").length - 1;
-  const body = normalized.slice(fmMatch[0].length);
+  const { lineOffset, body } = extracted;
   const tree = pageMarkdownParser.parse(body) as MdNode;
 
   const lineOf = (node: MdNode): number =>

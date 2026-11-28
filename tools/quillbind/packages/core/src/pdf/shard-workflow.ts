@@ -3,6 +3,7 @@ import path from "node:path";
 import { fail } from "../errors.js";
 import { exists } from "../files.js";
 import { json, readJson } from "../json.js";
+import { assertNewOutputDir, resolveShardInputFiles } from "../shard-common.js";
 import {
   PDF_SPEC_SCHEMA_VERSION,
   pageRequiresOcrVerification,
@@ -151,13 +152,10 @@ export async function initPdfShards(
   indexPath: string;
 }> {
   const format = options.format ?? "md";
-  const resolvedOut = path.resolve(outputDir);
-  if (await exists(resolvedOut)) {
-    fail(
-      "OUTPUT_EXISTS",
-      `Refusing to overwrite existing shard directory: ${resolvedOut}`,
-    );
-  }
+  const resolvedOut = await assertNewOutputDir(
+    outputDir,
+    `Refusing to overwrite existing shard directory: ${path.resolve(outputDir)}`,
+  );
   const baseRaw = await readJson<unknown>(path.resolve(baseSpecFile));
   const parsed = pdfSpecSchema.safeParse(baseRaw);
   if (!parsed.success) fail("PDF_SPEC_INVALID", parsed.error.message);
@@ -278,41 +276,10 @@ function lineFromJsonSyntaxError(sourceText: string, message: string): number {
 }
 
 async function resolveShardInputs(shardInput: string): Promise<string[]> {
-  const parts = shardInput
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const files: string[] = [];
-
-  const collectDir = async (dir: string) => {
-    const entries = (await fs.readdir(dir, { withFileTypes: true })).sort(
-      (a, b) => a.name.localeCompare(b.name),
-    );
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await collectDir(full);
-      } else if (
-        entry.isFile() &&
-        entry.name !== "shards-index.json" &&
-        (entry.name.endsWith(".json") || entry.name.endsWith(".md"))
-      ) {
-        files.push(full);
-      }
-    }
-  };
-
-  for (const part of parts) {
-    const resolved = path.resolve(part);
-    const st = await fs.stat(resolved).catch(() => null);
-    if (!st) fail("SHARD_MISSING", `Shard input does not exist: ${resolved}`);
-    if (st.isDirectory()) await collectDir(resolved);
-    else files.push(resolved);
-  }
-  if (!files.length) {
-    fail("SHARD_MISSING", "No shard JSON or per-page Markdown files found");
-  }
-  return files;
+  return resolveShardInputFiles(shardInput, {
+    missingMessage: (resolved) => `Shard input does not exist: ${resolved}`,
+    emptyMessage: "No shard JSON or per-page Markdown files found",
+  });
 }
 
 /** Validate shard JSON, per-page JSON, or per-page Markdown files with line-numbered diagnostics. */

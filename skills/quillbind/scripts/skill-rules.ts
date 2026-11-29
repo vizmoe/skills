@@ -24,9 +24,21 @@ export interface EditionClassRule {
   requiresIdentification: boolean;
 }
 
+export interface AuthorNamingRule {
+  target: string;
+  exception: string;
+}
+
+export interface ChineseMetadataScriptRule {
+  target: string;
+  converter: string;
+}
+
 export interface BibliographyRules {
   isbnDispositions: Record<string, IsbnDispositionRule>;
   editionClasses: Record<string, EditionClassRule>;
+  authorNaming: Record<string, AuthorNamingRule>;
+  chineseMetadataScript: Record<string, ChineseMetadataScriptRule>;
 }
 
 export interface DeliveryStatusRule {
@@ -325,7 +337,73 @@ export async function readBibliographyRules(
       `bibliography.md must declare edition class "${expected}"`,
     );
   }
-  return { isbnDispositions, editionClasses };
+
+  const authorRows = parseMarkdownSectionTables(
+    content,
+    "Author name conventions",
+  );
+  const authorNaming: Record<string, AuthorNamingRule> = {};
+  for (const row of authorRows) {
+    const origin = singleCode(row["Author origin"], "Author origin");
+    checkRule(
+      !Object.hasOwn(authorNaming, origin),
+      `Duplicate author origin rule: ${origin}`,
+    );
+    authorNaming[origin] = {
+      target: singleCode(
+        row["Target script / language"],
+        "Target script / language",
+      ),
+      exception: singleCode(row["Exception"], "Exception"),
+    };
+  }
+  const expectedAuthorRules: Record<string, AuthorNamingRule> = {
+    "chinese-sphere": { target: "zh-cn", exception: "foreign-pen-name" },
+    japanese: { target: "ja", exception: "none" },
+    other: { target: "en", exception: "none" },
+  };
+  for (const [origin, expected] of Object.entries(expectedAuthorRules)) {
+    const actual = authorNaming[origin];
+    checkRule(
+      actual?.target === expected.target &&
+        actual?.exception === expected.exception,
+      `bibliography.md must declare author origin "${origin}" as target "${expected.target}" with exception "${expected.exception}"`,
+    );
+  }
+
+  const zhCnRows = parseMarkdownSectionTables(
+    content,
+    "Chinese metadata normalization",
+  );
+  const chineseMetadataScript: Record<string, ChineseMetadataScriptRule> = {};
+  for (const row of zhCnRows) {
+    const scope = singleCode(row["Field scope"], "Field scope");
+    checkRule(
+      !Object.hasOwn(chineseMetadataScript, scope),
+      `Duplicate Chinese metadata scope: ${scope}`,
+    );
+    chineseMetadataScript[scope] = {
+      target: singleCode(
+        row["Target script / language"],
+        "Target script / language",
+      ),
+      converter: singleCode(row["Converter"], "Converter"),
+    };
+  }
+  for (const scope of ["title", "description", "chinese-sphere-author"]) {
+    const actual = chineseMetadataScript[scope];
+    checkRule(
+      actual?.target === "zh-cn" && actual?.converter === "zhconvert:china",
+      `bibliography.md must declare Chinese metadata scope "${scope}" as "zh-cn" via "zhconvert:china"`,
+    );
+  }
+
+  return {
+    isbnDispositions,
+    editionClasses,
+    authorNaming,
+    chineseMetadataScript,
+  };
 }
 
 export async function readDeliveryRules(

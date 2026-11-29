@@ -146,6 +146,17 @@ export {
   zhconvertNotice,
 } from "./zhconvert.js";
 export type { ConversionTarget, ConversionOptions } from "./zhconvert.js";
+export {
+  collectMetadataZhconvert,
+  readMetadataZhconvertLock,
+  resolveMetadataZhconvert,
+  metadataZhconvertInputSchema,
+  metadataZhconvertLockSchema,
+} from "./metadata-zhconvert.js";
+export type {
+  MetadataZhconvertInput,
+  MetadataZhconvertLock,
+} from "./metadata-zhconvert.js";
 export { initBook, prepareBook } from "./init.js";
 export { inspectNovel, fetchNovelBook, selectNovelVolumes } from "./novel.js";
 export type { NovelOptions, FetchNovelOptions } from "./novel.js";

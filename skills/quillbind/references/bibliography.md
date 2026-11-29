@@ -81,9 +81,49 @@ When a Chinese light novel or manga has no matching BOOK☆WALKER Taiwan volume 
 | Field group | Source rule when Taiwan BookWalker has no matching volume |
 | --- | --- |
 | Date & series position | Adopt from the Japanese BookWalker lock (`底本発行日` then `配信開始日`, Arabic series position). |
-| Description | Translate the Japanese synopsis faithfully into the book's Chinese script (`zh-Hans` or `zh-Hant`) under [describe the work, not the file](#describe-the-work-not-the-file), recording source URL and translation in the report. |
-| Title, series name, creators, language | Keep the Chinese book's own title, series name, Chinese creator names and `zh-Hans` / `zh-Hant` language; never run `epub enrich` (which would overwrite title and language with Japanese). |
+| Description | Translate the Japanese synopsis faithfully into `zh-cn` under [describe the work, not the file](#describe-the-work-not-the-file), recording source URL and translation in the report. |
+| Title, series name, creators, language | Unify the Chinese book's title and series name to `zh-cn` (converting Traditional Chinese via `metadata zhconvert --to china` at [zhconvert.org](https://zhconvert.org/)), adopt authors under [author name conventions](#author-name-conventions) (Japanese authors keep their Japanese native name from the Japanese BookWalker lock), and keep `dc:language` matching the book's actual body text; never run `epub enrich` (which would overwrite title and language with Japanese). |
 | Publisher, imprint & ISBN | Adopt only from a verified Chinese-edition source (copyright page, `metadata catalog` `978-7` record, or `metadata edition` on the Chinese publisher/edition page); otherwise leave unchanged and report the gap. |
+
+## Author name conventions
+
+Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and verified by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+
+| Author origin | Target script / language | Exception | Rule |
+| --- | --- | --- | --- |
+| `chinese-sphere` | `zh-cn` | `foreign-pen-name` | Mainland China, Hong Kong, Macau and Taiwan authors use Simplified Chinese (`zh-cn`, converted from Traditional Chinese via [zhconvert.org](https://zhconvert.org/) using `metadata zhconvert --to china`), unless the author publishes under an established foreign-language pen name. |
+| `japanese` | `ja` | `none` | Japanese authors use their native Japanese name (kanji/kana from authoritative Japanese records such as BookWalker JP, `openbd`, `ndl`, `cinii` or publisher copyright pages); never simplify Japanese kanji to `zh-cn` or substitute Chinese/English transliterations. |
+| `other` | `en` | `none` | Authors from all other countries use their standard English bibliographic name (from `loc`, `openlibrary`, publisher or authority records); never use Chinese phonetic transliterations. |
+
+Resolve native Japanese (`ja`) or English (`en`) author names from authoritative upstream records or copyright pages; never guess original-script names from Chinese phonetic translations. The same origin rule applies to other credited creators (`ill`, `art`, `ant`, `trl`, `edt`, `pht`).
+
+## Chinese metadata normalization
+
+Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and verified by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+
+| Field scope | Target script / language | Converter | Rule |
+| --- | --- | --- | --- |
+| `title` | `zh-cn` | `zhconvert:china` | Titles of Chinese works (including translated Chinese editions and Chinese series/volume titles) uniformly use `zh-cn`; convert Traditional Chinese titles via [zhconvert.org](https://zhconvert.org/) (`metadata zhconvert --to china`). |
+| `description` | `zh-cn` | `zhconvert:china` | Synopses of Chinese works (including translated Chinese editions) uniformly use `zh-cn`; convert Traditional Chinese synopses via [zhconvert.org](https://zhconvert.org/) (`metadata zhconvert --to china`) and translate Japanese light-novel/manga synopses directly into `zh-cn`. |
+| `chinese-sphere-author` | `zh-cn` | `zhconvert:china` | Chinese-sphere (mainland, Hong Kong, Macau and Taiwan) author names uniformly use `zh-cn` (converted via [zhconvert.org](https://zhconvert.org/) `metadata zhconvert --to china` when sourced in Traditional Chinese), unless the author uses an established foreign-language pen name. |
+
+```json
+{
+  "target": "china",
+  "fields": {
+    "title": "<Traditional Chinese title>",
+    "description": "<Traditional Chinese synopsis>",
+    "author_1": "<Traditional Chinese HK/MO/TW author name>"
+  }
+}
+```
+
+```sh
+node <skill-directory>/scripts/quillbind.ts metadata zhconvert fields.json --to china --output zhconvert.lock.json --online --json
+node <skill-directory>/scripts/quillbind.ts metadata zhconvert fields.json --to china --output zhconvert.lock.json --json
+```
+
+Use `metadata zhconvert` (`https://zhconvert.org/`, `converter: China`, `language: zh-Hans-CN`) rather than manual or LLM-guessed character conversion; pass only Chinese titles, Chinese synopses, Chinese series names and Chinese-sphere author names (never Japanese or English author names). Book body text and `dc:language` / `LanguageISO` remain untouched during metadata maintenance unless full-book [Chinese conversion](conversion.md#chinese-script-and-regional-vocabulary) is separately requested. Record `zhconvertLock` in the delivery report so `scripts/delivery-audit.ts audit` verifies the immutable lock on disk.
 
 ## Self-made and non-retail editions
 
@@ -116,19 +156,21 @@ Bind each target file path and SHA-256, recording old/new values only for select
 
 | Field | Adoption rule |
 | --- | --- |
-| Title & contributors | Matched edition title and split contributor roles (`aut`, `trl`, `ill`, `edt`, `ant`, `art`, `pht`); apply [whole-series naming](naming.md) whenever series naming is in scope across any book type. Never guess original-script names from translations. |
-| Description | Work synopsis only under [describe the work, not the file](#describe-the-work-not-the-file); never import retailer/community scores. |
-| Language / script | Match actual book text (`zh-Hans`, `zh-Hant`, `ja`, `en`); never convert text during metadata maintenance. |
+| Title & contributors | Matched edition title (unified to `zh-cn` via [Chinese metadata normalization](#chinese-metadata-normalization) for Chinese works including translated editions) and split contributor roles (`aut`, `trl`, `ill`, `edt`, `ant`, `art`, `pht`) following [author name conventions](#author-name-conventions); apply [whole-series naming](naming.md) whenever series naming is in scope across any book type. Never guess original-script names from translations. |
+| Description | Work synopsis only under [describe the work, not the file](#describe-the-work-not-the-file) (unified to `zh-cn` via `metadata zhconvert --to china` for Chinese works including translated editions); never import retailer/community scores. |
+| Language / script | `dc:language` / `LanguageISO` matches actual book body text (`zh-Hans`, `zh-Hant`, `ja`, `en`); never convert book body text during metadata maintenance (metadata-only Traditional-to-Simplified normalization uses `metadata zhconvert --to china`). |
 | Tags | Canonical labels from [tag management](tags.md) supported by content and type-specific source. |
-| Publisher, series & position | Verified edition publisher/imprint and narrative [story series](series.md) with Arabic positions; exclude marketing bundles and author collections. |
+| Publisher, series & position | Verified edition publisher/imprint and narrative [story series](series.md) with Arabic positions (Chinese series names unified to `zh-cn` via `metadata zhconvert --to china`); exclude marketing bundles and author collections. |
 | Date & ISBN | Type-specific source date at stated precision and ISBN under the disposition table above. |
 
 ## Describe the work, not the file
 
 | Book type & language | Source synopsis language | Required action |
 | --- | --- | --- |
-| Any book where source language matches book language | Same language | Adopt plain-text synopsis with paragraph breaks; strip HTML, watermarks, credit lists, ISBN explanations and file provenance (`SYNOPSIS_CONTAINS_PROVENANCE`). |
-| Chinese (`zh-Hans` / `zh-Hant`) light novel or manga | Japanese (`ja`, BookWalker JP or JP publisher) | Translate faithfully into the book's Chinese script (`zh-Hans` or `zh-Hant`) and record `translationSource` in the run report (`MISSING_TRANSLATION_SOURCE` / `UNTRANSLATED_JAPANESE_SYNOPSIS`). |
+| Chinese work (original or translated edition, `zh*`) | Mainland Simplified Chinese (`zh-cn` / `zh-Hans`) | Adopt plain-text synopsis with paragraph breaks; strip HTML, watermarks, credit lists, ISBN explanations and file provenance (`SYNOPSIS_CONTAINS_PROVENANCE`). |
+| Chinese work (original or translated edition, `zh*`) | Traditional Chinese (`zh-Hant`, Taiwan/HK BookWalker or publisher) | Convert the cleaned plain-text synopsis to `zh-cn` through [zhconvert.org](https://zhconvert.org/) (`metadata zhconvert --to china`), recording `zhconvertLock` in the delivery report (`ZHCONVERT_LOCK_REQUIRED`). |
+| Chinese (`zh*`) light novel or manga | Japanese (`ja`, BookWalker JP or JP publisher) | Translate faithfully into `zh-cn` and record `translationSource` in the run report (`MISSING_TRANSLATION_SOURCE` / `UNTRANSLATED_JAPANESE_SYNOPSIS`). |
+| Non-Chinese book (`ja`, `en`, etc.) where source language matches book language | Same language | Adopt plain-text synopsis with paragraph breaks; strip HTML, watermarks, credit lists, ISBN explanations and file provenance (`SYNOPSIS_CONTAINS_PROVENANCE`). |
 | Ordinary Chinese book or any Japanese/English book | Foreign-language source only | Do **not** translate (`ORDINARY_SYNOPSIS_TRANSLATED`); keep source text only when appropriate for the edition or preserve existing value and report the gap. |
 
 ## Choose a file operation

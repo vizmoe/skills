@@ -6,7 +6,7 @@ Use this workflow when Series membership and reading order are in scope, sourcin
 
 | Relationship / case | `decision` values | Rule |
 | --- | --- | --- |
-| Continuing narrative (`story-continuity`) or recurring protagonist + world (`shared-protagonist-world`) | `series: "<actual name>"`, `position: "<Arabic>" \| null` | Strip explicit quantity marketing (`全3册`, `共三冊`, `套装共3册`) while preserving intrinsic wording (`銀河三部曲`). When a marketing bundle wraps a real story subseries, assign the subseries's own name and position. |
+| Continuing narrative (`story-continuity`) or recurring protagonist + world (`shared-protagonist-world`) | `series: "<actual name>"`, `position: "<Arabic>" \| null` | Strip explicit quantity marketing (`全3册`, `共三冊`, `套装共3册`) while preserving intrinsic wording (`银河三部曲`); unify Chinese series names to `zh-cn` via `metadata zhconvert --to china` ([Chinese metadata normalization](bibliography.md#chinese-metadata-normalization)). When a marketing bundle wraps a real story subseries, assign the subseries's own name and position. |
 | Shared author, imprint, topic, publisher collection, omnibus or multivolume nonfiction | Non-story relation, `series: null`, `position: null` | Clear non-story groupings without splitting the book or altering its title. |
 | Missing, unverified or invalid position on a valid story series | `position: null`, `positionEvidence` (`null` if absent; required explanation if clearing an invalid old number) | Never use series totals (`Count`), default to `1`, guess from filename sorting, or clear an existing valid position due to lookup failure. |
 

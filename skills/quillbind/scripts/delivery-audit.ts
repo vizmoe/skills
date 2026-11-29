@@ -2,7 +2,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { digest, object, readInput, strings } from "./tag-vocabulary.ts";
+import { digest, object, readInput } from "./tag-vocabulary.ts";
 import {
   readBibliographyRules,
   readBilingualTranslationRules,
@@ -30,21 +30,12 @@ import {
   auditItemPdfEvidence,
   auditItemTranslationEvidence,
 } from "./audit-evidence.ts";
-
-const provenanceNoise =
-  /(?:录入本|掃描版|扫描版|自制电子书|自製電子書|未找到\s*ISBN|无\s*ISBN|跳过\s*ISBN|https?:\/\/)/iu;
-const japaneseKana = /[\u3040-\u309f\u30a0-\u30ff]{3,}/u;
-
-function validIsbn13(value: unknown): boolean {
-  if (typeof value !== "string") return false;
-  const digits = value.replace(/[-\s]/gu, "");
-  if (!/^97[89]\d{10}$/u.test(digits)) return false;
-  const sum = [...digits].reduce(
-    (acc, ch, index) => acc + Number(ch) * (index % 2 ? 3 : 1),
-    0,
-  );
-  return sum % 10 === 0;
-}
+import {
+  auditItemAuthorAndZhCnPolicy,
+  auditItemEditionClass,
+  auditItemIsbn,
+  auditItemSynopsis,
+} from "./audit-metadata.ts";
 
 async function verifyFileRefHash(
   label: string,
@@ -247,162 +238,6 @@ async function auditItemFileChain(
   return issues;
 }
 
-function hasValidAttemptedSources(isbn: Record<string, unknown>): boolean {
-  return (
-    strings(isbn.attemptedSources) &&
-    isbn.attemptedSources.length > 0 &&
-    typeof isbn.reason === "string" &&
-    Boolean(isbn.reason.trim())
-  );
-}
-
-function auditItemIsbn(
-  isbn: unknown,
-  format: string,
-  label: string,
-  bibRules: BibliographyRules,
-): AuditIssue[] {
-  if (isbn === undefined) return [];
-  if (!object(isbn) || typeof isbn.disposition !== "string") {
-    return [
-      {
-        code: "UNKNOWN_ISBN_DISPOSITION",
-        item: label,
-        disposition: undefined,
-      },
-    ];
-  }
-  const disp = isbn.disposition;
-  const rule = Object.hasOwn(bibRules.isbnDispositions, disp)
-    ? bibRules.isbnDispositions[disp]
-    : undefined;
-  if (!rule) {
-    return [
-      {
-        code: "UNKNOWN_ISBN_DISPOSITION",
-        item: label,
-        disposition: disp,
-      },
-    ];
-  }
-  const issues: AuditIssue[] = [];
-  if (disp === "skipped-format" && format !== "cbz") {
-    issues.push({
-      code: "INVALID_SKIPPED_FORMAT_ISBN",
-      item: label,
-      format,
-    });
-  }
-  if (rule.requiresIsbn && !validIsbn13(isbn.value)) {
-    issues.push({
-      code: "INVALID_ADOPTED_ISBN",
-      item: label,
-      value: isbn.value ?? null,
-    });
-  }
-  if (rule.requiresAttemptedSources && !hasValidAttemptedSources(isbn)) {
-    issues.push({
-      code: "MISSING_ISBN_ATTEMPTED_SOURCES",
-      item: label,
-    });
-  }
-  return issues;
-}
-
-function auditItemEditionClass(
-  item: Record<string, unknown>,
-  label: string,
-  bibRules: BibliographyRules,
-): AuditIssue[] {
-  if (item.editionClass === undefined) return [];
-  const edClass =
-    typeof item.editionClass === "string" ? item.editionClass : "";
-  const edRule = Object.hasOwn(bibRules.editionClasses, edClass)
-    ? bibRules.editionClasses[edClass]
-    : undefined;
-  if (!edRule) {
-    return [
-      {
-        code: "UNKNOWN_EDITION_CLASS",
-        item: label,
-        editionClass: item.editionClass,
-      },
-    ];
-  }
-  if (
-    edRule.requiresIdentification &&
-    (!strings(item.identificationEvidence) ||
-      item.identificationEvidence.length === 0)
-  ) {
-    return [
-      {
-        code: "MISSING_IDENTIFICATION_EVIDENCE",
-        item: label,
-        editionClass: item.editionClass,
-      },
-    ];
-  }
-  return [];
-}
-
-function auditTranslatedJapaneseSynopsis(
-  synopsis: Record<string, unknown>,
-  label: string,
-): AuditIssue[] {
-  const issues: AuditIssue[] = [];
-  if (
-    typeof synopsis.translationSource !== "string" ||
-    !synopsis.translationSource.trim()
-  ) {
-    issues.push({
-      code: "MISSING_TRANSLATION_SOURCE",
-      item: label,
-    });
-  }
-  if (typeof synopsis.value === "string" && japaneseKana.test(synopsis.value)) {
-    issues.push({
-      code: "UNTRANSLATED_JAPANESE_SYNOPSIS",
-      item: label,
-    });
-  }
-  return issues;
-}
-
-function auditItemSynopsis(
-  item: Record<string, unknown>,
-  label: string,
-): AuditIssue[] {
-  if (!object(item.synopsis)) return [];
-  const issues: AuditIssue[] = [];
-  const synopsisValue = item.synopsis.value;
-  if (
-    typeof synopsisValue === "string" &&
-    provenanceNoise.test(synopsisValue)
-  ) {
-    issues.push({
-      code: "SYNOPSIS_CONTAINS_PROVENANCE",
-      item: label,
-    });
-  }
-  const bookLang = typeof item.language === "string" ? item.language : "";
-  const srcLang =
-    typeof item.synopsis.sourceLanguage === "string"
-      ? item.synopsis.sourceLanguage
-      : "";
-  const isLnOrManga =
-    item.bookType === "light-novel" || item.bookType === "manga";
-  if (isLnOrManga && /^zh(?:-|$)/iu.test(bookLang) && srcLang === "ja") {
-    issues.push(...auditTranslatedJapaneseSynopsis(item.synopsis, label));
-  }
-  if (item.bookType === "ordinary" && item.synopsis.translated === true) {
-    issues.push({
-      code: "ORDINARY_SYNOPSIS_TRANSLATED",
-      item: label,
-    });
-  }
-  return issues;
-}
-
 async function auditDeliveryItem(
   rawItem: unknown,
   index: number,
@@ -435,6 +270,7 @@ async function auditDeliveryItem(
     ...auditItemIsbn(rawItem.isbn, format, label, bibRules),
     ...auditItemEditionClass(rawItem, label, bibRules),
     ...auditItemSynopsis(rawItem, label),
+    ...(await auditItemAuthorAndZhCnPolicy(rawItem, label, bibRules)),
     ...(await auditItemPdfEvidence(rawItem, sourceObj, label, pdfRules)),
     ...(await auditItemTranslationEvidence(
       rawItem,

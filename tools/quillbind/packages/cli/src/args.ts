@@ -219,11 +219,12 @@ export function validateCrossCommandFlags(
     command !== "build" &&
     command !== "preview" &&
     !(command === "epub" && subcommand === "convert") &&
-    !(command === "pdf" && subcommand === "build-epub")
+    !(command === "pdf" && subcommand === "build-epub") &&
+    !(command === "metadata" && subcommand === "zhconvert")
   )
     fail(
       "ARGUMENT_CONFLICT",
-      "--to is supported by build, preview, epub convert and pdf build-epub",
+      "--to is supported by build, preview, epub convert, pdf build-epub and metadata zhconvert",
     );
   if (
     values.spec &&

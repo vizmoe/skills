@@ -80,6 +80,19 @@ describe("reference rule table parser", () => {
     expect(
       bibliography.editionClasses["self-made"]?.requiresIdentification,
     ).toBe(true);
+    expect(bibliography.authorNaming).toEqual({
+      "chinese-sphere": { target: "zh-cn", exception: "foreign-pen-name" },
+      japanese: { target: "ja", exception: "none" },
+      other: { target: "en", exception: "none" },
+    });
+    expect(bibliography.chineseMetadataScript).toEqual({
+      title: { target: "zh-cn", converter: "zhconvert:china" },
+      description: { target: "zh-cn", converter: "zhconvert:china" },
+      "chinese-sphere-author": {
+        target: "zh-cn",
+        converter: "zhconvert:china",
+      },
+    });
     expect(delivery.statuses.completed?.filesWritten).toBe(true);
     expect(delivery.statuses["plan-only"]?.filesWritten).toBe(false);
     expect(delivery.originalDispositions).toEqual({
@@ -210,6 +223,40 @@ describe("reference rule table parser", () => {
       "utf8",
     );
     await expect(readDeliveryRules(copied6)).rejects.toMatchObject({
+      code: "RULE_TABLE_INVALID",
+    });
+
+    const tmp7 = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-rules-7-"));
+    tempDirs.push(tmp7);
+    const copied7 = path.join(tmp7, "references");
+    await fs.cp(refsDir, copied7, { recursive: true });
+    const bibMd = path.join(copied7, "bibliography.md");
+    await fs.writeFile(
+      bibMd,
+      (await fs.readFile(bibMd, "utf8")).replace(
+        "| `other` | `en` | `none` |",
+        "| `other` | `zh-cn` | `none` |",
+      ),
+      "utf8",
+    );
+    await expect(readBibliographyRules(copied7)).rejects.toMatchObject({
+      code: "RULE_TABLE_INVALID",
+    });
+
+    const tmp8 = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-rules-8-"));
+    tempDirs.push(tmp8);
+    const copied8 = path.join(tmp8, "references");
+    await fs.cp(refsDir, copied8, { recursive: true });
+    const bibMd2 = path.join(copied8, "bibliography.md");
+    await fs.writeFile(
+      bibMd2,
+      (await fs.readFile(bibMd2, "utf8")).replace(
+        "| `title` | `zh-cn` | `zhconvert:china` |",
+        "| `title` | `zh-Hant` | `zhconvert:taiwan` |",
+      ),
+      "utf8",
+    );
+    await expect(readBibliographyRules(copied8)).rejects.toMatchObject({
       code: "RULE_TABLE_INVALID",
     });
   });
@@ -1009,6 +1056,169 @@ describe("delivery audit helper", () => {
       "ORIGINAL_NOT_DELETED",
       "BACKUP_NOT_DELETED",
       "UNKNOWN_ORIGINAL_DISPOSITION",
+    ]) {
+      expect(badCodes.has(expectedCode), `Expected ${expectedCode}`).toBe(true);
+    }
+  });
+
+  it("audits author origin naming conventions, zh-cn metadata script, and zhconvert.org lock evidence", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-delivery-author-zhcn-"),
+    );
+    tempDirs.push(root);
+
+    const srcEpub = path.join(root, "tw-edition.epub");
+    const outEpub = path.join(root, "clean.epub");
+    await fs.writeFile(srcEpub, "source-epub");
+    await fs.writeFile(outEpub, "clean-epub");
+    const [srcSha, outSha] = await Promise.all([
+      fs.readFile(srcEpub).then(sha256),
+      fs.readFile(outEpub).then(sha256),
+    ]);
+
+    const convertedTitle = "狼与辛香料";
+    const goodLockPath = path.join(root, "zhconvert.lock.json");
+    await fs.writeFile(
+      goodLockPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: "quillbind-metadata-zhconvert",
+        provider: "https://zhconvert.org/",
+        notice:
+          "本程式使用了繁化姬的 API 服務；繁化姬商用必須付費。https://zhconvert.org/",
+        target: "china",
+        converter: "China",
+        language: "zh-Hans-CN",
+        inputSha256: "a".repeat(64),
+        revision: "dict-2026-11",
+        sourceFields: { title: "狼與辛香料" },
+        fields: { title: convertedTitle },
+        entries: [
+          {
+            sourceSha256: sha256("狼與辛香料"),
+            outputSha256: sha256(convertedTitle),
+            text: convertedTitle,
+          },
+        ],
+        digest: "b".repeat(64),
+      }),
+    );
+
+    const goodReport = path.join(root, "good-author-zhcn.json");
+    await fs.writeFile(
+      goodReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            source: { path: srcEpub, sha256: srcSha },
+            final: { path: outEpub, sha256: outSha },
+            language: "zh-Hant",
+            titleScript: "zh-cn",
+            titleSourceScript: "zh-Hant",
+            authors: [
+              {
+                name: "几米",
+                origin: "chinese-sphere",
+                script: "zh-cn",
+                sourceScript: "zh-Hant",
+              },
+              {
+                name: "Ken Liu",
+                origin: "chinese-sphere",
+                foreignPenName: true,
+              },
+              { name: "支倉凍砂", origin: "japanese" },
+              { name: "George Orwell", origin: "other" },
+            ],
+            synopsis: {
+              value: "旅行商人与贤狼的故事。",
+              script: "zh-cn",
+              sourceScript: "zh-Hant",
+            },
+            zhconvertLock: goodLockPath,
+          },
+        ],
+      }),
+    );
+    const okRes = await runDeliveryCli(["audit", "--input", goodReport]);
+    expect(okRes.rc, JSON.stringify(okRes.payload)).toBe(0);
+    expect(okRes.payload.ok).toBe(true);
+
+    const badLockPath = path.join(root, "bad-zhconvert.lock.json");
+    await fs.writeFile(
+      badLockPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: "quillbind-metadata-zhconvert",
+        provider: "https://zhconvert.org/",
+        notice: "notice",
+        target: "taiwan",
+        converter: "Taiwan",
+        language: "zh-Hant-TW",
+        inputSha256: "a".repeat(64),
+        revision: "dict-2026-11",
+        sourceFields: { title: "狼与辛香料" },
+        fields: { title: "狼與辛香料" },
+        entries: [
+          {
+            sourceSha256: sha256("狼与辛香料"),
+            outputSha256: "0".repeat(64),
+            text: "狼與辛香料",
+          },
+        ],
+        digest: "b".repeat(64),
+      }),
+    );
+
+    const badReport = path.join(root, "bad-author-zhcn.json");
+    await fs.writeFile(
+      badReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            source: { path: srcEpub, sha256: srcSha },
+            final: { path: outEpub, sha256: outSha },
+            language: "zh-Hans",
+            titleScript: "zh-Hant",
+            titleSourceScript: "zh-Hant",
+            authors: [
+              { name: "乔治·奥威尔", origin: "other" },
+              { name: "Keigo Higashino", origin: "japanese" },
+              { name: "Jimmy Liao", origin: "chinese-sphere" },
+              { name: "張愛玲", origin: "chinese-sphere", script: "zh-Hant" },
+              { name: "Unknown", origin: "mars" },
+            ],
+            synopsis: {
+              value: "故事簡介。",
+              script: "zh-TW",
+              sourceScript: "zh-Hant",
+            },
+          },
+          {
+            source: { path: srcEpub, sha256: srcSha },
+            final: { path: outEpub, sha256: outSha },
+            language: "zh-Hans",
+            zhconvertLock: badLockPath,
+          },
+        ],
+      }),
+    );
+    const badRes = await runDeliveryCli(["audit", "--input", badReport]);
+    expect(badRes.rc).toBe(1);
+    const badCodes = new Set(
+      (badRes.payload.issues as Array<{ code: string }>).map((i) => i.code),
+    );
+    for (const expectedCode of [
+      "AUTHOR_NAME_SCRIPT_MISMATCH",
+      "UNKNOWN_AUTHOR_ORIGIN",
+      "CHINESE_METADATA_NOT_ZH_CN",
+      "ZHCONVERT_LOCK_REQUIRED",
+      "ZHCONVERT_TARGET_MISMATCH",
+      "ZHCONVERT_EVIDENCE_INVALID",
     ]) {
       expect(badCodes.has(expectedCode), `Expected ${expectedCode}`).toBe(true);
     }

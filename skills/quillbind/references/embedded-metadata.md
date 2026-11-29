@@ -33,8 +33,8 @@ Write metadata directly into existing EPUB package OPFs and CBZ root `ComicInfo.
 | Selected field | CBZ root `ComicInfo.xml` (2.0 profile) | EPUB package metadata (2.0 / 3.0) |
 | --- | --- | --- |
 | Controlled library tags | Single `Genre` element, comma-separated canonical labels | One `dc:subject` per canonical label |
-| Title & synopsis ([synopsis only](bibliography.md#describe-the-work-not-the-file)) | `Title`, `Summary` | `dc:title`, `dc:description` |
-| Contributors | `Writer` (`aut`/`ant`), `Penciller` (`art`), `CoverArtist` (`ill`), `Editor` (`edt`); never flatten `trl`/`pht` into `Writer` (`COMICINFO_ROLE_UNSUPPORTED`) | `dc:creator` (`aut`) / `dc:contributor` with EPUB 3 `role` (`marc:relators`) or EPUB 2 `opf:role` |
+| Title & synopsis ([`zh-cn` for Chinese works](bibliography.md#chinese-metadata-normalization), [synopsis only](bibliography.md#describe-the-work-not-the-file)) | `Title`, `Summary` | `dc:title`, `dc:description` |
+| Contributors ([author name conventions](bibliography.md#author-name-conventions)) | `Writer` (`aut`/`ant`), `Penciller` (`art`), `CoverArtist` (`ill`), `Editor` (`edt`); never flatten `trl`/`pht` into `Writer` (`COMICINFO_ROLE_UNSUPPORTED`) | `dc:creator` (`aut`) / `dc:contributor` with EPUB 3 `role` (`marc:relators`) or EPUB 2 `opf:role` |
 | Series & position ([Arabic digits](series.md#arabic-series-positions-for-all-books)) | `Series`, `Number` (`Volume` and `Count` are distinct and untouched) | `belongs-to-collection` + `group-position` (EPUB 3) and/or `calibre:series` + `calibre:series_index` |
 | Publisher & imprint | `Publisher`, `Imprint` | `dc:publisher` |
 | Publication date | `Year`, optional `Month`, optional `Day` | `dc:date` retaining source precision |

@@ -8,6 +8,7 @@ import {
   auditFileTags,
   cleanBibliography,
   cleanRatings,
+  conversionTarget,
   normalizeSeries,
   resolveBookWalker,
   resolveBookWalkerSearch,
@@ -15,6 +16,7 @@ import {
   resolveCoverFetch,
   resolveEdition,
   resolveMetadata,
+  resolveMetadataZhconvert,
   type TagsDecision,
 } from "@quillbind/core";
 import { fail } from "@quillbind/core/errors";
@@ -31,6 +33,7 @@ export const METADATA_HELP = [
   "quillbind metadata bookwalker-search QUERY.json --output LOCK.json [--online]",
   "quillbind metadata catalog QUERY.json --output LOCK.json [--online]",
   "quillbind metadata edition SELECTION.json --output LOCK.json [--online|--page saved.html]",
+  "quillbind metadata zhconvert INPUT.json [--to china|simplified|traditional|taiwan|hongkong] --output LOCK.json [--online]",
   "quillbind metadata cover-fetch SELECTION.json --output cover.jpg|cover.png [--lock cover.lock.json] [--online]",
   "quillbind metadata resolve <book-directory> [--online]",
   "quillbind metadata bibliography-audit <file.epub|file.cbz> [--output plan.json]",
@@ -149,6 +152,25 @@ export async function runMetadataCommand(
           signal,
         }),
       };
+    case "zhconvert":
+      assertOnlyOptions(
+        values,
+        positionals,
+        3,
+        new Set(["json", "output", "online", "to"]),
+        "metadata zhconvert accepts one input file, --output, optional --to and optional --online",
+      );
+      return {
+        output: await resolveMetadataZhconvert(
+          required(third, "metadata zhconvert input JSON file"),
+          {
+            output: required(values.output, "--output lock.json"),
+            target: values.to ? conversionTarget(values.to) : undefined,
+            online: values.online,
+            signal,
+          },
+        ),
+      };
     case "cover-fetch":
       assertOnlyOptions(
         values,
@@ -255,7 +277,7 @@ export async function runMetadataCommand(
     default:
       fail(
         "COMMAND_UNKNOWN",
-        "Use metadata resolve, bookwalker, bookwalker-search, catalog, edition, cover-fetch, bibliography-audit, bibliography-clean, tags-audit, tags-apply, ratings-audit, ratings-clean, series-audit, series-normalize, cover-audit or cover-adopt",
+        "Use metadata resolve, bookwalker, bookwalker-search, catalog, edition, zhconvert, cover-fetch, bibliography-audit, bibliography-clean, tags-audit, tags-apply, ratings-audit, ratings-clean, series-audit, series-normalize, cover-audit or cover-adopt",
       );
   }
 }

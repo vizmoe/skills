@@ -36,7 +36,7 @@ Verify work identity, creators, work type (`light-novel` vs `manga` adaptation â
 
 | Edition scenario | Selection fields & rules |
 | --- | --- |
-| Chinese edition (`zh-Hant` or `zh-Hans`) with Taiwan volume | Supply both `japaneseUrl` and `translatedUrl`; Chinese bibliography comes from Taiwan without silent script transliteration; Taiwan series count is never a volume number. |
+| Chinese edition (`zh-Hant` or `zh-Hans`) with Taiwan volume | Supply both `japaneseUrl` and `translatedUrl`; adopt the Taiwan Chinese title, series and synopsis then convert them (and any Chinese-sphere contributor names) to `zh-cn` via `metadata zhconvert --to china` ([zhconvert.org](https://zhconvert.org/)), while adopting Japanese authors' native Japanese names (`ja`) from `japaneseUrl` per [author name conventions](bibliography.md#author-name-conventions); Taiwan series count is never a volume number. |
 | Japanese edition (`ja`) | Set `language: "ja"` and omit `translatedUrl`. |
 | Chinese edition with [no Taiwan volume](bibliography.md#no-taiwan-volume) | Fetch Japanese volume with `language: "ja"` (no `translatedUrl`) as evidence for direct OPF/ComicInfo maintenance only â€” never pass to `epub enrich` or `metadata resolve` for the Chinese book. |
 | Unnumbered standalone volume | Set `number: null`; decimal/fullwidth suffixes parse automatically and ambiguous numbering fails matching instead of guessing. |
@@ -65,7 +65,7 @@ bookwalker: metadata/bookwalker.lock.json
 | Step | Contract |
 | --- | --- |
 | `metadata resolve BOOK --json` | Fills missing `title`, `authors`, `description`, `language`, publisher, original date, series/position and contributor roles offline; surfaces disagreements as `BOOKWALKER_CONFLICT` warnings without editing `book.yaml`. |
-| Chinese synopsis with JP-only lock | Set `book.description` to the Chinese translation under [describe the work, not the file](bibliography.md#describe-the-work-not-the-file) before running `metadata resolve`. |
+| Chinese synopsis with JP-only lock | Set `book.description` to the `zh-cn` Chinese translation under [describe the work, not the file](bibliography.md#describe-the-work-not-the-file) before running `metadata resolve`. |
 | Tags & publication gates | Assign controlled `book.tags` via [tag management](tags.md) (retailer keywords are never auto-imported), and pass every [release gate](quality.md). |
 
 ## Supplement an existing EPUB

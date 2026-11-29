@@ -11,9 +11,9 @@ Apply this naming policy to any selected book series family across all book type
 
 | Component | Rule |
 | --- | --- |
-| Main series & subseries | Use one standard main-series name across the family. Retain an `official subseries` component (e.g., `SPIN OFF`) only when the publisher establishes its own subseries name and numbering, with one consistent spelling across its volumes. Work-type labels are never added to `main series` automatically. |
+| Main series & subseries | Use one standard main-series name across the family (unified to `zh-cn` via `metadata zhconvert --to china` for Chinese works including translated editions per [Chinese metadata normalization](bibliography.md#chinese-metadata-normalization)). Retain an `official subseries` component (e.g., `SPIN OFF`) only when the publisher establishes its own subseries name and numbering, with one consistent spelling across its volumes. Work-type labels are never added to `main series` automatically. |
 | Number formatting | ASCII parentheses and single ASCII spaces; pad integer parts to at least two digits (`(01)`, `(10)`, `(100)` — never truncate 3+ digits). Omit trailing space and `{volume title}` when no independent volume title exists. |
-| Volume title | Preserve original language, script, numeral characters, internal spaces and punctuation; never translate, script-convert or silently strip filesystem-illegal characters (`ILLEGAL_FILENAME_STEM`). |
+| Volume title | For Chinese works (including translated editions), unify Chinese titles to `zh-cn` via [zhconvert.org](https://zhconvert.org/) (`metadata zhconvert --to china`); for non-Chinese works preserve original language and script. Always preserve numeral characters, internal spaces and punctuation, and never silently strip filesystem-illegal characters (`ILLEGAL_FILENAME_STEM`). |
 
 ### Naming scope
 
@@ -46,12 +46,12 @@ Parsed in priority order by [scripts/skill-rules.ts](../scripts/skill-rules.ts) 
 | 3 | `local-insertion` | Neither official scheme exists (`unavailableEvidence` recorded); anchored to latest preceding main volume by **first publication** (`(06.5)` if sole extra at anchor, `(06.5-01)`, `(06.5-02)` for **all** extras sharing that anchor; post-final extras anchor to final main volume; never `(00.5)`). | `(06.5)` or `(06.5-01)` | `null` — local `.5` / `.5-ss` labels are filename/sort-only and never enter `dc:title`, `group-position`, `calibre:series_index` or ComicInfo `Number`. |
 
 ```text
-三體 (01) 地球往事
+三体 (01) 地球往事
 The Art of Computer Programming (01) Fundamental Algorithms
 TIGER×DRAGON (01)
-TIGER×DRAGON SPIN OFF (01) 幸福的櫻色龍捲風
+TIGER×DRAGON SPIN OFF (01) 幸福的樱色龙卷风
 某系列 (06) / 某系列 (06.5) 番外篇 / 某系列 (07)
-某系列 (06) / 某系列 (06.5-01) 外傳第一卷 / 某系列 (06.5-02) 外傳第二卷 / 某系列 (07)
+某系列 (06) / 某系列 (06.5-01) 外传第一卷 / 某系列 (06.5-02) 外传第二卷 / 某系列 (07)
 ```
 
 ## Generate and verify a reviewable plan

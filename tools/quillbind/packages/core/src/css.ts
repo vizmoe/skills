@@ -109,6 +109,61 @@ function lintDeclValueFunctions(
   });
 }
 
+export const VIEWPORT_UNIT_RE =
+  /\b\d+(?:\.\d+)?(?:[sld]?v[hwib]|[sld]?vmin|[sld]?vmax)\b/i;
+const VIEWPORT_VERTICAL_UNIT_RE = /\b\d+(?:\.\d+)?[sld]?v[hb]\b/i;
+const VIEWPORT_HORIZONTAL_UNIT_RE = /\b\d+(?:\.\d+)?[sld]?v[wi]\b/i;
+const ROTATION_FUNCTIONS = new Set([
+  "rotate",
+  "rotatex",
+  "rotatey",
+  "rotatez",
+  "rotate3d",
+]);
+
+export function hasNonZeroRotation(value: string): boolean {
+  let rotated = false;
+  valueParser(value).walk((node) => {
+    if (node.type !== "function") return;
+    if (!ROTATION_FUNCTIONS.has(node.value.toLowerCase())) return;
+    const args = valueParser
+      .stringify(node.nodes)
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const angle = args.at(-1) ?? "";
+    const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(?:deg|rad|grad|turn)?$/i.exec(
+      angle,
+    );
+    if (!match || Math.abs(Number.parseFloat(match[1]!)) > 1e-6) {
+      rotated = true;
+    }
+  });
+  return rotated;
+}
+
+export function hasCrossAxisViewportSizing(
+  decls: readonly { prop: string; value: string }[],
+): boolean {
+  let widthUsesVerticalViewport = false;
+  let heightUsesHorizontalViewport = false;
+  for (const decl of decls) {
+    const prop = decl.prop.toLowerCase();
+    const value = decl.value.toLowerCase();
+    if (
+      /^(?:(?:min|max)-)?width$/.test(prop) &&
+      VIEWPORT_VERTICAL_UNIT_RE.test(value)
+    )
+      widthUsesVerticalViewport = true;
+    if (
+      /^(?:(?:min|max)-)?height$/.test(prop) &&
+      VIEWPORT_HORIZONTAL_UNIT_RE.test(value)
+    )
+      heightUsesHorizontalViewport = true;
+  }
+  return widthUsesVerticalViewport && heightUsesHorizontalViewport;
+}
+
 function hasForbiddenLayout(prop: string, value: string): boolean {
   return (
     (prop === "display" && /grid|flex|none/.test(value)) ||
@@ -136,7 +191,7 @@ function lintDimensionAndBodyRules(
     mediaOnly && /^(?:(?:min|max)-)?(?:width|height)$/.test(prop);
   if (
     /^(animation|transition)/.test(prop) ||
-    (!mediaDimension && /\b\d+(?:\.\d+)?(?:vw|vh|vmin|vmax)\b/.test(value))
+    (!mediaDimension && VIEWPORT_UNIT_RE.test(value))
   )
     add(
       "CSS_VIEWPORT",
@@ -144,7 +199,10 @@ function lintDimensionAndBodyRules(
       line,
     );
   const allowedMediaHeight =
-    mediaOnly && /^(?:\d*\.)?\d+(?:em|rem|%|vh|vw|vmin|vmax)$/.test(value);
+    mediaOnly &&
+    /^(?:\d*\.)?\d+(?:em|rem|%|[sld]?v[hwib]|[sld]?vmin|[sld]?vmax)$/i.test(
+      value,
+    );
   if (
     ["height", "min-height", "max-height"].includes(prop) &&
     !["auto", "none", "inherit"].includes(value) &&
@@ -198,6 +256,15 @@ function lintDeclaration(decl: Declaration, add: AddDiagnostic) {
     add("CSS_ACTIVE", "Active CSS is forbidden", line);
   if (hasForbiddenLayout(prop, value))
     add("CSS_LAYOUT", "Unsupported, hidden, or inflexible layout", line);
+  if (
+    (prop === "transform" || prop === "-webkit-transform") &&
+    hasNonZeroRotation(value)
+  )
+    add(
+      "CSS_IMAGE_TRANSFORM",
+      "CSS rotation transform can clip or overlap content in paginated readers",
+      line,
+    );
   lintDimensionAndBodyRules(decl, prop, value, line, selectorInfo, add);
 }
 
@@ -285,6 +352,20 @@ export function lintCss(
         add(
           "CSS_AT_RULE",
           `Unsupported or unsafe @${rule.name}`,
+          rule.source?.start?.line,
+        );
+    });
+    tree.walkRules((rule) => {
+      const selectorInfo = classifyRuleSelector(rule.selector);
+      if (!selectorInfo.mediaOnly) return;
+      const decls: Declaration[] = [];
+      rule.walkDecls((decl) => {
+        decls.push(decl);
+      });
+      if (hasCrossAxisViewportSizing(decls))
+        add(
+          "CSS_IMAGE_TRANSFORM",
+          "Cross-axis viewport dimensions (width in vh with height in vw) indicate image rotation hacks that break paginated readers",
           rule.source?.start?.line,
         );
     });

@@ -86,6 +86,14 @@ export interface BilingualTranslationRules {
   rules: Record<string, string>;
 }
 
+export interface ImageLayoutRule {
+  scope: string;
+}
+
+export interface ImageLayoutRules {
+  hazards: Record<string, ImageLayoutRule>;
+}
+
 const defaultReferencesDir = fileURLToPath(
   new URL("../references", import.meta.url),
 );
@@ -640,4 +648,41 @@ export async function readBilingualTranslationRules(
     );
   }
   return { rules };
+}
+
+export async function readImageLayoutRules(
+  referencesDir: string = defaultReferencesDir,
+): Promise<ImageLayoutRules> {
+  const content = await fs.readFile(
+    path.join(referencesDir, "inspection.md"),
+    "utf8",
+  );
+  const rows = parseMarkdownSectionTables(
+    content,
+    "Paginated image-layout checks",
+  );
+  const hazards: Record<string, ImageLayoutRule> = {};
+  for (const row of rows) {
+    const code = singleCode(row["Code"], "Code");
+    checkRule(
+      !Object.hasOwn(hazards, code),
+      `Duplicate image-layout check code: ${code}`,
+    );
+    hazards[code] = { scope: singleCode(row["Scope"], "Scope") };
+  }
+  const requiredScopes: Record<string, string> = {
+    IMAGE_CONTAINER_FLEX_GRID: "static-css",
+    IMAGE_CONTAINER_VIEWPORT_HEIGHT: "static-css",
+    IMAGE_ROTATION_TRANSFORM: "static-css",
+    IMAGE_PLATFORM_SCRIPT: "static-script",
+    QA_IMAGE_OVERLAP: "browser-paginated",
+    QA_IMAGE_CLIP: "browser-paginated",
+  };
+  for (const [code, expectedScope] of Object.entries(requiredScopes)) {
+    checkRule(
+      hazards[code]?.scope === expectedScope,
+      `inspection.md must declare image-layout code "${code}" with scope "${expectedScope}"`,
+    );
+  }
+  return { hazards };
 }

@@ -63,7 +63,7 @@ Canonical publication output is [EPUB 3.3](https://www.w3.org/TR/epub-33/) (`ver
 | `build.json`, `preflight.json`, `metadata.json` | Source lock hashes, metadata readiness and release outcome (`pass` / `fail`) |
 | `epubcheck.json`, `epubcheck.txt` | Zero-error, zero-warning EPUBCheck conformance |
 | `ace/report.json`, `ace/report.html` | Automated accessibility (`automatedAccessibilityChecks: pass\|fail` — never claim WCAG certification or device testing) |
-| `qa/report.json`, `coverage.json`, screenshots | Browser QA across widths, zoom, font/line/color overrides, grayscale, pagination and link/note round trips (`full` by default, or explicit `stratified` with strategy, document count and unexecuted cases reported; `qaProjection` estimates screenshot storage beforehand) |
+| `qa/report.json`, `coverage.json`, screenshots | Browser QA across widths, zoom, font/line/color overrides, grayscale, multi-column pagination (including `QA_IMAGE_OVERLAP` and `QA_IMAGE_CLIP` checks; see [paginated image-layout checks](inspection.md#paginated-image-layout-checks)) and link/note round trips (`full` by default, or explicit `stratified` with strategy, document count and unexecuted cases reported; `qaProjection` estimates screenshot storage beforehand) |
 | `apple-books-lint.json`, `kindle-lint.json` | Platform guidelines and `distribution` status (relay `COVER_RESOLUTION_LOW` with path and dimensions without resizing original covers; technical lint does not guarantee store acceptance) |
 | `compression.json`, `reproducibility.json` | ZIP entry methods and repeated-build byte equality |
 | `repair/content-integrity.json`, `images.json`, `conversion.json` | Protected-content preservation, lossless image hashes and `zhconvert` dictionary/lock provenance |

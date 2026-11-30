@@ -17,7 +17,7 @@ export interface ReadingIssue {
 interface ReadingCheck {
   resource: string;
   expectedText: string;
-  mode: "default" | "large" | "dark";
+  mode: "default" | "large" | "dark" | "paginated";
 }
 
 function selectReadingDocuments(info: EpubInspection) {
@@ -38,8 +38,17 @@ function selectReadingDocuments(info: EpubInspection) {
   const illustrated = all.find(
     (p) => elements(info.documents.get(p)!, "img").length > 0,
   );
+  const illustratedChapter = all.find((p) => {
+    const doc = info.documents.get(p)!;
+    return (
+      elements(doc, "img").length > 0 &&
+      (elements(doc, "body", NS.xhtml)[0]?.textContent?.trim().length ?? 0) >
+        200
+    );
+  });
   if (main) selected.add(main);
   if (illustrated) selected.add(illustrated);
+  if (illustratedChapter) selected.add(illustratedChapter);
   for (let i = 1; i <= 4; i++)
     selected.add(all[Math.floor(((all.length - 1) * i) / 5)]);
   for (const item of info.manifest.filter((m) => m.properties.includes("nav")))
@@ -52,6 +61,8 @@ function readingModeStyle(mode: ReadingCheck["mode"]): string | undefined {
     return "html {font-size:200%!important} body,p,li {font-family:serif!important;line-height:1.8!important}";
   if (mode === "dark")
     return "html,body {color:#eee!important;background:#111!important;color-scheme:dark}";
+  if (mode === "paginated")
+    return "body {column-width:22em!important;column-gap:2em!important;height:40em!important}";
   return undefined;
 }
 
@@ -68,36 +79,166 @@ async function runReadingCheck(
 ) {
   checkAbort(options.signal);
   const { resource, expectedText, mode } = check;
-  const width = mode === "large" ? 320 : 390;
+  const width = mode === "large" ? 320 : mode === "paginated" ? 768 : 390;
   await page.setViewportSize({ width, height: 844 });
   await page.goto(`${options.origin}/${resource}`, {
     waitUntil: "load",
     timeout: 30000,
   });
-  const style = readingModeStyle(mode);
+  const isVertical = await page.evaluate(() => {
+    const htmlMode = getComputedStyle(document.documentElement).writingMode;
+    const bodyMode = getComputedStyle(document.body).writingMode;
+    return (
+      htmlMode.startsWith("vertical") ||
+      bodyMode.startsWith("vertical") ||
+      Array.from(document.body.children).some((el) =>
+        getComputedStyle(el).writingMode.startsWith("vertical"),
+      )
+    );
+  });
+  const style =
+    mode === "paginated" && isVertical ? undefined : readingModeStyle(mode);
   if (style) await page.addStyleTag({ content: style });
   await page.evaluate(() => document.fonts.ready);
-  const metrics = await page.evaluate((expected) => {
-    return {
-      textPreserved:
-        (document.body.textContent ?? "")
-          .normalize("NFC")
-          .replace(/\s+/g, " ")
-          .trim() === expected.normalize("NFC").replace(/\s+/g, " ").trim(),
-      missingImages: Array.from(document.images)
+  const metrics = await page.evaluate(
+    ({ expected, paginated, vertical }) => {
+      const walker = document.createTreeWalker(
+        document.body,
+        NodeFilter.SHOW_TEXT,
+      );
+      const textRects: DOMRect[] = [];
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (
+          !node.textContent?.trim() ||
+          ["STYLE", "SCRIPT", "NOSCRIPT"].includes(
+            node.parentElement?.tagName ?? "",
+          )
+        )
+          continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        for (const rect of Array.from(range.getClientRects())) {
+          if (rect.width > 0 && rect.height > 0) textRects.push(rect);
+        }
+      }
+      const images = Array.from(document.images);
+      const missingImages = images
         .filter((image) => !image.complete || image.naturalWidth === 0)
-        .map((image) => image.getAttribute("src")),
-      overflow: document.documentElement.scrollWidth > innerWidth + 2,
-      content: Boolean(
-        document.body.textContent?.trim() ||
-        document.querySelector("img,svg image"),
-      ),
-    };
-  }, expectedText);
+        .map((image) => image.getAttribute("src"));
+      const visibleImages = images
+        .map((image) => {
+          const rect = image.getBoundingClientRect();
+          const cs = getComputedStyle(image);
+          const fontSize = Number.parseFloat(cs.fontSize) || 16;
+          return {
+            ok:
+              image.complete &&
+              image.naturalWidth > 0 &&
+              cs.display !== "none" &&
+              cs.visibility !== "hidden" &&
+              Number(cs.opacity) > 0 &&
+              rect.width > 0 &&
+              rect.height > 0,
+            rect,
+            isInline: cs.display === "inline" && rect.height <= fontSize * 2.2,
+          };
+        })
+        .filter((entry) => entry.ok);
+
+      let imageOverlaps = 0;
+      for (let i = 0; i < visibleImages.length; i++) {
+        const img = visibleImages[i]!;
+        const minOverlap = img.isInline ? 4 : 2;
+        const minArea = img.isInline ? 25 : 16;
+        const hitsText = textRects.some((tr) => {
+          const ox =
+            Math.min(img.rect.right, tr.right) -
+            Math.max(img.rect.left, tr.left);
+          const oy =
+            Math.min(img.rect.bottom, tr.bottom) -
+            Math.max(img.rect.top, tr.top);
+          return ox > minOverlap && oy > minOverlap && ox * oy >= minArea;
+        });
+        const hitsImage = visibleImages.some((other, j) => {
+          if (i === j) return false;
+          const ox =
+            Math.min(img.rect.right, other.rect.right) -
+            Math.max(img.rect.left, other.rect.left);
+          const oy =
+            Math.min(img.rect.bottom, other.rect.bottom) -
+            Math.max(img.rect.top, other.rect.top);
+          return ox > 2 && oy > 2 && ox * oy >= 16;
+        });
+        if (hitsText || hitsImage) imageOverlaps++;
+      }
+
+      let clippedImages = 0;
+      if (!vertical) {
+        if (paginated) {
+          const bodyRect = document.body.getBoundingClientRect();
+          const bodyStyle = getComputedStyle(document.body);
+          const padLeft = Number.parseFloat(bodyStyle.paddingLeft) || 0;
+          const padRight = Number.parseFloat(bodyStyle.paddingRight) || 0;
+          const contentWidth = Math.max(1, bodyRect.width - padLeft - padRight);
+          const rawColW = Number.parseFloat(bodyStyle.columnWidth);
+          const rawGap = Number.parseFloat(bodyStyle.columnGap) || 0;
+          let colWidth = contentWidth;
+          if (Number.isFinite(rawColW) && rawColW > 0) {
+            const count = Math.max(
+              1,
+              Math.floor((contentWidth + rawGap) / (rawColW + rawGap)),
+            );
+            colWidth = (contentWidth - rawGap * (count - 1)) / count;
+          }
+          for (const img of visibleImages) {
+            if (
+              img.rect.width > colWidth + 2 ||
+              img.rect.left < bodyRect.left - 2 ||
+              img.rect.top < bodyRect.top - 2 ||
+              img.rect.bottom > bodyRect.bottom + 2
+            )
+              clippedImages++;
+          }
+        } else {
+          for (const img of visibleImages) {
+            if (img.rect.left < -2 || img.rect.right > innerWidth + 2)
+              clippedImages++;
+          }
+        }
+      }
+
+      return {
+        textPreserved:
+          (document.body.textContent ?? "")
+            .normalize("NFC")
+            .replace(/\s+/g, " ")
+            .trim() === expected.normalize("NFC").replace(/\s+/g, " ").trim(),
+        missingImages,
+        overflow:
+          paginated || vertical
+            ? false
+            : document.documentElement.scrollWidth > innerWidth + 2,
+        imageOverlaps,
+        clippedImages,
+        content: Boolean(
+          document.body.textContent?.trim() ||
+          document.querySelector("img,svg image"),
+        ),
+      };
+    },
+    {
+      expected: expectedText,
+      paginated: mode === "paginated",
+      vertical: isVertical,
+    },
+  );
   const checks = [
     ["TEXT_CHANGED", !metrics.textPreserved],
     ["IMAGE_MISSING", metrics.missingImages.length > 0],
     ["HORIZONTAL_OVERFLOW", metrics.overflow],
+    ["IMAGE_OVERLAP", metrics.imageOverlaps > 0],
+    ["IMAGE_CLIP", metrics.clippedImages > 0],
     ["EMPTY_PAGE", !metrics.content],
   ] as const;
   for (const [code, failed] of checks) {
@@ -153,7 +294,7 @@ export async function readingQa(
       if (!packaged) continue;
       const expectedText =
         elements(packaged, "body", NS.xhtml)[0]?.textContent ?? "";
-      for (const mode of ["default", "large", "dark"] as const)
+      for (const mode of ["default", "large", "dark", "paginated"] as const)
         checks.push({ resource, expectedText, mode });
     }
     let chain = Promise.resolve();

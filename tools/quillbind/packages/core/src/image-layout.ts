@@ -1,0 +1,421 @@
+import type { Element } from "@xmldom/xmldom";
+import postcss, { type Declaration } from "postcss";
+import selectorParser from "postcss-selector-parser";
+import {
+  VIEWPORT_UNIT_RE,
+  hasCrossAxisViewportSizing,
+  hasNonZeroRotation,
+} from "./css.js";
+import type { EpubInspection } from "./epub-types.js";
+import { diagnostic } from "./errors.js";
+import type { Diagnostic } from "./model.js";
+import { EPUB } from "./standards.js";
+import { attr, elements, NS } from "./xml.js";
+
+export const IMAGE_LAYOUT_HAZARD_CODES = [
+  "IMAGE_CONTAINER_FLEX_GRID",
+  "IMAGE_CONTAINER_VIEWPORT_HEIGHT",
+  "IMAGE_ROTATION_TRANSFORM",
+  "IMAGE_PLATFORM_SCRIPT",
+] as const;
+
+export type ImageLayoutHazardCode = (typeof IMAGE_LAYOUT_HAZARD_CODES)[number];
+
+const FLEX_GRID_RE = /\b(?:inline-)?(?:flex|grid)\b/i;
+const HEIGHT_PROP_RE = /^(?:(?:min|max)-)?height$/i;
+const PLATFORM_SNIFF_RE =
+  /\bnavigator\s*\.\s*(?:userAgent|platform|userAgentData|vendor|appVersion)\b/i;
+const DOC_IMAGES_RE = /\bdocument\s*\.\s*images\b/;
+const IMAGE_QUERY_RE =
+  /querySelector(?:All)?\s*\(\s*['"][^'"]*\bimg\b|getElementsByTagName\s*\(\s*['"]img['"]/i;
+const TRANSFORM_MUTATION_RE =
+  /\.style\s*\.\s*(?:webkit)?[Tt]ransform\b|\brotate\s*\(/i;
+const LAYOUT_MUTATION_RE =
+  /\bclassList\s*\.\s*(?:add|remove|toggle)\b|\.className\b|\.style\s*\.\s*(?:width|height|maxWidth|maxHeight|display|transform|webkitTransform)\b/i;
+const IMAGE_CONTAINER_CLASS_RE = /['"](?:kuchie|illus)['"]/i;
+
+interface ElementSignature {
+  tag: string;
+  classes: ReadonlySet<string>;
+  id: string;
+}
+
+interface SubjectSelector {
+  tag?: string;
+  classes: string[];
+  id?: string;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function elementSignature(el: Element): ElementSignature {
+  return {
+    tag: (el.localName ?? "").toLowerCase(),
+    classes: new Set(
+      attr(el, "class")
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((name) => name.toLowerCase()),
+    ),
+    id: attr(el, "id").toLowerCase(),
+  };
+}
+
+function extractSubjectSelectors(selector: string): SubjectSelector[] {
+  const subjects: SubjectSelector[] = [];
+  try {
+    selectorParser((selectors) => {
+      selectors.each((item) => {
+        const lastCombinator = item.nodes.findLastIndex(
+          (node) => node.type === "combinator",
+        );
+        const terminal = item.nodes.slice(lastCombinator + 1);
+        const tag = terminal
+          .find((node) => node.type === "tag")
+          ?.value.toLowerCase();
+        const classes = terminal
+          .filter((node) => node.type === "class")
+          .map((node) => node.value.toLowerCase());
+        const id = terminal
+          .find((node) => node.type === "id")
+          ?.value.toLowerCase();
+        if (tag || classes.length || id) subjects.push({ tag, classes, id });
+      });
+    }).processSync(selector);
+  } catch {
+    return [];
+  }
+  return subjects;
+}
+
+function matchesSignature(
+  subject: SubjectSelector,
+  sig: ElementSignature,
+): boolean {
+  if (subject.tag && subject.tag !== sig.tag) return false;
+  if (subject.id && subject.id !== sig.id) return false;
+  return subject.classes.every((cls) => sig.classes.has(cls));
+}
+
+function inspectInlineStyle(
+  styleText: string,
+  source: string,
+  label: string,
+  isImage: boolean,
+  add: (code: ImageLayoutHazardCode, message: string, line?: number) => void,
+) {
+  let root: postcss.Root;
+  try {
+    root = postcss.parse(styleText, { from: source });
+  } catch {
+    return;
+  }
+  const decls: Declaration[] = [];
+  root.walkDecls((decl) => {
+    decls.push(decl);
+  });
+  checkDeclarations(decls, label, isImage, !isImage, add);
+}
+
+function checkDeclarations(
+  decls: readonly Declaration[],
+  label: string,
+  targetsImage: boolean,
+  targetsContainer: boolean,
+  add: (code: ImageLayoutHazardCode, message: string, line?: number) => void,
+): boolean {
+  let hasRotation = false;
+  for (const decl of decls) {
+    const prop = decl.prop.toLowerCase();
+    const value = decl.value.trim();
+    const line = decl.source?.start?.line;
+    if (targetsContainer && prop === "display" && FLEX_GRID_RE.test(value)) {
+      add(
+        "IMAGE_CONTAINER_FLEX_GRID",
+        `Image container (${label}) uses display: ${value}, which can cause multi-column pagination overlap in paginated readers`,
+        line,
+      );
+    }
+    if (
+      targetsContainer &&
+      HEIGHT_PROP_RE.test(prop) &&
+      VIEWPORT_UNIT_RE.test(value)
+    ) {
+      add(
+        "IMAGE_CONTAINER_VIEWPORT_HEIGHT",
+        `Image container (${label}) sets ${prop}: ${value} with viewport units, which mismatches paginated column height and can overlap or clip content`,
+        line,
+      );
+    }
+    if (
+      (targetsImage || targetsContainer) &&
+      (prop === "transform" || prop === "-webkit-transform") &&
+      hasNonZeroRotation(value)
+    ) {
+      hasRotation = true;
+      add(
+        "IMAGE_ROTATION_TRANSFORM",
+        `Image layout (${label}) applies CSS rotation (${prop}: ${value}), which can clip or overlap content in paginated readers`,
+        line,
+      );
+    }
+  }
+  if (targetsImage && hasCrossAxisViewportSizing(decls)) {
+    hasRotation = true;
+    add(
+      "IMAGE_ROTATION_TRANSFORM",
+      `Image layout (${label}) swaps width/height viewport axes (vh/vw), indicating a rotation hack that breaks paginated readers`,
+      decls[0]?.source?.start?.line,
+    );
+  }
+  return hasRotation;
+}
+
+function collectDocumentContext(
+  info: EpubInspection,
+  addForSource: (
+    source: string,
+  ) => (code: ImageLayoutHazardCode, message: string, line?: number) => void,
+) {
+  const imageElements: ElementSignature[] = [];
+  const imageAncestors: ElementSignature[] = [];
+  const seenImages = new Set<string>();
+  const seenAncestors = new Set<string>();
+  const inlineStyles: { source: string; css: string }[] = [];
+  const inlineScripts: { source: string; code: string }[] = [];
+
+  const pushUnique = (
+    sig: ElementSignature,
+    list: ElementSignature[],
+    seen: Set<string>,
+  ) => {
+    const key = `${sig.tag}#${sig.id}.${[...sig.classes].sort().join(".")}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      list.push(sig);
+    }
+  };
+
+  for (const [source, doc] of info.documents) {
+    const add = addForSource(source);
+    for (const styleEl of elements(doc, "style", NS.xhtml)) {
+      const css = styleEl.textContent ?? "";
+      if (css.trim()) inlineStyles.push({ source, css });
+    }
+    for (const scriptEl of elements(doc, "script", NS.xhtml)) {
+      if (!attr(scriptEl, "src") && scriptEl.textContent?.trim()) {
+        inlineScripts.push({ source, code: scriptEl.textContent });
+      }
+    }
+    const mediaNodes = [
+      ...elements(doc, "img", NS.xhtml),
+      ...elements(doc, "svg"),
+    ];
+    for (const media of mediaNodes) {
+      const sig = elementSignature(media);
+      pushUnique(sig, imageElements, seenImages);
+      const inline = attr(media, "style");
+      if (inline.trim())
+        inspectInlineStyle(inline, source, `<${sig.tag} style>`, true, add);
+      let parent = media.parentNode;
+      while (parent && parent.nodeType === 1) {
+        const el = parent as Element;
+        const tag = (el.localName ?? "").toLowerCase();
+        if (tag === "body" || tag === "html") break;
+        const ancestorSig = elementSignature(el);
+        pushUnique(ancestorSig, imageAncestors, seenAncestors);
+        const parentStyle = attr(el, "style");
+        if (parentStyle.trim())
+          inspectInlineStyle(
+            parentStyle,
+            source,
+            `<${ancestorSig.tag} style>`,
+            false,
+            add,
+          );
+        parent = el.parentNode;
+      }
+    }
+  }
+  return { imageElements, imageAncestors, inlineStyles, inlineScripts };
+}
+
+function inspectStylesheet(
+  css: string,
+  source: string,
+  imageElements: readonly ElementSignature[],
+  imageAncestors: readonly ElementSignature[],
+  rotationClasses: Set<string>,
+  add: (code: ImageLayoutHazardCode, message: string, line?: number) => void,
+) {
+  let root: postcss.Root;
+  try {
+    root = postcss.parse(css, { from: source });
+  } catch {
+    return;
+  }
+  root.walkRules((rule) => {
+    const subjects = extractSubjectSelectors(rule.selector);
+    if (!subjects.length) return;
+    const targetsImage = subjects.some(
+      (subject) =>
+        subject.tag === "img" ||
+        subject.tag === "svg" ||
+        imageElements.some((sig) => matchesSignature(subject, sig)),
+    );
+    const targetsContainer = subjects.some(
+      (subject) =>
+        subject.tag !== "html" &&
+        subject.tag !== "body" &&
+        imageAncestors.some((sig) => matchesSignature(subject, sig)),
+    );
+    if (!targetsImage && !targetsContainer) return;
+    const decls: Declaration[] = [];
+    rule.walkDecls((decl) => {
+      decls.push(decl);
+    });
+    const hasRotation = checkDeclarations(
+      decls,
+      rule.selector.replace(/\s+/g, " ").trim(),
+      targetsImage,
+      targetsContainer,
+      add,
+    );
+    if (hasRotation && targetsImage) {
+      for (const subject of subjects) {
+        if (subject.tag === "img" || subject.tag === "svg") {
+          for (const cls of subject.classes) rotationClasses.add(cls);
+        }
+      }
+    }
+  });
+}
+
+function stripJsComments(code: string): string {
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i]!;
+    const next = code[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && next !== undefined) {
+        out += next;
+        i++;
+      } else if (ch === quote) {
+        quote = "";
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < code.length && code[i] !== "\n") i++;
+      out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < code.length && !(code[i] === "*" && code[i + 1] === "/")) i++;
+      i++;
+      out += " ";
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") quote = ch;
+    out += ch;
+  }
+  return out;
+}
+
+function hasPlatformImageMutation(
+  rawCode: string,
+  rotationClasses: ReadonlySet<string>,
+): boolean {
+  const code = stripJsComments(rawCode);
+  if (!PLATFORM_SNIFF_RE.test(code)) return false;
+  const hasDocImages = DOC_IMAGES_RE.test(code);
+  const hasImageQuery = IMAGE_QUERY_RE.test(code);
+  const hasTransform = TRANSFORM_MUTATION_RE.test(code);
+  const hasLayoutMutation = LAYOUT_MUTATION_RE.test(code);
+  const hasImageContainerClass = IMAGE_CONTAINER_CLASS_RE.test(code);
+  const togglesRotationClass = [...rotationClasses].some((cls) =>
+    new RegExp(
+      `classList\\s*\\.\\s*(?:add|remove|toggle)\\s*\\(\\s*['"]${escapeRegExp(cls)}['"]`,
+      "i",
+    ).test(code),
+  );
+  return (
+    (hasDocImages && hasLayoutMutation) ||
+    ((hasDocImages || hasImageQuery) && hasTransform) ||
+    (hasImageContainerClass && hasLayoutMutation) ||
+    ((hasDocImages || hasImageQuery) && togglesRotationClass)
+  );
+}
+
+/** Static, non-executing check for CSS and script patterns that break paginated image layout across readers. */
+export function inspectImageLayout(info: EpubInspection): Diagnostic[] {
+  const diagnostics: Diagnostic[] = [];
+  const seen = new Set<string>();
+  const addForSource =
+    (source: string) =>
+    (code: ImageLayoutHazardCode, message: string, line?: number) => {
+      const key = `${code}|${source}|${line ?? ""}|${message}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      diagnostics.push({
+        ...diagnostic(code, message, source, EPUB, "warning"),
+        ...(line !== undefined ? { line } : {}),
+      });
+    };
+
+  const { imageElements, imageAncestors, inlineStyles, inlineScripts } =
+    collectDocumentContext(info, addForSource);
+  const rotationClasses = new Set<string>();
+
+  for (const [source, entry] of info.entries) {
+    if (!source.toLowerCase().endsWith(".css")) continue;
+    inspectStylesheet(
+      entry.bytes.toString("utf8"),
+      source,
+      imageElements,
+      imageAncestors,
+      rotationClasses,
+      addForSource(source),
+    );
+  }
+  for (const style of inlineStyles) {
+    inspectStylesheet(
+      style.css,
+      style.source,
+      imageElements,
+      imageAncestors,
+      rotationClasses,
+      addForSource(style.source),
+    );
+  }
+
+  const manifestTypes = new Map(
+    info.manifest.map((item) => [item.path, item.mediaType.toLowerCase()]),
+  );
+  const scriptSources: { source: string; code: string }[] = [...inlineScripts];
+  for (const [source, entry] of info.entries) {
+    const mediaType = manifestTypes.get(source) ?? "";
+    if (
+      source.toLowerCase().endsWith(".js") ||
+      mediaType.includes("javascript") ||
+      mediaType.includes("ecmascript")
+    ) {
+      scriptSources.push({ source, code: entry.bytes.toString("utf8") });
+    }
+  }
+  for (const script of scriptSources) {
+    if (hasPlatformImageMutation(script.code, rotationClasses)) {
+      addForSource(script.source)(
+        "IMAGE_PLATFORM_SCRIPT",
+        "Script combines user-agent/platform sniffing with image layout or rotation mutation, causing divergent image rendering across desktop and mobile/e-ink readers",
+      );
+    }
+  }
+
+  return diagnostics;
+}

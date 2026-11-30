@@ -2,7 +2,7 @@
 
 ## Select the intended outcome
 
-For ordinary repairs intended for personal reading, preserve the source EPUB version, metadata and reading order. Use a reading plan and `repair-copy`. The copy applies only structurally safe changes, verifies protected content and byte idempotence, runs EPUBCheck and platform lints, and performs a bounded browser smoke test. Existing conformance or semantic findings remain explicit in the report. This operation produces a reading copy, not a publication release; full publication QA and Ace are recorded as not run.
+For ordinary repairs intended for personal reading, preserve the source EPUB version, metadata and reading order. Use a reading plan and `repair-copy`. The copy applies only structurally safe changes, verifies protected content and byte idempotence, runs EPUBCheck and platform lints, and performs a bounded browser smoke test (including a multi-column `paginated` check for `IMAGE_OVERLAP` and `IMAGE_CLIP`). Existing conformance or semantic findings — including `review-required` `image-container-layout` and `image-rotation-layout` hazards from [paginated image-layout checks](inspection.md#paginated-image-layout-checks) — remain explicit in the report. This operation produces a reading copy, not a publication release; full publication QA and Ace are recorded as not run.
 
 ```sh
 node <skill-directory>/scripts/quillbind.ts epub repair-plan original.epub --purpose reading --output plan.json --json

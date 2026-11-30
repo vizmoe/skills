@@ -48,6 +48,8 @@ $quillbind 将 /absolute/path/to/volume-01 的漫画扫图制作为 CBZ，使用
 
 单独请求的脚本弹窗检查见[注释验证](../../../skills/quillbind/references/notes.md)：默认只做静态结构盘点，自动识别标准 `epub:type="noteref"` / `role="doc-noteref"`、外层包裹式 `noteref` 及多看 `duokan-footnote` / `duokan-footnote-item` 约定（静态盘点、`repair-copy` 与套书拆分共用该识别规则）。请求交互验证时，在受限 Chromium 环境中按指定的点击、键盘、悬停或触摸用例验证自包含 DOM 脚本；依赖阅读器宿主原生拦截（如多看、KOReader、Readest、Apple Books 无脚本弹窗）或私有 JS Bridge 的书籍保持静态检查与字节保留。结构问题与交互结果分别报告，不能据此宣称 Apple Books/Kindle 原生弹窗兼容。
 
+EPUB 静态检查、修复审计与浏览器分页 QA 同步覆盖[分页图片排版检查](../../../skills/quillbind/references/inspection.md#paginated-image-layout-checks)：静态识别图片容器的 `display: flex`/`grid`、视口高度单位（`vh`/`svh`/`dvh`/`lvh`）、非零 CSS 图片旋转及跨轴 `vh`/`vw` 缩放技巧，以及结合 `navigator.userAgent`/`platform` 嗅探修改图片排版的脚本；浏览器 `qa` 与抽样 `readingQa` 在多列分页下检测图文重叠（`QA_IMAGE_OVERLAP` / `IMAGE_OVERLAP`）和图片裁切越界（`QA_IMAGE_CLIP` / `IMAGE_CLIP`）。
+
 ## 开发
 
 修改该技能、安装辅助脚本或运行时时，阅读[维护指南](development.md)，其中链接行为用例、领域规则来源和专项测试。运行时另有[维护约定](../../../tools/quillbind/AGENTS.md)及[开发指南](../../../tools/quillbind/docs/development.md)。公共目录与安装检查见 [CONTRIBUTING.md](../../../CONTRIBUTING.md#本地验证)，运行时的回归与出版检查保留在其工作区中。

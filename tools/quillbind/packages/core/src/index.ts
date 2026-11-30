@@ -168,6 +168,11 @@ export type {
 } from "./novel-model.js";
 export { inspectionSummary, formatInspection } from "./inspection.js";
 export type { InspectionReport } from "./inspection.js";
+export {
+  inspectImageLayout,
+  IMAGE_LAYOUT_HAZARD_CODES,
+} from "./image-layout.js";
+export type { ImageLayoutHazardCode } from "./image-layout.js";
 export { VERSION } from "./runtime.js";
 
 /** Supported workflows; EPUB publication retains every EPUB release gate. */

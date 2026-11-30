@@ -6,6 +6,7 @@ import {
   readBibliographyRules,
   readBilingualTranslationRules,
   readDeliveryRules,
+  readImageLayoutRules,
   readNamingRules,
   readParallelWorkflowRules,
   readPdfRules,
@@ -40,16 +41,25 @@ async function runDeliveryCli(
 describe("reference rule table parser", () => {
   it("parses all reference rule tables and detects table mutations", async () => {
     const refsDir = path.join(SKILL_DIR, "references");
-    const [tags, naming, bibliography, delivery, parallel, pdf, bilingual] =
-      await Promise.all([
-        readWorkTypeTagRules(refsDir),
-        readNamingRules(refsDir),
-        readBibliographyRules(refsDir),
-        readDeliveryRules(refsDir),
-        readParallelWorkflowRules(refsDir),
-        readPdfRules(refsDir),
-        readBilingualTranslationRules(refsDir),
-      ]);
+    const [
+      tags,
+      naming,
+      bibliography,
+      delivery,
+      parallel,
+      pdf,
+      bilingual,
+      imageLayout,
+    ] = await Promise.all([
+      readWorkTypeTagRules(refsDir),
+      readNamingRules(refsDir),
+      readBibliographyRules(refsDir),
+      readDeliveryRules(refsDir),
+      readParallelWorkflowRules(refsDir),
+      readPdfRules(refsDir),
+      readBilingualTranslationRules(refsDir),
+      readImageLayoutRules(refsDir),
+    ]);
 
     expect(tags["light-novel"]).toEqual({
       required: "Literature.Light Novel",
@@ -123,6 +133,33 @@ describe("reference rule table parser", () => {
     expect(bilingual.rules["independent-verification"]).toBe(
       "verifier-required",
     );
+    expect(imageLayout.hazards).toEqual({
+      IMAGE_CONTAINER_FLEX_GRID: { scope: "static-css" },
+      IMAGE_CONTAINER_VIEWPORT_HEIGHT: { scope: "static-css" },
+      IMAGE_ROTATION_TRANSFORM: { scope: "static-css" },
+      IMAGE_PLATFORM_SCRIPT: { scope: "static-script" },
+      QA_IMAGE_OVERLAP: { scope: "browser-paginated" },
+      QA_IMAGE_CLIP: { scope: "browser-paginated" },
+    });
+
+    const tmpImg = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-rules-img-"),
+    );
+    tempDirs.push(tmpImg);
+    const copiedImg = path.join(tmpImg, "references");
+    await fs.cp(refsDir, copiedImg, { recursive: true });
+    const inspMd = path.join(copiedImg, "inspection.md");
+    await fs.writeFile(
+      inspMd,
+      (await fs.readFile(inspMd, "utf8")).replace(
+        "| `QA_IMAGE_OVERLAP` | `browser-paginated` |",
+        "| `QA_IMAGE_OVERLAP` | `optional` |",
+      ),
+      "utf8",
+    );
+    await expect(readImageLayoutRules(copiedImg)).rejects.toMatchObject({
+      code: "RULE_TABLE_INVALID",
+    });
 
     const tmp1 = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-rules-1-"));
     tempDirs.push(tmp1);
@@ -1219,6 +1256,101 @@ describe("delivery audit helper", () => {
       "ZHCONVERT_LOCK_REQUIRED",
       "ZHCONVERT_TARGET_MISMATCH",
       "ZHCONVERT_EVIDENCE_INVALID",
+    ]) {
+      expect(badCodes.has(expectedCode), `Expected ${expectedCode}`).toBe(true);
+    }
+  });
+
+  it("validates optional imageLayoutCheck evidence and rejects unresolved hazards, overlaps, clips, or unknown codes on completed items", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-img-layout-audit-"),
+    );
+    tempDirs.push(root);
+    const srcEpub = path.join(root, "src.epub");
+    const outEpub = path.join(root, "out.epub");
+    await fs.writeFile(srcEpub, "src-epub");
+    await fs.writeFile(outEpub, "out-epub");
+    const srcSha = sha256("src-epub");
+    const outSha = sha256("out-epub");
+
+    const okReport = path.join(root, "ok.json");
+    await fs.writeFile(
+      okReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            source: { path: srcEpub, sha256: srcSha },
+            final: { path: outEpub, sha256: outSha },
+            imageLayoutCheck: {
+              status: "pass",
+              hazards: [],
+              paginatedOverlaps: 0,
+              clippedImages: 0,
+            },
+          },
+        ],
+      }),
+    );
+    const okRes = await runDeliveryCli(["audit", "--input", okReport]);
+    expect(okRes.rc, JSON.stringify(okRes.payload)).toBe(0);
+    expect(okRes.payload.ok).toBe(true);
+
+    const planReport = path.join(root, "plan-only.json");
+    await fs.writeFile(
+      planReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "plan-only",
+        items: [
+          {
+            source: { path: srcEpub, sha256: srcSha },
+            imageLayoutCheck: {
+              status: "fail",
+              hazards: ["IMAGE_CONTAINER_FLEX_GRID", "IMAGE_PLATFORM_SCRIPT"],
+              paginatedOverlaps: 2,
+              clippedImages: 1,
+            },
+          },
+        ],
+      }),
+    );
+    const planRes = await runDeliveryCli(["audit", "--input", planReport]);
+    expect(planRes.rc, JSON.stringify(planRes.payload)).toBe(0);
+    expect(planRes.payload.ok).toBe(true);
+
+    const badReport = path.join(root, "bad.json");
+    await fs.writeFile(
+      badReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            source: { path: srcEpub, sha256: srcSha },
+            final: { path: outEpub, sha256: outSha },
+            imageLayoutCheck: {
+              status: "fail",
+              hazards: ["IMAGE_CONTAINER_FLEX_GRID", "BOGUS_HAZARD"],
+              paginatedOverlaps: 3,
+              clippedImages: 1,
+            },
+          },
+        ],
+      }),
+    );
+    const badRes = await runDeliveryCli(["audit", "--input", badReport]);
+    expect(badRes.rc).toBe(1);
+    const badCodes = new Set(
+      (badRes.payload.issues as Array<{ code: string }>).map((i) => i.code),
+    );
+    for (const expectedCode of [
+      "IMAGE_LAYOUT_CHECK_INVALID",
+      "IMAGE_LAYOUT_HAZARDS_UNRESOLVED",
+      "IMAGE_LAYOUT_OVERLAP_UNRESOLVED",
+      "IMAGE_LAYOUT_CLIP_UNRESOLVED",
+      "IMAGE_LAYOUT_CHECK_FAILED",
     ]) {
       expect(badCodes.has(expectedCode), `Expected ${expectedCode}`).toBe(true);
     }

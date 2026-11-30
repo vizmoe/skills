@@ -7,10 +7,12 @@ import {
   readBibliographyRules,
   readBilingualTranslationRules,
   readDeliveryRules,
+  readImageLayoutRules,
   readPdfRules,
   type BibliographyRules,
   type BilingualTranslationRules,
   type DeliveryStatusRule,
+  type ImageLayoutRules,
   type PdfRules,
 } from "./skill-rules.ts";
 import {
@@ -30,6 +32,7 @@ import {
   auditItemPdfEvidence,
   auditItemTranslationEvidence,
 } from "./audit-evidence.ts";
+import { auditItemImageLayoutEvidence } from "./audit-layout.ts";
 import {
   auditItemAuthorAndZhCnPolicy,
   auditItemEditionClass,
@@ -247,6 +250,7 @@ async function auditDeliveryItem(
   bibRules: BibliographyRules,
   pdfRules: PdfRules,
   translationRules: BilingualTranslationRules,
+  imageLayoutRules: ImageLayoutRules,
 ): Promise<AuditIssue[]> {
   const sourceObj =
     object(rawItem) && object(rawItem.source) ? rawItem.source : null;
@@ -278,19 +282,32 @@ async function auditDeliveryItem(
       label,
       translationRules,
     )),
+    ...auditItemImageLayoutEvidence(
+      rawItem,
+      reportStatus,
+      label,
+      imageLayoutRules,
+    ),
   );
   return issues;
 }
 
 async function auditDelivery(reportPath: string, beforePath?: string) {
-  const [bibRules, deliveryRules, pdfRules, translationRules, reportInput] =
-    await Promise.all([
-      readBibliographyRules(),
-      readDeliveryRules(),
-      readPdfRules(),
-      readBilingualTranslationRules(),
-      readInput(reportPath),
-    ]);
+  const [
+    bibRules,
+    deliveryRules,
+    pdfRules,
+    translationRules,
+    imageLayoutRules,
+    reportInput,
+  ] = await Promise.all([
+    readBibliographyRules(),
+    readDeliveryRules(),
+    readPdfRules(),
+    readBilingualTranslationRules(),
+    readImageLayoutRules(),
+    readInput(reportPath),
+  ]);
   const report = reportInput.value;
   check(
     object(report) &&
@@ -324,6 +341,7 @@ async function auditDelivery(reportPath: string, beforePath?: string) {
         bibRules,
         pdfRules,
         translationRules,
+        imageLayoutRules,
       ),
     ),
   );

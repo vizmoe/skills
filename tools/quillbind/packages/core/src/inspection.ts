@@ -7,6 +7,7 @@ import { localTarget } from "./paths.js";
 import { sha256 } from "./hash.js";
 import { diagnostic } from "./errors.js";
 import { inspectNotes } from "./epub-notes.js";
+import { inspectImageLayout } from "./image-layout.js";
 import type { Diagnostic } from "./model.js";
 
 const NCX = NS.ncx;
@@ -505,6 +506,8 @@ export function describeInspection(info: EpubInspection, size: number) {
   const brokenReferences = references.filter((r) =>
     ["unsafe", "missing-resource", "missing-fragment"].includes(r.resolution),
   );
+  const imageLayoutDiagnostics = inspectImageLayout(info);
+  diagnostics.push(...imageLayoutDiagnostics);
   const resources = buildResourceList(info, references);
   return {
     schemaVersion: 1,
@@ -541,6 +544,7 @@ export function describeInspection(info: EpubInspection, size: number) {
       covers: covers.length,
       brokenReferences: brokenReferences.length,
       inspectionWarnings: diagnostics.length,
+      imageLayoutHazards: imageLayoutDiagnostics.length,
       validation: "not-run" as const,
       externalResourcesFetched: false,
     },
@@ -589,5 +593,5 @@ export function formatInspection(report: InspectionReport) {
     report.summary.tocEntries
       .map((toc) => `${toc.format}: ${toc.count}`)
       .join(", ") || "not found";
-  return `${report.title || "(no title)"}\nEPUB package ${report.version} · ${report.language || "(no language)"}\nPackage: ${report.packagePath}\nSHA-256: ${report.sha256}\nReading order: ${report.summary.spineItems} items (${report.summary.nonLinearItems} non-linear)\nContents: ${contents}\nResources: ${report.summary.resources} · Cover associations: ${report.summary.covers}\nBroken references: ${report.summary.brokenReferences} · Inspection warnings: ${report.summary.inspectionWarnings}\nNotes: ${report.notes.references.length} references (${report.notes.kind}); interactions not run\nMaintenance limitations: ${report.unsupported.join(", ") || "none detected"}\nInspection only; conformance, browser QA and platform checks were not run.\nUse --json for metadata records, navigation trees and resource references.\n`;
+  return `${report.title || "(no title)"}\nEPUB package ${report.version} · ${report.language || "(no language)"}\nPackage: ${report.packagePath}\nSHA-256: ${report.sha256}\nReading order: ${report.summary.spineItems} items (${report.summary.nonLinearItems} non-linear)\nContents: ${contents}\nResources: ${report.summary.resources} · Cover associations: ${report.summary.covers}\nBroken references: ${report.summary.brokenReferences} · Inspection warnings: ${report.summary.inspectionWarnings} · Image layout hazards: ${report.summary.imageLayoutHazards}\nNotes: ${report.notes.references.length} references (${report.notes.kind}); interactions not run\nMaintenance limitations: ${report.unsupported.join(", ") || "none detected"}\nInspection only; conformance, browser QA and platform checks were not run.\nUse --json for metadata records, navigation trees and resource references.\n`;
 }

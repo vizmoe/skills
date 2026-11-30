@@ -28,7 +28,7 @@ Block images use semantic figures and center within the available line: horizont
 
 Existing EPUB [repair](repair.md) also centers structurally standalone images, including linked images and figures with separate captions. It preserves the original XHTML structure, authored image dimensions, caption alignment and image bytes. Mixed text and multi-image rows retain their layout; repair does not add new-book image optimization or responsive sizing.
 
-Inline images scale with surrounding text at `1em` and stay in the text flow. Author CSS may use relative image dimensions, including viewport units, without imposing fixed text heights. Captions and alternative text remain text. Browser QA tests the packaged result, including image placement at narrow and wide viewport sizes in both themes. Platform lint is not a claim of testing on vendor devices.
+Inline images scale with surrounding text at `1em` and stay in the text flow. Author CSS may use relative image dimensions, including viewport units on `img`/`svg`, without imposing fixed heights, flex/grid image containers, non-zero CSS rotations, or cross-axis `vh`/`vw` rotation hacks that break CSS multi-column pagination. Captions and alternative text remain text. Static inspection (`inspectImageLayout` in `inspect` / `epub audit` / `repair-plan`), `lintCss`, and browser QA (`qa-pagination.ts`, `qa-page.ts`, `reading-qa.ts`) check both CSS/script hazards and rendered multi-column image–text overlap (`QA_IMAGE_OVERLAP` / `IMAGE_OVERLAP`) and clipping (`QA_IMAGE_CLIP` / `IMAGE_CLIP`). Platform lint is not a claim of testing on vendor devices.
 
 Sources checked: 2026-09-05. Lossless guarantees apply to Quillbind's EPUB; processing by a distribution service is outside this pipeline.
 

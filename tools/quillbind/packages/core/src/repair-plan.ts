@@ -11,8 +11,9 @@ import { missingFontFaces, missingFontSources } from "./repair-fonts.js";
 import { repairableCss } from "./repair-css.js";
 import { readingReflowNeeded } from "./repair-reflow.js";
 import { inspectNotes } from "./epub-notes.js";
+import { inspectImageLayout } from "./image-layout.js";
 
-export const REPAIR_RULE_VERSION = "1.3.0";
+export const REPAIR_RULE_VERSION = "1.4.0";
 
 export interface RepairAction {
   ruleId: string;
@@ -468,6 +469,33 @@ function planStylesheetActions(info: EpubInspection, add: AddPlanAction) {
   }
 }
 
+function planImageLayoutActions(info: EpubInspection, add: AddPlanAction) {
+  for (const finding of inspectImageLayout(info)) {
+    const resource = finding.source ?? info.packagePath;
+    if (
+      finding.code === "IMAGE_CONTAINER_FLEX_GRID" ||
+      finding.code === "IMAGE_CONTAINER_VIEWPORT_HEIGHT"
+    ) {
+      add(
+        "image-container-layout",
+        "review-required",
+        resource,
+        finding.message,
+      );
+    } else if (
+      finding.code === "IMAGE_ROTATION_TRANSFORM" ||
+      finding.code === "IMAGE_PLATFORM_SCRIPT"
+    ) {
+      add(
+        "image-rotation-layout",
+        "review-required",
+        resource,
+        finding.message,
+      );
+    }
+  }
+}
+
 export function planFromBytes(
   input: Uint8Array | EpubInspection,
   purpose: RepairPlan["purpose"] = "publication",
@@ -482,6 +510,7 @@ export function planFromBytes(
   planManifestActions(info, add);
   planDocumentActions(info, add);
   planStylesheetActions(info, add);
+  planImageLayoutActions(info, add);
   if (
     discoveryMetaFields.some(
       (key) =>

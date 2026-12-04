@@ -3,6 +3,7 @@ import type { EpubInspection } from "./epub-types.js";
 import { attr, elements, NS, removeNode } from "./xml.js";
 import { localTarget } from "./paths.js";
 import { sha256 } from "./hash.js";
+import { detectUnlinkedNoteCalloutsInEpub } from "./unlinked-notes.js";
 
 const tokens = (value: string) => value.split(/\s+/).filter(Boolean);
 const hasType = (el: Element, type: string) =>
@@ -320,6 +321,14 @@ export function inspectNotes(info: EpubInspection) {
       .filter(isNoteReferenceCandidate)
       .map((el) => inspectNoteReference(source, el, ids, add)),
   );
+  for (const unlinked of detectUnlinkedNoteCalloutsInEpub(info)) {
+    add(
+      "UNLINKED_NOTE_CALLOUT",
+      unlinked.source,
+      `${unlinked.count} unlinked superscript note callout(s) (${unlinked.sampleLabels.join(", ")}) alongside a Notes/References section; run epub link-notes to link them`,
+      "warning",
+    );
+  }
   const canPreserve =
     scriptedDocuments.length > 0 &&
     references.length > 0 &&

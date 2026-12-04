@@ -25,6 +25,7 @@ import { relative } from "../xhtml.js";
 import { attr, elements, NS, xml } from "../xml.js";
 import { pack } from "../zip.js";
 import {
+  buildBookNoteRegistry,
   buildChapterBuckets,
   renderChapterBucket,
   type ChapterBucket,
@@ -223,6 +224,9 @@ export async function checkPdfChapter(
 
   const { buckets, warnings: bucketWarnings } =
     buildChapterBuckets(effectiveSpec);
+  const fullBookNotes = buildBookNoteRegistry(
+    buildChapterBuckets(spec).buckets,
+  );
   let selectedBuckets = buckets;
   if (options.chapter !== undefined) {
     const idx = Math.trunc(options.chapter) - 1;
@@ -343,6 +347,7 @@ export async function checkPdfChapter(
         registerImage,
         figureProvenance,
         pageListItems,
+        bookNotes: fullBookNotes,
       });
       diagnostics.push(
         ...checkChapterRenderedLinks(rendered.chapterXhtml, bucket),

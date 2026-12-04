@@ -13,6 +13,7 @@ import {
   inspectionSummary,
   isKindlePath,
   isPdfPath,
+  linkEpubNotes,
   repairDirectory,
   repairEpub,
   repairReadingCopy,
@@ -35,6 +36,7 @@ export const EPUB_HELP = {
     "quillbind epub split-plan <file.epub|file.mobi|file.azw3> --output plan.json",
     "quillbind epub split <file.epub|file.mobi|file.azw3> --plan plan.json --output new-directory",
     "quillbind epub check-notes <file.epub> [--execute-scripts] [--cases CASES.json] [--reports DIRECTORY]",
+    "quillbind epub link-notes <file.epub> [--output linked.epub] [--plan plan.json] [--dry-run] [--reports DIRECTORY]",
     "quillbind epub repair <file.epub> --plan plan.json --output repaired.epub",
   ],
   transform: [
@@ -103,6 +105,16 @@ export async function runEpubCommand(ctx: CliContext): Promise<CommandResult> {
         output: await checkNotes(file, {
           executeScripts: values["execute-scripts"],
           cases: values.cases ? await readJson(values.cases) : undefined,
+          reports: values.reports,
+          signal,
+        }),
+      };
+    case "link-notes":
+      return {
+        output: await linkEpubNotes(file, {
+          output: values.output,
+          plan: values.plan,
+          dryRun: values["dry-run"],
           reports: values.reports,
           signal,
         }),

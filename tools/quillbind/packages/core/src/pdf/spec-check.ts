@@ -19,6 +19,7 @@ import {
 import { parsePdfPageSelection } from "./render-complexity.js";
 import { detectLineGeometryFromImage } from "./render-tiles.js";
 import { checkStitchSymmetry, detectCharsetAnomalies } from "./shard-lint.js";
+import { detectUnlinkedNoteCalloutsInSpec } from "../unlinked-notes.js";
 import {
   collectPageTranscribedLines,
   validateSpecFootnotes,
@@ -115,6 +116,7 @@ const HIGH_SIGNAL_WARNING_CODES = new Set([
   "PDF_QA_LINE_COUNT_DRIFT",
   "PDF_QA_NUMERIC_SIGN_ANOMALY",
   "PDF_QA_CHARSET_ANOMALY",
+  "UNLINKED_NOTE_CALLOUT",
   "STITCH_ASYMMETRIC",
   "STITCH_ORPHAN_PARAGRAPH",
   "STITCH_ORPHAN_TABLE",
@@ -211,6 +213,7 @@ export async function checkPdfSpec(
   const fnDiagnostics = validateSpecFootnotes(spec.pages, {
     checkPairing: true,
   });
+  const unlinkedNoteDiagnostics = detectUnlinkedNoteCalloutsInSpec(spec);
   const stitchDiagnostics = checkStitchSymmetry(targetPages);
   const verSpec: PdfSpec = selectedPages
     ? { ...spec, pages: targetPages }
@@ -228,6 +231,7 @@ export async function checkPdfSpec(
 
     for (const d of [
       ...fnDiagnostics,
+      ...unlinkedNoteDiagnostics,
       ...stitchDiagnostics,
       ...verDiagnostics,
     ]) {

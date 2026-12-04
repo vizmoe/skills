@@ -42,8 +42,28 @@ export function mdPlain(node: MdNode): string {
   return node.value ?? node.children?.map(mdPlain).join("") ?? "";
 }
 
+const GLOBAL_NOTE_PREFIX_RE = /^(?:en|ref|note)[:-]/iu;
+
+/** Return true for book-wide/cross-chapter note IDs ([^en:...], [^ref:...], [^note:...]). */
+export function isGlobalNoteId(rawId: string): boolean {
+  return GLOBAL_NOTE_PREFIX_RE.test(rawId.trim());
+}
+
+/** Extract a clean reader-facing superscript label for global IDs like "en:1" -> "1" or "en:ch1-3" -> "3". */
+export function defaultNoteDisplayLabel(rawId: string): string {
+  const clean = rawId.trim();
+  if (!isGlobalNoteId(clean)) return clean;
+  const suffix = clean.replace(/^(?:en|ref|note)[:-]/iu, "");
+  const trailingNum = /(?:^|[-_.:])(\d+)$/u.exec(suffix);
+  return trailingNum ? trailingNum[1]! : suffix || clean;
+}
+
 export function namespaceFootnoteId(rawId: string, pageNumber: number): string {
   const clean = rawId.trim();
+  if (isGlobalNoteId(clean)) {
+    // Normalize ":" to "-" so generated XHTML id attributes remain valid XML NCNames.
+    return clean.replace(/:/gu, "-");
+  }
   if (/^p\d+-/u.test(clean)) return clean;
   return `p${pageNumber}-${clean.replace(/^fn-/u, "")}`;
 }
@@ -114,7 +134,10 @@ export function collectFootnoteDefs(
         });
       } else {
         footnoteDefs.set(id, {
-          label: node.label ?? node.identifier,
+          label:
+            node.label && node.label !== node.identifier
+              ? node.label
+              : defaultNoteDisplayLabel(node.identifier),
           node,
         });
       }
@@ -175,10 +198,14 @@ export function compileMarkdownInlines(
       case "footnoteReference": {
         const rawId = node.identifier ?? "1";
         const fnId = namespaceFootnoteId(rawId, ctx.pageNumber);
+        const displayLabel =
+          node.label && node.label !== rawId
+            ? node.label
+            : defaultNoteDisplayLabel(rawId);
         out.push({
           kind: "noteref",
           id: fnId,
-          label: node.label ?? rawId,
+          label: displayLabel,
         });
         break;
       }

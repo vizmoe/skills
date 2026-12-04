@@ -19,9 +19,9 @@ import {
 } from "../args.js";
 
 export const PDF_HELP = [
-  "quillbind pdf inspect <file.pdf> [--pages RANGE] [--shard-size N | --token-budget N] [--render-dir DIR] [--dpi N] [--tiles]",
-  "quillbind pdf init-spec <file.pdf> --output SPEC.json [--theme literature|technical] [--pages RANGE] [--shard-size N | --token-budget N] [--render-dir DIR] [--dpi N] [--tiles] [--assets-dir DIR]",
-  "quillbind pdf shard-init <base-spec.json> --output SHARDS_DIR [--format md|json] [--render-manifest MANIFEST.json]",
+  "quillbind pdf inspect <file.pdf> [--pages RANGE] [--shard-size N | --token-budget N] [--render-dir DIR] [--dpi N] [--tiles] [--force-render]",
+  "quillbind pdf init-spec <file.pdf> --output SPEC.json [--theme literature|technical] [--pages RANGE] [--shard-size N | --token-budget N] [--render-dir DIR] [--dpi N] [--tiles] [--force-render] [--assets-dir DIR]",
+  "quillbind pdf shard-init <base-spec.json> --output SHARDS_DIR [--format md|json] [--render-manifest MANIFEST.json] [--include-ocr-draft]",
   "quillbind pdf validate-shard <shard-or-page-file-or-dir>",
   "quillbind pdf check-spec <spec.json> [--render-manifest MANIFEST.json] [--verification VERIFICATION.json]",
   "quillbind pdf merge-shards <base-spec.json> --shards PATHS --output MERGED.json",
@@ -46,6 +46,7 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
           renderDir: values["render-dir"],
           dpi: parsePositiveInt(values.dpi, "--dpi"),
           tiles: values.tiles,
+          forceRender: values["force-render"],
           signal,
         }),
       };
@@ -62,6 +63,7 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
           renderDir: values["render-dir"],
           dpi: parsePositiveInt(values.dpi, "--dpi"),
           tiles: values.tiles,
+          forceRender: values["force-render"],
           assetsDir: values["assets-dir"],
           signal,
         }),
@@ -78,6 +80,7 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
           {
             format: fmt,
             renderManifest: values["render-manifest"],
+            includeOcrDraft: values["include-ocr-draft"],
           },
         ),
       };

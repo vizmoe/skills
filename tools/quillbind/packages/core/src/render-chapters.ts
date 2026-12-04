@@ -295,7 +295,7 @@ async function renderBlock(
     case "pagebreak":
       return [
         value.title
-          ? `<span class="pagebreak" id="${e(value.id)}" epub:type="pagebreak" role="doc-pagebreak" aria-label="${e(value.title)}"/>`
+          ? `<span class="pagebreak" id="${e(value.id)}" epub:type="pagebreak" role="doc-pagebreak" title="${e(value.title)}"/>`
           : `<hr class="pagebreak" id="${e(value.id)}"/>`,
       ];
     case "bibliography":

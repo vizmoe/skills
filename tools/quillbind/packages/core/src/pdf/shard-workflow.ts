@@ -43,6 +43,7 @@ export async function initPdfSpec(
     renderDir?: string;
     dpi?: number;
     tiles?: boolean;
+    forceRender?: boolean;
     assetsDir?: string;
     signal?: AbortSignal;
   } = {},
@@ -142,6 +143,7 @@ export async function initPdfShards(
   options: {
     format?: "md" | "json";
     renderManifest?: string;
+    includeOcrDraft?: boolean;
   } = {},
 ): Promise<{
   status: "pass";
@@ -196,6 +198,7 @@ export async function initPdfShards(
           spec,
           p,
           manifestByPage.get(p.page),
+          { includeOcrDraft: options.includeOcrDraft },
         );
         await fs.writeFile(mdPath, content, { flag: "wx" });
         files.push(mdPath);
@@ -279,6 +282,7 @@ async function resolveShardInputs(shardInput: string): Promise<string[]> {
   return resolveShardInputFiles(shardInput, {
     missingMessage: (resolved) => `Shard input does not exist: ${resolved}`,
     emptyMessage: "No shard JSON or per-page Markdown files found",
+    filenameFilter: /^(?:p\d+\.(?:md|json)|shard-[^/\\]+\.(?:md|json))$/iu,
   });
 }
 

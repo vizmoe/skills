@@ -491,28 +491,50 @@ export function stitchPdfPagesInPlace(pages: PdfSpecPage[]): void {
     const next = pages[i + 1];
     if (next.page !== cur.page + 1) continue;
 
+    const findLastStitchablePara = (blocks: PdfBlock[]) => {
+      for (let idx = blocks.length - 1; idx >= 0; idx--) {
+        const b = blocks[idx];
+        if (b.kind === "paragraph") return b;
+        if (b.kind !== "figure" && b.kind !== "table") return undefined;
+      }
+      return undefined;
+    };
+    const findFirstStitchablePara = (blocks: PdfBlock[]) => {
+      for (let idx = 0; idx < blocks.length; idx++) {
+        const b = blocks[idx];
+        if (b.kind === "paragraph") return b;
+        if (b.kind !== "figure" && b.kind !== "table") return undefined;
+      }
+      return undefined;
+    };
+
     const lastBlock = cur.blocks[cur.blocks.length - 1];
     const firstBlock = next.blocks[0];
-    if (lastBlock?.kind === "paragraph" && firstBlock?.kind === "paragraph") {
+    const lastPara = findLastStitchablePara(cur.blocks);
+    const firstPara = findFirstStitchablePara(next.blocks);
+    const directPair =
+      lastBlock?.kind === "paragraph" && firstBlock?.kind === "paragraph";
+    if (lastPara && firstPara) {
       const explicitlyBlocked =
-        lastBlock.stitchWithNextPage === false ||
-        firstBlock.continueFromPrevPage === false;
+        lastPara.stitchWithNextPage === false ||
+        firstPara.continueFromPrevPage === false;
       if (!explicitlyBlocked) {
         const explicitPair =
-          lastBlock.stitchWithNextPage === true ||
-          firstBlock.continueFromPrevPage === true;
+          lastPara.stitchWithNextPage === true ||
+          firstPara.continueFromPrevPage === true;
         const heuristicMatch =
-          lastBlock.stitchWithNextPage === undefined &&
-          firstBlock.continueFromPrevPage === undefined &&
-          (lastBlock.voice ?? "body") === (firstBlock.voice ?? "body") &&
-          lastBlock.text.trim().length > 0 &&
-          !SENTENCE_END_RE.test(lastBlock.text.trim());
+          directPair &&
+          lastPara.stitchWithNextPage === undefined &&
+          firstPara.continueFromPrevPage === undefined &&
+          (lastPara.voice ?? "body") === (firstPara.voice ?? "body") &&
+          lastPara.text.trim().length > 0 &&
+          !SENTENCE_END_RE.test(lastPara.text.trim());
         if (explicitPair || heuristicMatch) {
-          if (lastBlock.stitchWithNextPage === undefined) {
-            lastBlock.stitchWithNextPage = true;
+          if (lastPara.stitchWithNextPage === undefined) {
+            lastPara.stitchWithNextPage = true;
           }
-          if (firstBlock.continueFromPrevPage === undefined) {
-            firstBlock.continueFromPrevPage = true;
+          if (firstPara.continueFromPrevPage === undefined) {
+            firstPara.continueFromPrevPage = true;
           }
         }
       }

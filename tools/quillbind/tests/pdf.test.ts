@@ -64,6 +64,7 @@ import {
 } from "../packages/core/src/pdf-shard.js";
 import { run } from "../packages/core/src/process.js";
 import { browserPath } from "../packages/core/src/qa-environment.js";
+import { runQa } from "../packages/core/src/qa.js";
 import { repoRoot } from "../packages/core/src/runtime.js";
 import { validateInternal } from "../packages/core/src/validate.js";
 
@@ -3001,4 +3002,296 @@ describe("Incremental scanned-PDF OCR/bookmark repair (P0-1, P1-B3)", () => {
       }),
     ).rejects.toMatchObject({ code: "OUTPUT_EXISTS" });
   });
+
+  it("renders H1 inline noterefs, deduplicates colophon lines, emits dc:date, and passes browser qa on doc-pagebreak", async () => {
+    const root = await makeTempDir();
+    const epubOut = path.join(root, "h1-noteref.epub");
+    const spec: PdfSpec = {
+      schemaVersion: PDF_SPEC_SCHEMA_VERSION,
+      kind: "quillbind-pdf-spec",
+      theme: "literature",
+      source: {
+        path: path.join(root, "h1-noteref.pdf"),
+        sha256: "c".repeat(64),
+        pdfVersion: "1.6",
+        pageCount: 1,
+        classification: "digital",
+      },
+      metadata: {
+        title: "H1 Footnote & Pagebreak Study",
+        authors: ["Ada Author"],
+        language: "zh-CN",
+        description: "Verify H1 inline noterefs and accessible pagebreaks.",
+        publisher: "Example Press",
+        date: "2020-04",
+        isbn: "978-7-5228-0776-8",
+        tags: ["Literature.Essays"],
+        modified: "2026-12-02T00:00:00Z",
+      },
+      frontmatter: {
+        titlepage: {
+          title: "H1 Footnote & Pagebreak Study",
+          authors: ["Ada Author"],
+        },
+        includeTitlepage: true,
+        includeColophon: true,
+        colophon: {
+          publisher: "Example Press",
+          isbn: "978-7-5228-0776-8",
+          lines: [
+            "Example Press",
+            "ISBN 978-7-5228-0776-8",
+            "2020年4月第1版",
+            "2020年4月第1版",
+          ],
+        },
+      },
+      outline: [],
+      shards: [{ id: "shard-01", pageStart: 1, pageEnd: 1 }],
+      pages: [
+        {
+          page: 1,
+          widthPt: 595,
+          heightPt: 842,
+          rotate: 0,
+          classification: "digital",
+          ocrTrust: "digital-native",
+          blocks: [
+            {
+              kind: "heading",
+              level: 1,
+              text: "再现不可见之物1",
+              inlines: [
+                { kind: "text", text: "再现不可见之物" },
+                { kind: "noteref", id: "p1-1", label: "1" },
+              ],
+            },
+            {
+              kind: "paragraph",
+              text: "正文段落验证章节标题脚注与分页标记。",
+            },
+          ],
+          footnotes: [{ id: "p1-1", label: "1", text: "本文译者注。" }],
+        },
+      ],
+    };
+
+    const built = await renderPdfSpecToEpub(spec, root);
+    await fs.writeFile(epubOut, built.bytes);
+    const info = inspectBytes(built.bytes, true);
+    const opf = info.entries.get("EPUB/package.opf")!.bytes.toString();
+    expect(opf).toContain("<dc:date>2020-04</dc:date>");
+    const colophon = info.entries.get("EPUB/colophon.xhtml")!.bytes.toString();
+    expect(colophon.match(/Example Press/g)).toHaveLength(1);
+    expect(colophon.match(/ISBN 978-7-5228-0776-8/g)).toHaveLength(1);
+    expect(colophon.match(/2020年4月第1版/g)).toHaveLength(1);
+    const ch1 = info.entries.get("EPUB/text/ch-001.xhtml")!.bytes.toString();
+    expect(ch1).toContain(
+      '<h1 id="ch-001-title">再现不可见之物<a epub:type="noteref" role="doc-noteref"',
+    );
+    expect(ch1).toContain('role="doc-pagebreak" title="1"');
+    expect(ch1).not.toContain('role="doc-pagebreak" aria-label=');
+    const toc = info.entries.get("EPUB/toc.xhtml")!.bytes.toString();
+    expect(toc).toContain(">再现不可见之物</a>");
+    expect(toc).not.toContain("再现不可见之物1");
+
+    const qa = await runQa(epubOut, { reports: path.join(root, "qa-reports") });
+    expect(qa.status, JSON.stringify(qa.diagnostics)).toBe("pass");
+    expect(qa.automatedAccessibilityChecks).toBe("pass");
+    expect(qa.diagnostics).toEqual([]);
+  }, 120_000);
+
+  it("emits clean scan skeletons by default, ignores stray notes in shard dirs, and stitches across floating figures/tables", async () => {
+    const root = await makeTempDir();
+    const figPath = path.join(root, "fig-1.png");
+    await makeSyntheticPagePng(figPath);
+
+    const scanSpec: PdfSpec = {
+      schemaVersion: PDF_SPEC_SCHEMA_VERSION,
+      kind: "quillbind-pdf-spec",
+      source: {
+        path: path.join(root, "scan.pdf"),
+        sha256: "d".repeat(64),
+        pdfVersion: "1.6",
+        pageCount: 2,
+        classification: "scanned",
+      },
+      metadata: {
+        title: "Float Deferral & Clean Draft Test",
+        authors: ["Test Author"],
+        language: "en",
+        description: "Test clean scan drafts and float deferral stitching.",
+        tags: [],
+      },
+      frontmatter: { includeTitlepage: true, includeColophon: false },
+      outline: [],
+      shards: [{ id: "shard-01", pageStart: 1, pageEnd: 2 }],
+      pages: [
+        {
+          page: 1,
+          widthPt: 595,
+          heightPt: 842,
+          rotate: 0,
+          classification: "scanned",
+          ocrTrust: "unverified-embedded",
+          rawOcrDraft: "garbled OCR text",
+          blocks: [{ kind: "paragraph", text: "garbled OCR text" }],
+          footnotes: [],
+        },
+        {
+          page: 2,
+          widthPt: 595,
+          heightPt: 842,
+          rotate: 0,
+          classification: "digital",
+          ocrTrust: "digital-native",
+          blocks: [{ kind: "paragraph", text: "Clean digital text." }],
+          footnotes: [],
+        },
+      ],
+    };
+    const specPath = path.join(root, "scan.spec.json");
+    await json(specPath, scanSpec);
+
+    const cleanDir = path.join(root, "shards-clean");
+    const cleanInit = await initPdfShards(specPath, cleanDir, { format: "md" });
+    const p1Clean = await fs.readFile(cleanInit.shards[0].files[0], "utf8");
+    const p2Clean = await fs.readFile(cleanInit.shards[0].files[1], "utf8");
+    expect(p1Clean).not.toContain("garbled OCR text");
+    expect(p2Clean).toContain("Clean digital text.");
+
+    await fs.writeFile(
+      path.join(cleanDir, "shard-01", "p0001-notes.md"),
+      "Not a valid shard file at all!",
+    );
+    const valClean = await validatePdfShard(cleanDir);
+    expect(valClean.status).toBe("pass");
+    expect(valClean.filesChecked).toBe(2);
+
+    const optInDir = path.join(root, "shards-with-draft");
+    const optInInit = await initPdfShards(specPath, optInDir, {
+      format: "md",
+      includeOcrDraft: true,
+    });
+    const p1OptIn = await fs.readFile(optInInit.shards[0].files[0], "utf8");
+    expect(p1OptIn).toContain("garbled OCR text");
+
+    const stitchSpec: PdfSpec = {
+      ...scanSpec,
+      pages: [
+        {
+          page: 1,
+          widthPt: 595,
+          heightPt: 842,
+          rotate: 0,
+          classification: "digital",
+          ocrTrust: "digital-native",
+          blocks: [
+            { kind: "heading", level: 1, text: "Chapter 1" },
+            {
+              kind: "paragraph",
+              id: "p1-tail",
+              text: "The market moved decisively",
+              inlines: [
+                { kind: "text", text: "The " },
+                { kind: "text", text: "market", italic: true },
+                { kind: "text", text: " moved decisively" },
+              ],
+              stitchWithNextPage: true,
+            },
+            {
+              kind: "figure",
+              src: "fig-1.png",
+              alt: "Chart 1",
+              caption: "Figure 1-1.",
+            },
+          ],
+          footnotes: [],
+        },
+        {
+          page: 2,
+          widthPt: 595,
+          heightPt: 842,
+          rotate: 0,
+          classification: "digital",
+          ocrTrust: "digital-native",
+          blocks: [
+            {
+              kind: "table",
+              caption: "Table 1-1.",
+              head: [[{ header: true, scope: "col", text: "Col" }]],
+              body: [[{ text: "Val" }]],
+            },
+            {
+              kind: "paragraph",
+              continueFromPrevPage: true,
+              text: "higher on strong volume.",
+              inlines: [{ kind: "text", text: "higher on strong volume." }],
+            },
+            {
+              kind: "paragraph",
+              text: "Completed paragraph.",
+              stitchWithNextPage: false,
+            },
+          ],
+          footnotes: [],
+        },
+      ],
+    };
+
+    const built = await renderPdfSpecToEpub(stitchSpec, root);
+    expect(built.warnings).toEqual([]);
+    const ch1 = inspectBytes(built.bytes, true)
+      .entries.get("EPUB/text/ch-001.xhtml")!
+      .bytes.toString();
+    expect(ch1).toContain(
+      "The <em>market</em> moved decisively higher on strong volume.",
+    );
+    const paraPos = ch1.indexOf("moved decisively higher on strong volume.");
+    const figPos = ch1.indexOf("Figure 1-1.");
+    const tblPos = ch1.indexOf("Table 1-1.");
+    expect(paraPos).toBeGreaterThan(-1);
+    expect(figPos).toBeGreaterThan(paraPos);
+    expect(tblPos).toBeGreaterThan(figPos);
+
+    const compiled = compilePdfPageMarkdown(
+      `---\npage: 2\n---\n\n::continue-prev{target="p1-tail"}\n\nBound continuation.\n\n::stitch-next{id="p2-tail"}\n`,
+      "p0002.md",
+    );
+    expect(compiled.diagnostics).toEqual([]);
+    expect(compiled.blocks[0]).toMatchObject({
+      kind: "paragraph",
+      continueFromPrevPage: true,
+      stitchTarget: "p1-tail",
+      stitchWithNextPage: true,
+      id: "p2-tail",
+    });
+
+    const scanPdf = path.join(root, "guard.pdf");
+    await fs.writeFile(scanPdf, buildScannedPdf());
+    const renderDir = path.join(root, "renders");
+    const firstInspect = await inspectPdf(scanPdf, {
+      renderDir,
+      dpi: 72,
+      tiles: false,
+    });
+    expect(firstInspect.renderedPages).toHaveLength(3);
+    const reused = await inspectPdf(scanPdf, {
+      renderDir,
+      dpi: 72,
+      tiles: false,
+    });
+    expect(reused.renderManifestSha256).toBe(firstInspect.renderManifestSha256);
+    await expect(
+      inspectPdf(scanPdf, { renderDir, pages: "1", dpi: 72, tiles: false }),
+    ).rejects.toMatchObject({ code: "OUTPUT_EXISTS" });
+    const forced = await inspectPdf(scanPdf, {
+      renderDir,
+      pages: "1",
+      dpi: 72,
+      tiles: false,
+      forceRender: true,
+    });
+    expect(forced.renderedPages).toHaveLength(1);
+  }, 60_000);
 });

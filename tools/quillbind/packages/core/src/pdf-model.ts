@@ -226,12 +226,14 @@ export const pdfBlockSchema = z.discriminatedUnion("kind", [
   }),
   z.strictObject({
     kind: z.literal("paragraph"),
+    id: z.string().min(1).optional(),
     voice: z
       .enum(["body", "epigraph", "quote", "verse", "dialogue", "signature"])
       .optional(),
     align: z.enum(["left", "center", "right", "justify"]).optional(),
     gapBefore: z.union([z.boolean(), z.number().nonnegative()]).optional(),
     continueFromPrevPage: z.boolean().optional(),
+    stitchTarget: z.string().min(1).optional(),
     stitchWithNextPage: z.boolean().optional(),
     text: z.string(),
     inlines: z.array(pdfInlineRunSchema).optional(),
@@ -410,6 +412,10 @@ export const pdfSpecMetadataSchema = z.strictObject({
   language: z.string().min(1),
   description: z.string(),
   publisher: z.string().optional(),
+  date: z
+    .string()
+    .regex(/^\d{4}(?:-\d{2}(?:-\d{2})?)?$/)
+    .optional(),
   isbn: z.string().nullable().optional(),
   tags: z.array(z.string()),
   modified: z.string().optional(),

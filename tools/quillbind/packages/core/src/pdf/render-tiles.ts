@@ -4,10 +4,11 @@ import sharp from "sharp";
 import { checkAbort, fail } from "../errors.js";
 import { exists } from "../files.js";
 import { sha256 } from "../hash.js";
-import { json } from "../json.js";
+import { json, readJson } from "../json.js";
 import {
   PDF_SPEC_SCHEMA_VERSION,
   pageRequiresOcrVerification,
+  pdfRenderManifestSchema,
   type OcrTrust,
   type PdfClassification,
   type PdfImageInventoryItem,
@@ -421,11 +422,59 @@ export async function renderPdfPagesWithPoppler(
   dpi: number,
   tiles: boolean,
   signal?: AbortSignal,
+  options: { forceRender?: boolean } = {},
 ): Promise<{
   renderedPages: PdfRenderedPage[];
   manifestPath: string;
   manifestSha256: string;
 }> {
+  const manifestPath = path.join(renderDir, "render-manifest.json");
+  if (!options.forceRender && (await exists(manifestPath))) {
+    let existing: PdfRenderManifest | undefined;
+    try {
+      existing = pdfRenderManifestSchema.parse(
+        await readJson<unknown>(manifestPath),
+      );
+    } catch {
+      existing = undefined;
+    }
+    const requestedSet = new Set(pages);
+    const matchesSameSet =
+      existing !== undefined &&
+      existing.sourceSha256 === sourceSha256 &&
+      existing.dpi === dpi &&
+      existing.tiled === tiles &&
+      existing.pages.length === requestedSet.size &&
+      existing.pages.every((p) => requestedSet.has(p.page));
+    if (matchesSameSet && existing) {
+      let allFilesPresent = true;
+      for (const p of existing.pages) {
+        if (!(await exists(p.path))) {
+          allFilesPresent = false;
+          break;
+        }
+        for (const t of p.tiles ?? []) {
+          if (!(await exists(t.path))) {
+            allFilesPresent = false;
+            break;
+          }
+        }
+        if (!allFilesPresent) break;
+      }
+      if (allFilesPresent) {
+        const manifestSha256 = sha256(await fs.readFile(manifestPath));
+        return {
+          renderedPages: existing.pages,
+          manifestPath,
+          manifestSha256,
+        };
+      }
+    }
+    fail(
+      "OUTPUT_EXISTS",
+      `Refusing to overwrite existing render manifest (${manifestPath}); pass --force-render to regenerate or use a separate --render-dir`,
+    );
+  }
   await fs.mkdir(renderDir, { recursive: true });
   const tilesDir = path.join(renderDir, "tiles");
   const renderedPages: PdfRenderedPage[] = [];
@@ -497,7 +546,6 @@ export async function renderPdfPagesWithPoppler(
     tiled: tiles,
     pages: renderedPages,
   };
-  const manifestPath = path.join(renderDir, "render-manifest.json");
   await json(manifestPath, manifest);
   const manifestSha256 = sha256(await fs.readFile(manifestPath));
   return { renderedPages, manifestPath, manifestSha256 };

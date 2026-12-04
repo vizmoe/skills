@@ -18,6 +18,7 @@ import {
 import { runPageChecks } from "../packages/core/src/qa-page.js";
 import { browserPath, serveEpub } from "../packages/core/src/qa-environment.js";
 import { readingQa } from "../packages/core/src/reading-qa.js";
+import { loadPresetStyles } from "../packages/core/src/styles.js";
 import { pack } from "../packages/core/src/zip.js";
 
 const tempDirs: string[] = [];
@@ -478,6 +479,154 @@ p { margin: 0; line-height: 1.4; }
       expect(codes.has("QA_IMAGE_CLIP")).toBe(true);
     } finally {
       await Promise.allSettled([browser.close(), server?.close()]);
+    }
+  }, 60000);
+
+  it("honors single-column column-count and constrains tall covers and portrait figures in paginated QA", async () => {
+    const preset = await loadPresetStyles("literature");
+    const baseCss = preset
+      .find((s) => s.href.endsWith("/base.css"))!
+      .bytes.toString("utf8");
+    const frontCss = preset
+      .find((s) => s.href.endsWith("/frontmatter.css"))!
+      .bytes.toString("utf8");
+    const themeCss = preset
+      .find((s) => s.href.endsWith("/theme.css"))!
+      .bytes.toString("utf8");
+
+    const coverPortrait = await makePng(1080, 1537);
+    const mediumWide = await makePng(560, 320);
+    const tallPortrait = await makePng(1492, 2180);
+
+    const buildSingleCol = (extraCss = "") =>
+      pack(
+        new Map<string, Uint8Array>([
+          ["mimetype", Buffer.from("application/epub+zip")],
+          [
+            "META-INF/container.xml",
+            Buffer.from(
+              '<?xml version="1.0" encoding="utf-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+            ),
+          ],
+          [
+            "EPUB/package.opf",
+            Buffer.from(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:22222222-3333-4444-5555-666666666666</dc:identifier>
+    <dc:title>Single Column Paginated Image Test</dc:title>
+    <dc:language>zh-CN</dc:language>
+    <meta property="dcterms:modified">2026-12-01T00:00:00Z</meta>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch1" href="text/ch-001.xhtml" media-type="application/xhtml+xml"/>
+    <item id="css-base" href="styles/base.css" media-type="text/css"/>
+    <item id="css-theme" href="styles/theme.css" media-type="text/css"/>
+    <item id="css-front" href="styles/frontmatter.css" media-type="text/css"/>
+    <item id="img-cover" href="images/cover.png" media-type="image/png" properties="cover-image"/>
+    <item id="img-wide" href="images/wide.png" media-type="image/png"/>
+    <item id="img-tall" href="images/tall.png" media-type="image/png"/>
+  </manifest>
+  <spine>
+    <itemref idref="cover"/>
+    <itemref idref="ch1"/>
+  </spine>
+</package>`),
+          ],
+          [
+            "EPUB/nav.xhtml",
+            Buffer.from(`<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" class="single-column" lang="zh-CN" xml:lang="zh-CN">
+<head><title>目录</title><link rel="stylesheet" type="text/css" href="styles/base.css"/><link rel="stylesheet" type="text/css" href="styles/frontmatter.css"/></head>
+<body><nav epub:type="toc"><h1>目录</h1><ol><li><a href="cover.xhtml">封面</a></li><li><a href="text/ch-001.xhtml">第一章</a></li></ol></nav></body>
+</html>`),
+          ],
+          [
+            "EPUB/cover.xhtml",
+            Buffer.from(`<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" class="cover-document single-column" lang="zh-CN" xml:lang="zh-CN">
+<head><title>封面</title><link rel="stylesheet" type="text/css" href="styles/base.css"/><link rel="stylesheet" type="text/css" href="styles/frontmatter.css"/></head>
+<body><main epub:type="cover"><figure><img src="images/cover.png" alt="Cover"/></figure></main></body>
+</html>`),
+          ],
+          [
+            "EPUB/text/ch-001.xhtml",
+            Buffer.from(`<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" class="single-column" lang="zh-CN" xml:lang="zh-CN">
+<head><title>第一章</title><link rel="stylesheet" type="text/css" href="../styles/base.css"/><link rel="stylesheet" type="text/css" href="../styles/theme.css"/></head>
+<body><main epub:type="bodymatter"><h1>第一章</h1><p class="opening">正文首段。</p><figure><img src="../images/wide.png" alt="Wide chart"/><figcaption>图 1：宽度超过 360px 但小于单栏宽度的插图。</figcaption></figure>${PROSE_PARAGRAPHS}<figure><img src="../images/tall.png" alt="Tall figure"/><figcaption>图 2：竖版长图说明文字。</figcaption></figure>${PROSE_PARAGRAPHS}</main></body>
+</html>`),
+          ],
+          ["EPUB/styles/base.css", Buffer.from(`${baseCss}\n${extraCss}`)],
+          ["EPUB/styles/theme.css", Buffer.from(themeCss)],
+          ["EPUB/styles/frontmatter.css", Buffer.from(frontCss)],
+          ["EPUB/images/cover.png", coverPortrait],
+          ["EPUB/images/wide.png", mediumWide],
+          ["EPUB/images/tall.png", tallPortrait],
+        ]),
+        946684800,
+      );
+
+    const passingInfo = inspectBytes(buildSingleCol());
+    expect(
+      describeInspection(passingInfo, 1024).summary.imageLayoutHazards,
+    ).toBe(0);
+
+    const outDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "qb-single-col-qa-"),
+    );
+    tempDirs.push(outDir);
+    const reading = await readingQa(passingInfo, path.join(outDir, "pass"));
+    expect(reading.status, JSON.stringify(reading.issues)).toBe("pass");
+    expect(reading.issues).toEqual([]);
+
+    const browser = await chromium.launch({
+      executablePath: await browserPath(),
+      headless: true,
+    });
+    let passServer: Awaited<ReturnType<typeof serveEpub>> | undefined;
+    let clipServer: Awaited<ReturnType<typeof serveEpub>> | undefined;
+    try {
+      passServer = await serveEpub(passingInfo);
+      const page = await browser.newPage();
+      for (const docPath of ["EPUB/cover.xhtml", "EPUB/text/ch-001.xhtml"]) {
+        const res = await checkPagination(
+          page,
+          passingInfo.documents.get(docPath)!,
+          { name: docPath, origin: passServer.origin },
+        );
+        expect(res.case.status, JSON.stringify(res.diagnostics)).toBe("pass");
+        expect(res.diagnostics).toEqual([]);
+      }
+
+      const clippedInfo = inspectBytes(
+        buildSingleCol("figure > img { width: 900px; max-width: none; }"),
+      );
+      clipServer = await serveEpub(clippedInfo);
+      const clippedRes = await checkPagination(
+        page,
+        clippedInfo.documents.get("EPUB/text/ch-001.xhtml")!,
+        { name: "EPUB/text/ch-001.xhtml", origin: clipServer.origin },
+      );
+      expect(clippedRes.case.status).toBe("fail");
+      expect(clippedRes.diagnostics.map((d) => d.code)).toContain(
+        "QA_IMAGE_CLIP",
+      );
+
+      const clippedReading = await readingQa(
+        clippedInfo,
+        path.join(outDir, "clip"),
+      );
+      expect(clippedReading.status).toBe("findings");
+      expect(clippedReading.issues.map((i) => i.code)).toContain("IMAGE_CLIP");
+    } finally {
+      await Promise.allSettled([
+        browser.close(),
+        passServer?.close(),
+        clipServer?.close(),
+      ]);
     }
   }, 60000);
 });

@@ -26,6 +26,7 @@ export interface ChapterBucket {
   id: string;
   href: string;
   title: string;
+  inlines?: PdfInlineRun[];
   subtitle?: string;
   byline?: string;
   startPage: number;
@@ -34,6 +35,23 @@ export interface ChapterBucket {
     | { kind: "block"; block: PdfBlock; page: number }
   )[];
   footnotes: ChapterFootnote[];
+}
+
+function headingPlainTitle(
+  inlines: PdfInlineRun[] | undefined,
+  fallback: string,
+): string {
+  if (!inlines || inlines.length === 0) return fallback;
+  const plain = inlines
+    .filter((r) => r.kind !== "noteref")
+    .map((r) => {
+      if (r.kind === "text") return r.text;
+      if (r.kind === "ruby") return r.base;
+      return r.alt || r.tex || "";
+    })
+    .join("")
+    .trim();
+  return plain || fallback;
 }
 
 function joinStitchedText(prev: string, next: string): string {
@@ -47,6 +65,37 @@ function joinStitchedText(prev: string, next: string): string {
   return prevCp < 0x2e80 && nextCp < 0x2e80
     ? `${prev} ${next}`
     : `${prev}${next}`;
+}
+
+function joinStitchedInlines(
+  prevRuns: PdfInlineRun[],
+  nextRuns: PdfInlineRun[],
+): PdfInlineRun[] {
+  if (prevRuns.length === 0) return [...nextRuns];
+  if (nextRuns.length === 0) return [...prevRuns];
+  const left = prevRuns.map((r) => ({ ...r }));
+  const right = nextRuns.map((r) => ({ ...r }));
+  const last = left[left.length - 1];
+  const first = right[0];
+  if (last?.kind === "text" && first?.kind === "text") {
+    if (last.text.endsWith("-") && /^[a-z]/.test(first.text)) {
+      last.text = last.text.slice(0, -1);
+      return [...left, ...right];
+    }
+    const prevCp = last.text.codePointAt(last.text.length - 1) ?? 0;
+    const nextCp = first.text.codePointAt(0) ?? 0;
+    if (
+      last.text.length > 0 &&
+      first.text.length > 0 &&
+      prevCp < 0x2e80 &&
+      nextCp < 0x2e80 &&
+      !/\s$/u.test(last.text) &&
+      !/^\s/u.test(first.text)
+    ) {
+      return [...left, { kind: "text", text: " " }, ...right];
+    }
+  }
+  return [...left, ...right];
 }
 
 export function buildChapterBuckets(spec: PdfSpec): {
@@ -73,13 +122,16 @@ export function buildChapterBuckets(spec: PdfSpec): {
     title: string,
     subtitle?: string,
     byline?: string,
+    inlines?: PdfInlineRun[],
   ): ChapterBucket => {
     const idx = buckets.length + 1;
     const id = `ch-${String(idx).padStart(3, "0")}`;
+    const cleanTitle = headingPlainTitle(inlines, title).trim();
     const bucket: ChapterBucket = {
       id,
       href: `EPUB/text/${id}.xhtml`,
-      title: title.trim() || `Chapter ${idx}`,
+      title: cleanTitle || `Chapter ${idx}`,
+      ...(inlines?.length ? { inlines } : {}),
       subtitle,
       byline,
       startPage: page,
@@ -107,6 +159,7 @@ export function buildChapterBuckets(spec: PdfSpec): {
         firstBlock.text,
         firstBlock.subtitle,
         firstBlock.byline,
+        firstBlock.inlines,
       );
       lastSectionId = p.sectionId ?? lastSectionId;
     } else if (outlineTitle && (!current || p.page > current.startPage)) {
@@ -126,7 +179,13 @@ export function buildChapterBuckets(spec: PdfSpec): {
     for (let bi = startIndex; bi < p.blocks.length; bi++) {
       const block = p.blocks[bi];
       if (block.kind === "heading" && block.level === 1 && bi > 0) {
-        openBucket(p.page, block.text, block.subtitle, block.byline);
+        openBucket(
+          p.page,
+          block.text,
+          block.subtitle,
+          block.byline,
+          block.inlines,
+        );
         continue;
       }
 
@@ -135,18 +194,52 @@ export function buildChapterBuckets(spec: PdfSpec): {
         for (let k = current!.items.length - 1; k >= 0; k--) {
           const item = current!.items[k];
           if (item.kind === "pagebreak") continue;
+          if (block.stitchTarget) {
+            if (
+              item.block.kind === "paragraph" &&
+              item.block.id === block.stitchTarget
+            ) {
+              if (item.block.stitchWithNextPage === false) break;
+              const prevText = item.block.text;
+              const mergedInlines =
+                item.block.inlines || block.inlines
+                  ? joinStitchedInlines(
+                      item.block.inlines ?? [
+                        { kind: "text" as const, text: prevText },
+                      ],
+                      block.inlines ?? [
+                        { kind: "text" as const, text: block.text },
+                      ],
+                    )
+                  : undefined;
+              item.block = {
+                ...item.block,
+                text: joinStitchedText(prevText, block.text),
+                ...(mergedInlines ? { inlines: mergedInlines } : {}),
+                stitchWithNextPage: block.stitchWithNextPage,
+              };
+              merged = true;
+              break;
+            }
+            continue;
+          }
+          // Skip intervening floating figures/tables so merged paragraphs keep floats deferred after them.
+          if (item.block.kind === "figure" || item.block.kind === "table") {
+            continue;
+          }
           if (item.block.kind === "paragraph") {
+            if (item.block.stitchWithNextPage === false) break;
             const prevText = item.block.text;
             const mergedInlines =
               item.block.inlines || block.inlines
-                ? [
-                    ...(item.block.inlines ?? [
+                ? joinStitchedInlines(
+                    item.block.inlines ?? [
                       { kind: "text" as const, text: prevText },
-                    ]),
-                    ...(block.inlines ?? [
+                    ],
+                    block.inlines ?? [
                       { kind: "text" as const, text: block.text },
-                    ]),
-                  ]
+                    ],
+                  )
                 : undefined;
             item.block = {
               ...item.block,
@@ -171,8 +264,11 @@ export function buildChapterBuckets(spec: PdfSpec): {
         let merged = false;
         for (let k = current!.items.length - 1; k >= 0; k--) {
           const item = current!.items[k];
-          if (item.kind === "pagebreak") continue;
+          if (item.kind === "pagebreak" || item.block.kind === "figure") {
+            continue;
+          }
           if (item.block.kind === "table") {
+            if (item.block.stitchWithNextPage === false) break;
             item.block = {
               ...item.block,
               body: [...item.block.body, ...block.body],
@@ -359,7 +455,7 @@ export async function renderChapterBucket(args: {
   };
 
   const htmlParts: string[] = [
-    `<h1 id="${e(bucket.id)}-title">${e(bucket.title)}</h1>`,
+    `<h1 id="${e(bucket.id)}-title">${renderInlines(bucket.inlines, bucket.title, bucket.startPage)}</h1>`,
   ];
   if (bucket.subtitle?.trim()) {
     htmlParts.push(
@@ -376,7 +472,7 @@ export async function renderChapterBucket(args: {
     if (entry.kind === "pagebreak") {
       const pid = `page-${entry.page}`;
       htmlParts.push(
-        `<span class="pagebreak" id="${pid}" epub:type="pagebreak" role="doc-pagebreak" aria-label="${entry.page}"/>`,
+        `<span class="pagebreak" id="${pid}" epub:type="pagebreak" role="doc-pagebreak" title="${entry.page}"/>`,
       );
       pageListItems.push({
         title: String(entry.page),
@@ -403,7 +499,9 @@ export async function renderChapterBucket(args: {
         );
         if (clampedLevel === 2) {
           subHeadings.push({
-            title: b.text || `Section ${subHeadingIndex}`,
+            title:
+              headingPlainTitle(b.inlines, b.text) ||
+              `Section ${subHeadingIndex}`,
             href: `${bucket.href}#${hid}`,
             children: [],
           });

@@ -103,12 +103,59 @@ export async function assertNewOutputDir(
   return resolved;
 }
 
+async function readManifestShardFiles(
+  dir: string,
+): Promise<string[] | undefined> {
+  const indexPath = path.join(dir, "shards-index.json");
+  if (!(await exists(indexPath))) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await fs.readFile(indexPath, "utf8")) as unknown;
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return undefined;
+  }
+  const shards = (parsed as { shards?: unknown }).shards;
+  if (!Array.isArray(shards) || shards.length === 0) return undefined;
+
+  const declared: string[] = [];
+  for (const item of shards) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as { files?: unknown; file?: unknown };
+    if (Array.isArray(rec.files)) {
+      for (const f of rec.files) {
+        if (typeof f === "string" && f.trim()) {
+          declared.push(path.isAbsolute(f) ? f : path.resolve(dir, f));
+        }
+      }
+    } else if (typeof rec.file === "string" && rec.file.trim()) {
+      declared.push(
+        path.isAbsolute(rec.file) ? rec.file : path.resolve(dir, rec.file),
+      );
+    }
+  }
+  if (declared.length === 0) return undefined;
+
+  for (const file of declared) {
+    if (!(await exists(file))) {
+      fail(
+        "SHARD_MISSING",
+        `Manifest shards-index.json references missing shard file: ${file}`,
+      );
+    }
+  }
+  return declared;
+}
+
 /** Expand comma-separated shard files or directories into sorted `.md`/`.json` paths. */
 export async function resolveShardInputFiles(
   shardInput: string,
   options: {
     missingMessage?: (resolved: string) => string;
     emptyMessage?: string;
+    filenameFilter?: RegExp;
   } = {},
 ): Promise<string[]> {
   const parts = shardInput
@@ -118,6 +165,11 @@ export async function resolveShardInputFiles(
   const files: string[] = [];
 
   const walk = async (dir: string): Promise<void> => {
+    const manifestFiles = await readManifestShardFiles(dir);
+    if (manifestFiles) {
+      files.push(...manifestFiles);
+      return;
+    }
     const entries = (await fs.readdir(dir, { withFileTypes: true })).sort(
       (a, b) => a.name.localeCompare(b.name, "en"),
     );
@@ -128,7 +180,8 @@ export async function resolveShardInputFiles(
       } else if (
         entry.isFile() &&
         entry.name !== "shards-index.json" &&
-        (entry.name.endsWith(".md") || entry.name.endsWith(".json"))
+        (entry.name.endsWith(".md") || entry.name.endsWith(".json")) &&
+        (!options.filenameFilter || options.filenameFilter.test(entry.name))
       ) {
         files.push(full);
       }

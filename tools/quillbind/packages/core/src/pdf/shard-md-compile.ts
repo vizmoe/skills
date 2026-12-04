@@ -98,6 +98,7 @@ export function compilePdfPageMarkdown(
   const blocks: PdfBlock[] = [];
   const footnotes: PdfFootnoteItem[] = [];
   let pendingContinue: boolean | undefined;
+  let pendingStitchTarget: string | undefined;
   let pendingGapBefore: boolean | number | undefined;
   let pendingGapLine: number | undefined;
   let pendingCaption: string | undefined;
@@ -124,6 +125,12 @@ export function compilePdfPageMarkdown(
     if (pendingContinue !== undefined) {
       block.continueFromPrevPage = pendingContinue;
       pendingContinue = undefined;
+    }
+    if (block.kind === "paragraph" && pendingStitchTarget !== undefined) {
+      block.stitchTarget = pendingStitchTarget;
+      pendingStitchTarget = undefined;
+    } else if (pendingStitchTarget !== undefined) {
+      pendingStitchTarget = undefined;
     }
     if (block.kind === "paragraph" && pendingGapBefore !== undefined) {
       block.gapBefore = pendingGapBefore;
@@ -278,12 +285,23 @@ export function compilePdfPageMarkdown(
       const name = node.name ?? "";
       if (name === "continue-prev") {
         pendingContinue = true;
+        if (typeof attrs.target === "string" && attrs.target.trim()) {
+          pendingStitchTarget = attrs.target.trim();
+        }
       } else if (name === "no-continue-prev") {
         pendingContinue = false;
+        pendingStitchTarget = undefined;
       } else if (name === "stitch-next" || name === "no-stitch-next") {
         const prev = blocks[blocks.length - 1];
         if (prev && (prev.kind === "paragraph" || prev.kind === "table")) {
           prev.stitchWithNextPage = name === "stitch-next";
+          if (
+            name === "stitch-next" &&
+            typeof attrs.id === "string" &&
+            attrs.id.trim()
+          ) {
+            prev.id = attrs.id.trim();
+          }
         } else {
           diagnostics.push({
             code: "PDF_MD_DIRECTIVE",

@@ -6,6 +6,20 @@ import {
   verifyDiskFileSha256,
   type AuditIssue,
 } from "./audit-shared.ts";
+import { auditPdfQaReuse } from "./audit-layout.ts";
+
+function invalidPdfEvidence(
+  item: string,
+  role: string,
+  filePath?: string,
+): AuditIssue {
+  return {
+    code: "PDF_EVIDENCE_INVALID",
+    item,
+    role,
+    ...(filePath ? { path: filePath } : {}),
+  };
+}
 
 function auditFrontmatterSpineOrder(
   frontmatterSpine: unknown,
@@ -64,14 +78,7 @@ async function auditPdfVerificationEvidence(
   }
   const loaded = await readEvidenceJson(verPath);
   if (!loaded.ok) {
-    return [
-      {
-        code: "PDF_EVIDENCE_INVALID",
-        item: label,
-        role: "verificationReport",
-        path: verPath,
-      },
-    ];
+    return [invalidPdfEvidence(label, "verificationReport", verPath)];
   }
   const issues: AuditIssue[] = [];
   if (expectedFileSha && loaded.sha256 !== expectedFileSha) {
@@ -92,12 +99,7 @@ async function auditPdfVerificationEvidence(
   ) {
     return [
       ...issues,
-      {
-        code: "PDF_EVIDENCE_INVALID",
-        item: label,
-        role: "verificationReport",
-        path: verPath,
-      },
+      invalidPdfEvidence(label, "verificationReport", verPath),
     ];
   }
   if (expectedSourceSha && v.sourceSha256 !== expectedSourceSha) {
@@ -189,12 +191,7 @@ async function auditPdfEnhanceEvidence(
   for (const repPath of enhancePaths) {
     const loaded = await readEvidenceJson(repPath);
     if (!loaded.ok) {
-      issues.push({
-        code: "PDF_EVIDENCE_INVALID",
-        item: label,
-        role: "enhanceReports",
-        path: repPath,
-      });
+      issues.push(invalidPdfEvidence(label, "enhanceReports", repPath));
       continue;
     }
     const rep = loaded.value;
@@ -209,12 +206,9 @@ async function auditPdfEnhanceEvidence(
       });
     }
     if (!Array.isArray(rep.operations)) {
-      issues.push({
-        code: "PDF_EVIDENCE_INVALID",
-        item: label,
-        role: "enhanceReports.operations",
-        path: repPath,
-      });
+      issues.push(
+        invalidPdfEvidence(label, "enhanceReports.operations", repPath),
+      );
     } else {
       for (const rawOp of rep.operations) {
         if (typeof rawOp !== "string") {
@@ -302,24 +296,33 @@ export async function auditItemPdfEvidence(
 
   let requiredVerificationPages: number[] = [];
   let expectedVerificationFileSha: string | undefined;
+  let loadedImportRep: Record<string, unknown> | null = null;
 
   if (typeof item.pdfImportReport === "string") {
     const loaded = await readEvidenceJson(item.pdfImportReport);
     if (!loaded.ok) {
-      issues.push({
-        code: "PDF_EVIDENCE_INVALID",
-        item: label,
-        role: "pdfImportReport",
-        path: item.pdfImportReport,
-      });
+      issues.push(
+        invalidPdfEvidence(label, "pdfImportReport", item.pdfImportReport),
+      );
     } else {
       const rep = loaded.value;
+      loadedImportRep = rep;
       if (rep.operation !== "pdf-to-epub" || rep.status !== "pass") {
+        issues.push(
+          invalidPdfEvidence(label, "pdfImportReport", item.pdfImportReport),
+        );
+      }
+      if (
+        object(rep.qaEvidence) &&
+        typeof rep.qaEvidence.outputSha256 === "string" &&
+        typeof rep.outputSha256 === "string" &&
+        rep.qaEvidence.outputSha256 !== rep.outputSha256
+      ) {
         issues.push({
-          code: "PDF_EVIDENCE_INVALID",
+          code: "QA_REUSE_HASH_MISMATCH",
           item: label,
-          role: "pdfImportReport",
-          path: item.pdfImportReport,
+          expected: rep.outputSha256,
+          actual: rep.qaEvidence.outputSha256,
         });
       }
       if (expectedSourceSha && rep.sourceSha256 !== expectedSourceSha) {
@@ -388,21 +391,15 @@ export async function auditItemPdfEvidence(
   if (typeof item.pdfRepairReport === "string") {
     const loaded = await readEvidenceJson(item.pdfRepairReport);
     if (!loaded.ok) {
-      issues.push({
-        code: "PDF_EVIDENCE_INVALID",
-        item: label,
-        role: "pdfRepairReport",
-        path: item.pdfRepairReport,
-      });
+      issues.push(
+        invalidPdfEvidence(label, "pdfRepairReport", item.pdfRepairReport),
+      );
     } else {
       const rep = loaded.value;
       if (rep.operation !== "pdf-repair-ocr" || rep.status !== "pass") {
-        issues.push({
-          code: "PDF_EVIDENCE_INVALID",
-          item: label,
-          role: "pdfRepairReport",
-          path: item.pdfRepairReport,
-        });
+        issues.push(
+          invalidPdfEvidence(label, "pdfRepairReport", item.pdfRepairReport),
+        );
       }
       const repSrc = object(rep.source) ? rep.source : null;
       const repOut = object(rep.output) ? rep.output : null;
@@ -478,6 +475,12 @@ export async function auditItemPdfEvidence(
   }
   issues.push(
     ...(await auditPdfEnhanceEvidence(item.enhanceReports, label, pdfRules)),
+    ...(await auditPdfQaReuse(
+      item.qaReuse,
+      loadedImportRep,
+      expectedFinalSha,
+      label,
+    )),
   );
   return issues;
 }

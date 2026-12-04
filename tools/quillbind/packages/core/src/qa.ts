@@ -48,6 +48,8 @@ export interface QaReport {
       bytes: number;
       files: QaScreenshot[];
     };
+    checks: string[];
+    notClaimed: string[];
   };
 }
 export async function runQa(

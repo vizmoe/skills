@@ -830,6 +830,146 @@ describe("delivery audit helper", () => {
     }
   });
 
+  it("validates hash-bound QA evidence reuse and rejects mode, hash, scenario, or version mismatches", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-delivery-qareuse-"),
+    );
+    tempDirs.push(root);
+
+    const srcPdf = path.join(root, "book.pdf");
+    const outEpub = path.join(root, "book.epub");
+    await Promise.all([
+      fs.writeFile(srcPdf, "%PDF-1.4\nsrc\n%%EOF\n"),
+      fs.writeFile(outEpub, "PK\x03\x04epub-bytes"),
+    ]);
+    const [srcSha, epubSha] = await Promise.all([
+      fs.readFile(srcPdf).then(sha256),
+      fs.readFile(outEpub).then(sha256),
+    ]);
+    const scenarioHash = "d".repeat(64);
+    const qaReportPath = path.join(root, "qa-report.json");
+    await fs.writeFile(
+      qaReportPath,
+      JSON.stringify({ status: "pass", artifactSha256: epubSha }),
+    );
+
+    const fullImportPath = path.join(root, "full-import.json");
+    await fs.writeFile(
+      fullImportPath,
+      JSON.stringify({
+        status: "pass",
+        operation: "pdf-to-epub",
+        source: srcPdf,
+        sourceSha256: srcSha,
+        output: outEpub,
+        outputSha256: epubSha,
+        frontmatterSpine: ["EPUB/titlepage.xhtml", "EPUB/toc.xhtml"],
+        tocHrefs: ["EPUB/text/ch-001.xhtml"],
+        colophonExcludedFromToc: true,
+        validation: { status: "pass" },
+        qaEvidence: {
+          outputSha256: epubSha,
+          qaMode: "full",
+          toolVersion: "0.1.0",
+          epubcheckVersion: "5.3.0",
+          chromiumVersion: "141.0.7390.37",
+          scenarioSetHash: scenarioHash,
+          reusable: true,
+          reportPath: qaReportPath,
+        },
+      }),
+    );
+
+    const validDelivery = path.join(root, "valid-reuse.json");
+    await fs.writeFile(
+      validDelivery,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            source: { path: srcPdf, sha256: srcSha },
+            final: { path: outEpub, sha256: epubSha },
+            pdfImportReport: fullImportPath,
+            qaReuse: {
+              outputSha256: epubSha,
+              toolVersion: "0.1.0",
+              epubcheckVersion: "5.3.0",
+              chromiumVersion: "141.0.7390.37",
+              scenarioSetHash: scenarioHash,
+            },
+          },
+        ],
+      }),
+    );
+    const okRes = await runDeliveryCli(["audit", "--input", validDelivery]);
+    expect(okRes.rc, JSON.stringify(okRes.payload)).toBe(0);
+    expect(okRes.payload.ok).toBe(true);
+
+    // Reject non-full QA mode, hash mismatch, scenarioSetHash mismatch, and version mismatch
+    const readingOnlyImport = path.join(root, "reading-import.json");
+    await fs.writeFile(
+      readingOnlyImport,
+      JSON.stringify({
+        status: "pass",
+        operation: "pdf-to-epub",
+        source: srcPdf,
+        sourceSha256: srcSha,
+        output: outEpub,
+        outputSha256: epubSha,
+        frontmatterSpine: ["EPUB/titlepage.xhtml"],
+        tocHrefs: ["EPUB/text/ch-001.xhtml"],
+        colophonExcludedFromToc: true,
+        validation: { status: "pass" },
+        qaEvidence: {
+          outputSha256: "e".repeat(64),
+          qaMode: "reading",
+          toolVersion: "0.1.0",
+          epubcheckVersion: "5.2.0",
+          chromiumVersion: "140.0.0.0",
+          scenarioSetHash: null,
+          reusable: false,
+        },
+      }),
+    );
+
+    const badDelivery = path.join(root, "bad-reuse.json");
+    await fs.writeFile(
+      badDelivery,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            source: { path: srcPdf, sha256: srcSha },
+            final: { path: outEpub, sha256: epubSha },
+            pdfImportReport: readingOnlyImport,
+            qaReuse: {
+              outputSha256: epubSha,
+              toolVersion: "0.1.0",
+              epubcheckVersion: "5.3.0",
+              chromiumVersion: "141.0.7390.37",
+              scenarioSetHash: scenarioHash,
+            },
+          },
+        ],
+      }),
+    );
+    const badRes = await runDeliveryCli(["audit", "--input", badDelivery]);
+    expect(badRes.rc).toBe(1);
+    const codes = new Set(
+      (badRes.payload.issues as Array<{ code: string }>).map((i) => i.code),
+    );
+    for (const code of [
+      "QA_REUSE_MODE_NOT_FULL",
+      "QA_REUSE_HASH_MISMATCH",
+      "QA_REUSE_CONFIG_MISMATCH",
+      "QA_REUSE_VERSION_MISMATCH",
+    ]) {
+      expect(codes.has(code), `Expected ${code}`).toBe(true);
+    }
+  });
+
   it("audits on-disk bilingual EPUB translation and independent verification evidence", async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), "quillbind-delivery-bilingual-"),

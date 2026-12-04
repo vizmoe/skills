@@ -27,6 +27,14 @@ export {
   type ParsedBboxPage,
 } from "./pdf/bbox-layout.js";
 export {
+  boundRenderJobs,
+  classifyPageVisualComplexity,
+  resolveEffectiveTileMode,
+  splitContiguousPageBatches,
+  type ContiguousPageBatch,
+  type PageVisualComplexityAnalysis,
+} from "./pdf/render-complexity.js";
+export {
   detectLineGeometryFromImage,
   estimatePageImageTokens,
   planPdfShards,

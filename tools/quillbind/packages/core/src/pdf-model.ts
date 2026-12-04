@@ -96,6 +96,15 @@ export const pdfNormalizedBoxSchema = z.strictObject({
 });
 export type PdfNormalizedBox = z.infer<typeof pdfNormalizedBoxSchema>;
 
+export const pdfTileModeSchema = z.enum(["adaptive", "full", "none"]);
+export type PdfTileMode = z.infer<typeof pdfTileModeSchema>;
+
+export const pdfPreviewFormatSchema = z.enum(["webp", "jpeg", "png"]);
+export type PdfPreviewFormat = z.infer<typeof pdfPreviewFormatSchema>;
+
+export const pdfVisualComplexitySchema = z.enum(["standard", "dense"]);
+export type PdfVisualComplexity = z.infer<typeof pdfVisualComplexitySchema>;
+
 export const pdfRenderTileSchema = z.strictObject({
   id: z.string().min(1),
   kind: z.enum(["band", "header", "footer", "footnote-zone"]),
@@ -117,6 +126,10 @@ export const pdfRenderedPageSchema = z.strictObject({
   widthPx: z.number().int().positive(),
   heightPx: z.number().int().positive(),
   estimatedImageTokens: z.number().int().nonnegative(),
+  previewPath: z.string().min(1).optional(),
+  previewSha256: sha256Schema.optional(),
+  previewFormat: pdfPreviewFormatSchema.optional(),
+  complexityTier: pdfVisualComplexitySchema.optional(),
   tiles: z.array(pdfRenderTileSchema).optional(),
 });
 export type PdfRenderedPage = z.infer<typeof pdfRenderedPageSchema>;
@@ -128,6 +141,8 @@ export const pdfRenderManifestSchema = z.strictObject({
   sourceSha256: sha256Schema,
   dpi: z.number().positive(),
   tiled: z.boolean(),
+  tileMode: pdfTileModeSchema.optional(),
+  previewFormat: pdfPreviewFormatSchema.optional(),
   pages: z.array(pdfRenderedPageSchema),
 });
 export type PdfRenderManifest = z.infer<typeof pdfRenderManifestSchema>;
@@ -530,6 +545,18 @@ export const pdfRepairPageAlignmentSchema = z.strictObject({
 export type PdfRepairPageAlignment = z.infer<
   typeof pdfRepairPageAlignmentSchema
 >;
+
+export const pdfQaEvidenceSchema = z.strictObject({
+  outputSha256: sha256Schema,
+  qaMode: z.enum(["full", "reading", "not-run"]),
+  toolVersion: z.string().min(1),
+  epubcheckVersion: z.string().min(1),
+  chromiumVersion: z.string().min(1).nullable(),
+  scenarioSetHash: sha256Schema.nullable(),
+  reusable: z.boolean(),
+  reportPath: z.string().min(1).optional(),
+});
+export type PdfQaEvidence = z.infer<typeof pdfQaEvidenceSchema>;
 
 export const pdfRepairReportSchema = z.strictObject({
   schemaVersion: z.literal(PDF_SPEC_SCHEMA_VERSION),

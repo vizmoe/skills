@@ -2,6 +2,7 @@ import type { Document, Block, Inline } from "./model.js";
 import type { EpubInspection } from "./epub.js";
 import { attr, elements, NS } from "./xml.js";
 import { fail } from "./errors.js";
+import { sha256 } from "./hash.js";
 
 export interface QaOptions {
   coverage?: "full" | "stratified";
@@ -136,6 +137,35 @@ export function planQa(documents: QaDocument[], options: QaOptions = {}) {
   };
 }
 export type QaPlan = ReturnType<typeof planQa>;
+
+/** Deterministic fingerprint of the browser QA scenario matrix & check list. */
+export function computeQaScenarioSetHash(coverage: {
+  strategy: string;
+  policyVersion: number;
+  viewports: readonly number[];
+  scales: readonly number[];
+  modes: readonly string[];
+  checks?: readonly string[];
+  documents: number;
+  fullMatrixDocuments: number;
+  cases: number;
+  executedCases: number;
+}): string {
+  return sha256(
+    JSON.stringify({
+      strategy: coverage.strategy,
+      policyVersion: coverage.policyVersion,
+      viewports: coverage.viewports,
+      scales: coverage.scales,
+      modes: coverage.modes,
+      checks: coverage.checks ?? [],
+      documents: coverage.documents,
+      fullMatrixDocuments: coverage.fullMatrixDocuments,
+      cases: coverage.cases,
+      executedCases: coverage.executedCases,
+    }),
+  );
+}
 
 export function sourceQaDocuments(
   documents: Document[],

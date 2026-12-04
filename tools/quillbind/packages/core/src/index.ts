@@ -29,6 +29,7 @@ export {
   compatibilityLint,
 } from "./validate.js";
 export { runQa } from "./qa.js";
+export { computeQaScenarioSetHash } from "./qa-plan.js";
 export type { RepairPlan, RepairAction } from "./repair-plan.js";
 export { auditEpub, createRepairPlan, repairEpub } from "./repair.js";
 export { repairReadingCopy } from "./reading-copy.js";
@@ -48,6 +49,10 @@ export {
   isPdfBytes,
   normalizeExtractedPdfText,
   parsePdftotextBboxLayout,
+  boundRenderJobs,
+  classifyPageVisualComplexity,
+  resolveEffectiveTileMode,
+  splitContiguousPageBatches,
   estimatePageImageTokens,
   planPdfShards,
   detectLineGeometryFromImage,
@@ -56,6 +61,10 @@ export {
   extractOutline,
   inspectPdf,
   extractPdfRawPages,
+} from "./pdf-binary.js";
+export type {
+  ContiguousPageBatch,
+  PageVisualComplexityAnalysis,
 } from "./pdf-binary.js";
 export {
   buildGlyphLessTrueTypeFont,

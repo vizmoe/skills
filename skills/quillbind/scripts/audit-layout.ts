@@ -1,6 +1,122 @@
 import { object, strings } from "./tag-vocabulary.ts";
 import type { ImageLayoutRules } from "./skill-rules.ts";
-import { formatUnknownValue, type AuditIssue } from "./audit-shared.ts";
+import {
+  formatUnknownValue,
+  readEvidenceJson,
+  type AuditIssue,
+} from "./audit-shared.ts";
+
+const SHA256_RE = /^[a-f0-9]{64}$/u;
+
+export async function auditPdfQaReuse(
+  rawQaReuse: unknown,
+  loadedImportRep: Record<string, unknown> | null,
+  expectedFinalSha: string | undefined,
+  label: string,
+): Promise<AuditIssue[]> {
+  if (rawQaReuse === undefined) return [];
+  if (!object(rawQaReuse)) {
+    return [{ code: "QA_REUSE_INVALID", item: label }];
+  }
+  let report: Record<string, unknown> | null = loadedImportRep;
+  if (typeof rawQaReuse.sourceReport === "string") {
+    const loaded = await readEvidenceJson(rawQaReuse.sourceReport);
+    if (!loaded.ok) {
+      return [
+        {
+          code: "QA_REUSE_REPORT_MISSING",
+          item: label,
+          path: rawQaReuse.sourceReport,
+        },
+      ];
+    }
+    report = loaded.value;
+  }
+  if (!report) {
+    return [{ code: "QA_REUSE_REPORT_MISSING", item: label }];
+  }
+  const ev = object(report.qaEvidence) ? report.qaEvidence : null;
+  if (!ev) {
+    return [{ code: "QA_REUSE_EVIDENCE_MISSING", item: label }];
+  }
+  const issues: AuditIssue[] = [];
+  if (ev.qaMode !== "full" || ev.reusable !== true) {
+    issues.push({
+      code: "QA_REUSE_MODE_NOT_FULL",
+      item: label,
+      qaMode: ev.qaMode,
+      reusable: ev.reusable,
+    });
+  }
+  const evSha = typeof ev.outputSha256 === "string" ? ev.outputSha256 : "";
+  const repSha =
+    typeof report.outputSha256 === "string" ? report.outputSha256 : "";
+  const claimSha =
+    typeof rawQaReuse.outputSha256 === "string"
+      ? rawQaReuse.outputSha256
+      : undefined;
+  if (
+    !SHA256_RE.test(evSha) ||
+    (repSha && evSha !== repSha) ||
+    (expectedFinalSha && evSha !== expectedFinalSha) ||
+    (claimSha && evSha !== claimSha)
+  ) {
+    issues.push({
+      code: "QA_REUSE_HASH_MISMATCH",
+      item: label,
+      expected: expectedFinalSha ?? claimSha ?? repSha,
+      actual: evSha,
+    });
+  }
+  const scenHash =
+    typeof ev.scenarioSetHash === "string" ? ev.scenarioSetHash : "";
+  const claimScen =
+    typeof rawQaReuse.scenarioSetHash === "string"
+      ? rawQaReuse.scenarioSetHash
+      : undefined;
+  if (!SHA256_RE.test(scenHash) || (claimScen && scenHash !== claimScen)) {
+    issues.push({
+      code: "QA_REUSE_CONFIG_MISMATCH",
+      item: label,
+      field: "scenarioSetHash",
+    });
+  }
+  for (const field of [
+    "toolVersion",
+    "epubcheckVersion",
+    "chromiumVersion",
+  ] as const) {
+    const actual = typeof ev[field] === "string" ? ev[field].trim() : "";
+    const expected =
+      typeof rawQaReuse[field] === "string"
+        ? rawQaReuse[field].trim()
+        : undefined;
+    if (!actual || (expected && actual !== expected)) {
+      issues.push({
+        code: "QA_REUSE_VERSION_MISMATCH",
+        item: label,
+        field,
+        ...(expected ? { expected } : {}),
+        actual,
+      });
+    }
+  }
+  if (typeof ev.reportPath === "string" && ev.reportPath.trim()) {
+    const qaLoaded = await readEvidenceJson(ev.reportPath);
+    if (
+      !qaLoaded.ok ||
+      qaLoaded.value.status !== "pass" ||
+      (expectedFinalSha && qaLoaded.value.artifactSha256 !== expectedFinalSha)
+    ) {
+      issues.push({
+        code: "QA_REUSE_HASH_MISMATCH",
+        item: label,
+        path: ev.reportPath,
+      });
+    }
+  }
+  return issues;
+}
 
 function checkNonNegativeInt(
   value: unknown,

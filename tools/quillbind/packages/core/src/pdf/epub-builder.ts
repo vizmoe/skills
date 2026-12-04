@@ -17,12 +17,15 @@ import {
   pdfSpecSchema,
   type PdfBlock,
   type PdfDiagnostic,
+  type PdfQaEvidence,
   type PdfRenderManifest,
   type PdfSpec,
   type PdfVerificationFile,
 } from "../pdf-model.js";
-import { runQa } from "../qa.js";
+import { runQa, type QaReport } from "../qa.js";
+import { computeQaScenarioSetHash } from "../qa-plan.js";
 import { readingQa } from "../reading-qa.js";
+import { VERSION } from "../runtime.js";
 import { loadPresetStyles, type BookTheme } from "../styles.js";
 import {
   checkEpubConformance,
@@ -412,6 +415,35 @@ export async function buildEpubFromPdfSpec(
         online: options.online,
         signal: options.signal,
       });
+      const convQa = converted.gates.qa;
+      const convQaMode =
+        convQa.coverage.strategy === "full"
+          ? ("full" as const)
+          : ("reading" as const);
+      const convChromium =
+        typeof convQa.environment.browser === "string" &&
+        convQa.environment.browser.trim()
+          ? convQa.environment.browser
+          : null;
+      const convEpubcheckVersion =
+        converted.gates.validation.epubcheck?.version ??
+        validation.epubcheck.version;
+      const qaEvidence: PdfQaEvidence = {
+        outputSha256: converted.artifact.sha256,
+        qaMode: convQaMode,
+        toolVersion: VERSION,
+        epubcheckVersion: convEpubcheckVersion,
+        chromiumVersion: convChromium,
+        scenarioSetHash:
+          convQaMode === "full"
+            ? computeQaScenarioSetHash(convQa.coverage)
+            : null,
+        reusable:
+          convQaMode === "full" &&
+          convQa.status === "pass" &&
+          converted.gates.validation.status === "pass",
+        reportPath: path.join(`${output}.reports`, "qa", "report.json"),
+      };
       const result = {
         status: "pass" as const,
         operation: "pdf-to-epub" as const,
@@ -431,6 +463,7 @@ export async function buildEpubFromPdfSpec(
         metadata: spec.metadata,
         validation: converted.gates.validation,
         reading: converted.gates.qa,
+        qaEvidence,
         ace: converted.gates.ace,
         platformLint: {
           appleBooks: converted.gates.apple,
@@ -448,13 +481,21 @@ export async function buildEpubFromPdfSpec(
       return result;
     }
 
-    let reading: unknown = { status: "not-run" };
-    let qaReport: unknown;
+    let reading: { status: string; browser?: string; reason?: string } = {
+      status: "not-run",
+    };
+    let qaReport: QaReport | undefined;
+    let qaReportPath: string | undefined;
     let platformLint: unknown;
 
     if (options.release) {
-      qaReport = await runQa(candidate, { signal: options.signal });
-      if ((qaReport as { status?: string }).status !== "pass") {
+      const qaReportsDir = path.join(reports, "qa");
+      qaReport = await runQa(candidate, {
+        reports: qaReportsDir,
+        signal: options.signal,
+      });
+      qaReportPath = path.join(qaReportsDir, "report.json");
+      if (qaReport.status !== "pass") {
         fail("PDF_EPUB_QA", "Generated EPUB failed full browser QA", qaReport);
       }
       const inspected = inspectBytes(firstBuild.bytes, true);
@@ -489,6 +530,37 @@ export async function buildEpubFromPdfSpec(
     checkAbort(options.signal);
     await fs.link(candidate, output);
     const outputSha256 = sha256(firstBuild.bytes);
+    const qaMode: PdfQaEvidence["qaMode"] = qaReport
+      ? qaReport.coverage.strategy === "full"
+        ? "full"
+        : "reading"
+      : reading.status === "pass"
+        ? "reading"
+        : "not-run";
+    const chromiumVersion = qaReport
+      ? typeof qaReport.environment.browser === "string" &&
+        qaReport.environment.browser.trim()
+        ? qaReport.environment.browser
+        : null
+      : typeof reading.browser === "string" && reading.browser.trim()
+        ? reading.browser
+        : null;
+    const qaEvidence: PdfQaEvidence = {
+      outputSha256,
+      qaMode,
+      toolVersion: VERSION,
+      epubcheckVersion: validation.epubcheck.version,
+      chromiumVersion,
+      scenarioSetHash:
+        qaReport && qaMode === "full"
+          ? computeQaScenarioSetHash(qaReport.coverage)
+          : null,
+      reusable:
+        qaMode === "full" &&
+        qaReport?.status === "pass" &&
+        validation.status === "pass",
+      ...(qaReportPath ? { reportPath: qaReportPath } : {}),
+    };
     const result = {
       status: "pass" as const,
       operation: "pdf-to-epub" as const,
@@ -508,6 +580,7 @@ export async function buildEpubFromPdfSpec(
       metadata: spec.metadata,
       validation,
       reading: options.release ? qaReport : reading,
+      qaEvidence,
       ...(platformLint ? { platformLint } : {}),
       reproducible: true,
       publicationReady: Boolean(options.release),

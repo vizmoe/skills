@@ -12,6 +12,7 @@ import {
   compileMarkdownInlines,
   hasRichRuns,
   mdPlain,
+  namespaceFootnoteId,
   pageMarkdownParser,
   parseFrontmatterUnresolved,
   runsToText,
@@ -36,6 +37,40 @@ export interface CompiledMarkdownPage {
     tilesReviewed?: string[];
   };
   diagnostics: PdfDiagnostic[];
+}
+
+const EXTERNAL_GLOBAL_REF_RE = /\[\^((?:en|ref|note)[:-][^\s\]]+)\](?!:)/giu;
+const LOCAL_FOOTNOTE_DEF_RE = /^\[\^([^\s\]]+)\]:/gmu;
+const SYNTHETIC_GLOBAL_STUB_BODY = "QUILLBIND-EXTERNAL-GLOBAL-NOTE-REF-STUB";
+
+function prepareBodyForCrossPageGlobalRefs(body: string): {
+  parseInput: string;
+  syntheticStubIds: Set<string>;
+} {
+  const localDefs = new Set<string>();
+  for (const m of body.matchAll(LOCAL_FOOTNOTE_DEF_RE)) {
+    if (m[1]) localDefs.add(m[1].trim().toLowerCase());
+  }
+  const missingRawIds: string[] = [];
+  const seenMissing = new Set<string>();
+  for (const m of body.matchAll(EXTERNAL_GLOBAL_REF_RE)) {
+    const rawId = m[1]?.trim();
+    if (!rawId) continue;
+    const key = rawId.toLowerCase();
+    if (localDefs.has(key) || seenMissing.has(key)) continue;
+    seenMissing.add(key);
+    missingRawIds.push(rawId);
+  }
+  if (missingRawIds.length === 0) {
+    return { parseInput: body, syntheticStubIds: new Set() };
+  }
+  const stubBlock = missingRawIds
+    .map((id) => `[^${id}]: ${SYNTHETIC_GLOBAL_STUB_BODY}`)
+    .join("\n\n");
+  return {
+    parseInput: `${body}\n\n${stubBlock}\n`,
+    syntheticStubIds: new Set(missingRawIds.map((id) => id.toLowerCase())),
+  };
 }
 
 /** Compile a single per-page Markdown transcription into structured PDF page blocks & footnotes. */
@@ -73,7 +108,9 @@ export function compilePdfPageMarkdown(
   }
 
   const { lineOffset, body } = extracted;
-  const tree = pageMarkdownParser.parse(body) as MdNode;
+  const { parseInput, syntheticStubIds } =
+    prepareBodyForCrossPageGlobalRefs(body);
+  const tree = pageMarkdownParser.parse(parseInput) as MdNode;
 
   const lineOf = (node: MdNode): number =>
     (node.position?.start.line ?? 1) + lineOffset;
@@ -86,6 +123,16 @@ export function compilePdfPageMarkdown(
     lineOf,
     diagnostics,
   );
+  for (const rawStubId of syntheticStubIds) {
+    const nsId = namespaceFootnoteId(rawStubId, pageNumber);
+    const existing = footnoteDefs.get(nsId);
+    if (
+      existing &&
+      mdPlain(existing.node).trim() === SYNTHETIC_GLOBAL_STUB_BODY
+    ) {
+      footnoteDefs.delete(nsId);
+    }
+  }
   const compileInlines = (nodes: MdNode[] | undefined) =>
     compileMarkdownInlines(nodes, {
       pageNumber,

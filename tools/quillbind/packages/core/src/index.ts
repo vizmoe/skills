@@ -216,6 +216,7 @@ export const formats = {
   epubInputModes: [
     "audit",
     "check-notes",
+    "link-notes",
     "repair",
     "repair-copy",
     "convert",
@@ -317,6 +318,27 @@ export { enrichEpub, applyBookWalkerMetadata } from "./enrich-epub.js";
 
 export { packageManga } from "./manga.js";
 export { checkNotes } from "./check-notes.js";
+export {
+  buildNoteLinkPlan,
+  epubLinkNotePairSchema,
+  epubLinkNotesPlanSchema,
+  linkEpubNotes,
+} from "./link-notes.js";
+export type {
+  EpubLinkNotePair,
+  EpubLinkNotesPlan,
+  LinkNotesPlanSummary,
+  LinkNotesResult,
+  UnmatchedCalloutReport,
+} from "./link-notes.js";
+export {
+  detectUnlinkedNoteCalloutsInEpub,
+  detectUnlinkedNoteCalloutsInSpec,
+  isFalsePositiveSupContext,
+  isNoteSectionHeading,
+  normalizeCalloutLabel,
+  normalizeChapterMatchTitle,
+} from "./unlinked-notes.js";
 export {
   auditFileRatings,
   cleanRatings,

@@ -37,15 +37,31 @@ async function checkInternalLink(
 
 async function checkFootnoteLink(
   page: Page,
-  ref: { id: string },
+  ref: { id: string; href: string },
   name: string,
   origin: string,
   signal: AbortSignal | undefined,
   diagnostics: Diagnostic[],
 ) {
   checkAbort(signal);
+  const sourceUrl = new URL(`${origin}/${name}`);
+  const destUrl = new URL(ref.href, sourceUrl.href);
+  const isCrossDocument = destUrl.pathname !== sourceUrl.pathname;
   const target = page.locator(`[id="${ref.id}"]`);
-  await target.click();
+  if (isCrossDocument) {
+    await Promise.all([
+      page.waitForURL(
+        (url) =>
+          url.pathname === destUrl.pathname &&
+          decodeURIComponent(url.hash) === decodeURIComponent(destUrl.hash),
+        { waitUntil: "load" },
+      ),
+      target.click(),
+    ]);
+    await ready(page);
+  } else {
+    await target.click();
+  }
   const targetId = decodeURIComponent(new URL(page.url()).hash.slice(1));
   const note = page.locator(`[id="${targetId}"]`);
   if (!(await note.isVisible()))
@@ -65,7 +81,7 @@ async function checkFootnoteLink(
       }),
     {
       origin,
-      pathname: new URL(`${origin}/${name}`).pathname,
+      pathname: sourceUrl.pathname,
       reference: ref.id,
     },
   );
@@ -77,12 +93,29 @@ async function checkFootnoteLink(
         name,
       ),
     );
+    if (isCrossDocument) {
+      await page.goto(sourceUrl.href, { waitUntil: "load" });
+      await ready(page);
+    }
     return;
   }
-  await returns.nth(returnIndex).click();
+  if (isCrossDocument) {
+    await Promise.all([
+      page.waitForURL(
+        (url) =>
+          url.pathname === sourceUrl.pathname &&
+          decodeURIComponent(url.hash.slice(1)) === ref.id,
+        { waitUntil: "load" },
+      ),
+      returns.nth(returnIndex).click(),
+    ]);
+    await ready(page);
+  } else {
+    await returns.nth(returnIndex).click();
+  }
   const returned = new URL(page.url());
   if (
-    returned.pathname !== new URL(`${origin}/${name}`).pathname ||
+    returned.pathname !== sourceUrl.pathname ||
     decodeURIComponent(returned.hash.slice(1)) !== ref.id ||
     !(await target.isVisible())
   )

@@ -417,7 +417,10 @@ export async function validatePdfShard(inputPath: string): Promise<{
   }
   const sortedCollected = [...collectedPages].sort((a, b) => a.page - b.page);
   diagnostics.push(
-    ...validateSpecFootnotes(sortedCollected, { checkPairing: true }),
+    ...validateSpecFootnotes(sortedCollected, {
+      checkPairing: true,
+      allowUnmatchedGlobalIds: true,
+    }),
     ...(await lintPdfShardPages(sortedCollected, { fileByPage })),
   );
 

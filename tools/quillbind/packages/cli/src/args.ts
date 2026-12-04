@@ -23,6 +23,7 @@ export const CLI_OPTIONS = {
   bookwalker: { type: "string" },
   page: { type: "string" },
   "execute-scripts": { type: "boolean" },
+  "dry-run": { type: "boolean" },
   cases: { type: "string" },
   "page-order": { type: "string" },
   "reading-direction": { type: "string" },
@@ -339,6 +340,8 @@ export function validateCrossCommandFlags(
       "--theme is supported by init, epub convert (PDF/Kindle), pdf init-spec, pdf build-epub and pdf check-chapter",
     );
   const parsedTheme = parseTheme(values.theme);
+  if (values["dry-run"] && !(command === "epub" && subcommand === "link-notes"))
+    fail("ARGUMENT_CONFLICT", "--dry-run is supported by epub link-notes only");
   if (
     (values["execute-scripts"] || values.cases) &&
     !(command === "epub" && subcommand === "check-notes")

@@ -35,7 +35,11 @@ import {
 import { relative } from "../xhtml.js";
 import type { ConversionTarget } from "../zhconvert.js";
 import { pack } from "../zip.js";
-import { buildChapterBuckets, renderChapterBucket } from "./epub-chapters.js";
+import {
+  buildBookNoteRegistry,
+  buildChapterBuckets,
+  renderChapterBucket,
+} from "./epub-chapters.js";
 import {
   epubLabelsForLanguage,
   mediaTypeForExt,
@@ -225,6 +229,7 @@ export async function renderPdfSpecToEpub(
 
   const compileMath = createMathCompiler();
   const { buckets, warnings } = buildChapterBuckets(spec);
+  const bookNotes = buildBookNoteRegistry(buckets);
   const chapterNavItems: NavItem[] = [];
   const pageListItems: NavItem[] = [];
 
@@ -238,6 +243,7 @@ export async function renderPdfSpecToEpub(
       registerImage,
       figureProvenance,
       pageListItems,
+      bookNotes,
     });
     set(bucket.href, rendered.chapterXhtml);
     manifestItems.push({

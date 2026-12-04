@@ -18,6 +18,7 @@ import {
   type PdfTableCell,
   type PdfVerificationFile,
 } from "../pdf-model.js";
+import { isGlobalNoteId } from "./shard-md-inlines.js";
 
 const SENTENCE_END_RE = /[。！？；.!?:：”"’'」』）)】》\]]$/u;
 
@@ -226,7 +227,7 @@ export function collectNoteRefsInPage(page: PdfSpecPage): string[] {
 /** Validate global footnote ID uniqueness and 1-to-1 noteref <-> footnote pairing across pages. */
 export function validateSpecFootnotes(
   pages: PdfSpecPage[],
-  options: { checkPairing?: boolean } = {},
+  options: { checkPairing?: boolean; allowUnmatchedGlobalIds?: boolean } = {},
 ): PdfDiagnostic[] {
   const issues: PdfDiagnostic[] = [];
   const seenPrimaryIds = new Map<string, number>();
@@ -270,6 +271,7 @@ export function validateSpecFootnotes(
   if (options.checkPairing !== false) {
     for (const [id, pageNum] of seenPrimaryIds.entries()) {
       if (!allRefPages.has(id)) {
+        if (options.allowUnmatchedGlobalIds && isGlobalNoteId(id)) continue;
         issues.push({
           code: "FOOTNOTE_UNREFERENCED",
           severity: "error",
@@ -280,6 +282,7 @@ export function validateSpecFootnotes(
     }
     for (const [refId, pageNum] of allRefPages.entries()) {
       if (!allDefinedIds.has(refId)) {
+        if (options.allowUnmatchedGlobalIds && isGlobalNoteId(refId)) continue;
         issues.push({
           code: "FOOTNOTE_MISSING",
           severity: "error",

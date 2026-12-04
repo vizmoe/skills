@@ -12,6 +12,7 @@ import { repairableCss } from "./repair-css.js";
 import { readingReflowNeeded } from "./repair-reflow.js";
 import { inspectNotes } from "./epub-notes.js";
 import { inspectImageLayout } from "./image-layout.js";
+import { detectUnlinkedNoteCalloutsInEpub } from "./unlinked-notes.js";
 
 export const REPAIR_RULE_VERSION = "1.4.0";
 
@@ -496,6 +497,17 @@ function planImageLayoutActions(info: EpubInspection, add: AddPlanAction) {
   }
 }
 
+function planUnlinkedNoteActions(info: EpubInspection, add: AddPlanAction) {
+  for (const finding of detectUnlinkedNoteCalloutsInEpub(info)) {
+    add(
+      "unlinked-note-callouts",
+      "review-required",
+      finding.source,
+      `Found ${finding.count} unlinked superscript note callout(s) (${finding.sampleLabels.join(", ")}) alongside a Notes/References section; link with epub link-notes`,
+    );
+  }
+}
+
 export function planFromBytes(
   input: Uint8Array | EpubInspection,
   purpose: RepairPlan["purpose"] = "publication",
@@ -511,6 +523,7 @@ export function planFromBytes(
   planDocumentActions(info, add);
   planStylesheetActions(info, add);
   planImageLayoutActions(info, add);
+  planUnlinkedNoteActions(info, add);
   if (
     discoveryMetaFields.some(
       (key) =>

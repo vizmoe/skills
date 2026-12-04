@@ -37,6 +37,74 @@ export interface ChapterBucket {
   footnotes: ChapterFootnote[];
 }
 
+export interface BookNoteRegistry {
+  targets: Map<string, { bucketId: string; href: string; elementId: string }>;
+  refsByNoteId: Map<
+    string,
+    {
+      sourceBucketId: string;
+      sourceHref: string;
+      refId: string;
+      page: number;
+    }[]
+  >;
+}
+
+/** Pre-index all footnote/endnote definitions and in-text references across every chapter bucket. */
+export function buildBookNoteRegistry(
+  buckets: readonly ChapterBucket[],
+): BookNoteRegistry {
+  const targets: BookNoteRegistry["targets"] = new Map();
+  const refsByNoteId: BookNoteRegistry["refsByNoteId"] = new Map();
+  for (const bucket of buckets) {
+    for (const fn of bucket.footnotes) {
+      if (!targets.has(fn.id)) {
+        targets.set(fn.id, {
+          bucketId: bucket.id,
+          href: bucket.href,
+          elementId: `fn-${bucket.id}-${fn.id}`,
+        });
+      }
+    }
+    let seq = 0;
+    const visitRuns = (runs: PdfInlineRun[] | undefined, page: number) => {
+      if (!runs) return;
+      for (const r of runs) {
+        if (r.kind !== "noteref") continue;
+        seq++;
+        const list = refsByNoteId.get(r.id) ?? [];
+        list.push({
+          sourceBucketId: bucket.id,
+          sourceHref: bucket.href,
+          refId: `fnref-${bucket.id}-${r.id}-${seq}`,
+          page,
+        });
+        refsByNoteId.set(r.id, list);
+      }
+    };
+    visitRuns(bucket.inlines, bucket.startPage);
+    for (const entry of bucket.items) {
+      if (entry.kind !== "block") continue;
+      const b = entry.block;
+      if (b.kind === "heading" || b.kind === "paragraph") {
+        visitRuns(b.inlines, entry.page);
+      } else if (b.kind === "table") {
+        for (const row of [...(b.head ?? []), ...b.body, ...(b.foot ?? [])]) {
+          for (const cell of row) visitRuns(cell.inlines, entry.page);
+        }
+      } else if (b.kind === "list") {
+        for (const item of b.items) {
+          if (typeof item !== "string") visitRuns(item.inlines, entry.page);
+        }
+      }
+    }
+    for (const fn of bucket.footnotes) {
+      visitRuns(fn.inlines, fn.sourcePage);
+    }
+  }
+  return { targets, refsByNoteId };
+}
+
 function headingPlainTitle(
   inlines: PdfInlineRun[] | undefined,
   fallback: string,
@@ -191,6 +259,27 @@ export function buildChapterBuckets(spec: PdfSpec): {
 
       if (block.kind === "paragraph" && block.continueFromPrevPage) {
         let merged = false;
+        const mergeParagraphInto = (
+          prevPara: Extract<PdfBlock, { kind: "paragraph" }>,
+        ): Extract<PdfBlock, { kind: "paragraph" }> => {
+          const mergedInlines =
+            prevPara.inlines || block.inlines
+              ? joinStitchedInlines(
+                  prevPara.inlines ?? [
+                    { kind: "text" as const, text: prevPara.text },
+                  ],
+                  block.inlines ?? [
+                    { kind: "text" as const, text: block.text },
+                  ],
+                )
+              : undefined;
+          return {
+            ...prevPara,
+            text: joinStitchedText(prevPara.text, block.text),
+            ...(mergedInlines ? { inlines: mergedInlines } : {}),
+            stitchWithNextPage: block.stitchWithNextPage,
+          };
+        };
         for (let k = current!.items.length - 1; k >= 0; k--) {
           const item = current!.items[k];
           if (item.kind === "pagebreak") continue;
@@ -200,24 +289,7 @@ export function buildChapterBuckets(spec: PdfSpec): {
               item.block.id === block.stitchTarget
             ) {
               if (item.block.stitchWithNextPage === false) break;
-              const prevText = item.block.text;
-              const mergedInlines =
-                item.block.inlines || block.inlines
-                  ? joinStitchedInlines(
-                      item.block.inlines ?? [
-                        { kind: "text" as const, text: prevText },
-                      ],
-                      block.inlines ?? [
-                        { kind: "text" as const, text: block.text },
-                      ],
-                    )
-                  : undefined;
-              item.block = {
-                ...item.block,
-                text: joinStitchedText(prevText, block.text),
-                ...(mergedInlines ? { inlines: mergedInlines } : {}),
-                stitchWithNextPage: block.stitchWithNextPage,
-              };
+              item.block = mergeParagraphInto(item.block);
               merged = true;
               break;
             }
@@ -229,24 +301,7 @@ export function buildChapterBuckets(spec: PdfSpec): {
           }
           if (item.block.kind === "paragraph") {
             if (item.block.stitchWithNextPage === false) break;
-            const prevText = item.block.text;
-            const mergedInlines =
-              item.block.inlines || block.inlines
-                ? joinStitchedInlines(
-                    item.block.inlines ?? [
-                      { kind: "text" as const, text: prevText },
-                    ],
-                    block.inlines ?? [
-                      { kind: "text" as const, text: block.text },
-                    ],
-                  )
-                : undefined;
-            item.block = {
-              ...item.block,
-              text: joinStitchedText(prevText, block.text),
-              ...(mergedInlines ? { inlines: mergedInlines } : {}),
-              stitchWithNextPage: block.stitchWithNextPage,
-            };
+            item.block = mergeParagraphInto(item.block);
             merged = true;
           }
           break;
@@ -379,6 +434,7 @@ export async function renderChapterBucket(args: {
     Extract<PdfBlock, { kind: "figure" }>["provenance"]
   >[];
   pageListItems: NavItem[];
+  bookNotes?: BookNoteRegistry;
 }): Promise<{
   chapterXhtml: string;
   hasMath: boolean;
@@ -393,6 +449,7 @@ export async function renderChapterBucket(args: {
     registerImage,
     figureProvenance,
     pageListItems,
+    bookNotes,
   } = args;
 
   let hasMath = false;
@@ -432,7 +489,12 @@ export async function renderChapterBucket(args: {
         list.push(refId);
         noteRefsByNoteId.set(r.id, list);
         if (!noteRefPageById.has(r.id)) noteRefPageById.set(r.id, pageNum);
-        return `<a epub:type="noteref" role="doc-noteref" id="${e(refId)}" href="#${e(`fn-${bucket.id}-${r.id}`)}"><sup>${e(r.label)}</sup></a>`;
+        const globalTarget = bookNotes?.targets.get(r.id);
+        const targetHref =
+          globalTarget && globalTarget.href !== bucket.href
+            ? `${relative(bucket.href, globalTarget.href)}#${globalTarget.elementId}`
+            : `#${globalTarget?.elementId ?? `fn-${bucket.id}-${r.id}`}`;
+        return `<a epub:type="noteref" role="doc-noteref" id="${e(refId)}" href="${e(targetHref)}"><sup>${e(r.label)}</sup></a>`;
       })
       .join("");
   };
@@ -608,7 +670,7 @@ export async function renderChapterBucket(args: {
 
   const definedNoteIds = new Set(bucket.footnotes.map((fn) => fn.id));
   for (const [refNoteId, refPage] of noteRefPageById.entries()) {
-    if (!definedNoteIds.has(refNoteId)) {
+    if (!definedNoteIds.has(refNoteId) && !bookNotes?.targets.has(refNoteId)) {
       fail(
         "FOOTNOTE_MISSING",
         `Chapter "${bucket.title}" (page ${refPage}) references missing footnote "${refNoteId}"`,
@@ -623,8 +685,18 @@ export async function renderChapterBucket(args: {
       `<section class="footnotes" epub:type="footnotes"><h${notesHeadingLevel}>${e(notesLabel)}</h${notesHeadingLevel}>`,
     );
     for (const fn of bucket.footnotes) {
-      const refs = noteRefsByNoteId.get(fn.id);
-      if (!refs || refs.length === 0) {
+      const globalRefs = bookNotes?.refsByNoteId.get(fn.id);
+      const localRefs = noteRefsByNoteId.get(fn.id);
+      const resolvedRefs: { href: string }[] =
+        globalRefs && globalRefs.length > 0
+          ? globalRefs.map((ref) => ({
+              href:
+                ref.sourceHref === bucket.href
+                  ? `#${ref.refId}`
+                  : `${relative(bucket.href, ref.sourceHref)}#${ref.refId}`,
+            }))
+          : (localRefs ?? []).map((refId) => ({ href: `#${refId}` }));
+      if (resolvedRefs.length === 0) {
         fail(
           "FOOTNOTE_UNREFERENCED",
           `Footnote "${fn.id}" (label "${fn.label}") on page ${fn.sourcePage} has no matching in-text noteref; return page ${fn.sourcePage} to its worker instead of fabricating an anchor`,
@@ -636,10 +708,10 @@ export async function renderChapterBucket(args: {
           },
         );
       }
-      const backlinks = refs
+      const backlinks = resolvedRefs
         .map(
           (ref, idx) =>
-            `<a role="doc-backlink" href="#${e(ref)}">↩${refs.length > 1 ? String(idx + 1) : ""}</a>`,
+            `<a role="doc-backlink" href="${e(ref.href)}">↩${resolvedRefs.length > 1 ? String(idx + 1) : ""}</a>`,
         )
         .join(" ");
       htmlParts.push(

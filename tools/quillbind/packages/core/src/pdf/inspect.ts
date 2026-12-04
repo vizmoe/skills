@@ -11,8 +11,10 @@ import {
   type PdfLineGeometry,
   type PdfOutlineNode,
   type PdfPageSummary,
+  type PdfPreviewFormat,
   type PdfRotate,
   type PdfSpecPage,
+  type PdfTileMode,
 } from "../pdf-model.js";
 import {
   runPdftotextBboxLayout,
@@ -349,6 +351,9 @@ export async function extractPdfRawPages(
     renderDir?: string;
     dpi?: number;
     tiles?: boolean;
+    tileMode?: PdfTileMode;
+    previewFormat?: PdfPreviewFormat;
+    jobs?: number;
     forceRender?: boolean;
     assetsDir?: string;
     signal?: AbortSignal;
@@ -529,6 +534,12 @@ export async function extractPdfRawPages(
 
   const outline = extractOutline(parser, pageByObjNum);
   const dpi = options.dpi ?? 300;
+  const pageDimensionsByPage = new Map(
+    summaries.map((s) => [
+      s.page,
+      { widthPt: s.widthPt, heightPt: s.heightPt },
+    ]),
+  );
   const renderOutput = options.renderDir
     ? await renderPdfPagesWithPoppler(
         resolvedPath,
@@ -538,7 +549,13 @@ export async function extractPdfRawPages(
         dpi,
         Boolean(options.tiles),
         options.signal,
-        { forceRender: options.forceRender },
+        {
+          forceRender: options.forceRender,
+          tileMode: options.tileMode,
+          previewFormat: options.previewFormat,
+          jobs: options.jobs,
+          pageDimensionsByPage,
+        },
       )
     : undefined;
 
@@ -559,29 +576,34 @@ export async function extractPdfRawPages(
       (!sp.geometry || sp.geometry.length === 0) &&
       pageRequiresOcrVerification(sp)
     ) {
-      const projected = await detectLineGeometryFromImage(
-        ren.path,
-        sp.widthPt,
-        sp.heightPt,
-      );
+      const cached = renderOutput?.projectionByPage.get(sp.page);
+      const projected =
+        cached ??
+        (await detectLineGeometryFromImage(ren.path, sp.widthPt, sp.heightPt));
       if (projected.geometry.length > 0) sp.geometry = projected.geometry;
     }
   }
 
   const shards = planPdfShards(
-    summaries.map((s) => ({
-      page: s.page,
-      widthPt: s.widthPt,
-      heightPt: s.heightPt,
-      classification: s.classification,
-      ocrTrust: s.ocrTrust,
-      estimatedImageTokens: renderedByPage.get(s.page)?.estimatedImageTokens,
-    })),
+    summaries.map((s) => {
+      const ren = renderedByPage.get(s.page);
+      return {
+        page: s.page,
+        widthPt: s.widthPt,
+        heightPt: s.heightPt,
+        classification: s.classification,
+        ocrTrust: s.ocrTrust,
+        estimatedImageTokens: ren?.estimatedImageTokens,
+        complexityTier: ren?.complexityTier,
+        tileCount: ren?.tiles?.length,
+      };
+    }),
     {
       shardSize: options.shardSize,
       tokenBudget: options.tokenBudget,
       dpi,
       tiled: Boolean(options.tiles),
+      tileMode: options.tileMode,
     },
   );
 
@@ -618,6 +640,9 @@ export async function inspectPdf(
     renderDir?: string;
     dpi?: number;
     tiles?: boolean;
+    tileMode?: PdfTileMode;
+    previewFormat?: PdfPreviewFormat;
+    jobs?: number;
     forceRender?: boolean;
     signal?: AbortSignal;
   } = {},

@@ -20,6 +20,8 @@ import {
   PdfDocumentParser,
   asArr,
   asDict,
+  boundRenderJobs,
+  classifyPageVisualComplexity,
   collectPages,
   detectLineGeometryFromImage,
   dictGet,
@@ -32,9 +34,12 @@ import {
   normalizeExtractedPdfText,
   parsePdftotextBboxLayout,
   planPdfShards,
+  resolveEffectiveTileMode,
   sliceRenderedPageTiles,
+  splitContiguousPageBatches,
   stripInvisibleOcrFromContentStream,
 } from "../packages/core/src/pdf-binary.js";
+import { computeQaScenarioSetHash } from "../packages/core/src/qa-plan.js";
 import {
   buildGlyphLessTrueTypeFont,
   repairScannedPdf,
@@ -699,15 +704,39 @@ describe("Visual tiling, horizontal projection, token-budget sharding, per-page 
     );
     expect(tileRes.widthPx).toBe(400);
     expect(tileRes.heightPx).toBe(600);
-    const kinds = new Set(tileRes.tiles.map((t) => t.kind));
-    expect(kinds).toEqual(
-      new Set(["band", "header", "footer", "footnote-zone"]),
+    // Adaptive standard page emits 2 overlapping bands and prunes redundant header/footer/footnote-zone
+    expect(tileRes.tiles).toHaveLength(2);
+    expect(new Set(tileRes.tiles.map((t) => t.kind))).toEqual(
+      new Set(["band"]),
     );
     for (const tile of tileRes.tiles) {
       expect(tile.normalizedBox.height).toBeGreaterThan(0);
       expect(tile.normalizedBox.height).toBeLessThanOrEqual(1);
       expect(tile.sha256).toMatch(/^[0-9a-f]{64}$/);
     }
+
+    const denseTileRes = await sliceRenderedPageTiles(
+      1,
+      pagePng,
+      path.join(root, "tiles-dense"),
+      { tileMode: "adaptive", complexityTier: "dense" },
+    );
+    expect(new Set(denseTileRes.tiles.map((t) => t.kind))).toEqual(
+      new Set(["band", "footnote-zone"]),
+    );
+    expect(
+      denseTileRes.tiles.some(
+        (t) => t.kind === "header" || t.kind === "footer",
+      ),
+    ).toBe(false);
+
+    const noneTileRes = await sliceRenderedPageTiles(
+      1,
+      pagePng,
+      path.join(root, "tiles-none"),
+      { tileMode: "none" },
+    );
+    expect(noneTileRes.tiles).toEqual([]);
 
     const proj = await detectLineGeometryFromImage(pagePng, 595, 842);
     expect(proj.geometry.length).toBe(6);
@@ -1141,10 +1170,23 @@ unresolved: []
       expect(tiledInspect.exitCode, tiledInspect.stderr).toBe(0);
       const payload = JSON.parse(tiledInspect.stdout) as {
         renderManifestPath: string;
-        renderedPages: { tiles: unknown[] }[];
+        renderedPages: {
+          tiles: { kind: string }[];
+          previewPath?: string;
+          complexityTier?: string;
+        }[];
       };
       expect(payload.renderManifestPath).toContain("render-manifest.json");
-      expect(payload.renderedPages[0].tiles.length).toBeGreaterThanOrEqual(6);
+      expect(payload.renderedPages[0].tiles.length).toBeGreaterThanOrEqual(2);
+      expect(
+        payload.renderedPages[0].tiles.some(
+          (t) => t.kind === "header" || t.kind === "footer",
+        ),
+      ).toBe(false);
+      expect(payload.renderedPages[0].previewPath).toMatch(/\.webp$/);
+      expect(payload.renderedPages[0].complexityTier).toMatch(
+        /^(standard|dense)$/,
+      );
     }
 
     // Argument conflicts
@@ -3331,4 +3373,269 @@ describe("Incremental scanned-PDF OCR/bookmark repair (P0-1, P1-B3)", () => {
       expect(forced.renderedPages).toHaveLength(1);
     }
   }, 60_000);
+
+  it("splits contiguous render batches, classifies page complexity, weights shards, and emits deterministic qaEvidence", async () => {
+    const root = await makeTempDir();
+
+    // 1. Contiguous batch splitting & job bounds
+    expect(boundRenderJobs(undefined, 8)).toBe(4);
+    expect(boundRenderJobs(12, 8)).toBe(4);
+    expect(boundRenderJobs(0, 8)).toBe(1);
+    expect(resolveEffectiveTileMode({ tiles: true })).toBe("adaptive");
+    expect(resolveEffectiveTileMode({ tiles: false })).toBe("none");
+    expect(resolveEffectiveTileMode({ tiles: false, tileMode: "full" })).toBe(
+      "full",
+    );
+
+    const sparseBatches = splitContiguousPageBatches([1, 2, 10, 11, 12], 2);
+    expect(sparseBatches).toEqual([
+      { start: 1, end: 2, pages: [1, 2] },
+      { start: 10, end: 12, pages: [10, 11, 12] },
+    ]);
+    const longBatches = splitContiguousPageBatches([1, 2, 3, 4, 5, 6, 7, 8], 4);
+    expect(longBatches).toHaveLength(4);
+    expect(longBatches.flatMap((b) => b.pages)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8,
+    ]);
+
+    // 2. Pure visual complexity classification: standard prose vs dense footnote/two-column pages
+    const stdPng = path.join(root, "std.png");
+    await makeSyntheticPagePng(stdPng);
+    const stdProj = await detectLineGeometryFromImage(stdPng, 595, 842);
+    const stdClass = classifyPageVisualComplexity({
+      geometry: stdProj.geometry,
+      inkRatio: stdProj.inkRatio,
+      pageWidthPt: 595,
+      pageHeightPt: 842,
+      hasMultiColumnGutter: stdProj.hasMultiColumnGutter,
+    });
+    expect(stdClass.tier).toBe("standard");
+    expect(stdClass.hasMultiColumnGutter).toBe(false);
+
+    // Two-column synthetic page with a clear vertical center gutter
+    const twoColPng = path.join(root, "twocol.png");
+    const tcW = 400;
+    const tcH = 600;
+    const tcRaw = Buffer.alloc(tcW * tcH, 250);
+    for (let row = 0; row < 12; row++) {
+      const y0 = 40 + row * 38;
+      for (let y = y0; y < y0 + 12; y++) {
+        for (let x = 30; x < 170; x++) tcRaw[y * tcW + x] = 30;
+        for (let x = 230; x < 370; x++) tcRaw[y * tcW + x] = 30;
+      }
+    }
+    await sharp(tcRaw, { raw: { width: tcW, height: tcH, channels: 1 } })
+      .png()
+      .toFile(twoColPng);
+    const twoColProj = await detectLineGeometryFromImage(twoColPng, 595, 842);
+    expect(twoColProj.hasMultiColumnGutter).toBe(true);
+    const twoColClass = classifyPageVisualComplexity({
+      geometry: twoColProj.geometry,
+      inkRatio: twoColProj.inkRatio,
+      pageWidthPt: 595,
+      pageHeightPt: 842,
+      hasMultiColumnGutter: twoColProj.hasMultiColumnGutter,
+    });
+    expect(twoColClass.tier).toBe("dense");
+    expect(twoColClass.reasons).toContain("multi-column-gutter");
+
+    // Dense footnote-zone classification from bottom-up geometry
+    const footnoteClass = classifyPageVisualComplexity({
+      geometry: [
+        { x: 50, y: 740, width: 480, height: 14 },
+        { x: 50, y: 716, width: 480, height: 14 },
+        { x: 50, y: 692, width: 480, height: 14 },
+        { x: 50, y: 150, width: 160, height: 3 },
+        { x: 50, y: 120, width: 460, height: 9 },
+        { x: 50, y: 102, width: 450, height: 9 },
+      ],
+      inkRatio: 0.08,
+      pageWidthPt: 595,
+      pageHeightPt: 842,
+    });
+    expect(footnoteClass.tier).toBe("dense");
+    expect(
+      footnoteClass.reasons.some((r) => r.startsWith("footnote-zone:")),
+    ).toBe(true);
+
+    // 3. Complexity-weighted sharding gives dense pages tighter shards than standard pages
+    const stdShards = planPdfShards(
+      Array.from({ length: 12 }, (_, idx) => ({
+        page: idx + 1,
+        widthPt: 595,
+        heightPt: 842,
+        classification: "scanned" as const,
+        ocrTrust: "none" as const,
+        complexityTier: "standard" as const,
+      })),
+      { tokenBudget: 20000, dpi: 150, tiled: true, tileMode: "adaptive" },
+    );
+    const denseShards = planPdfShards(
+      Array.from({ length: 12 }, (_, idx) => ({
+        page: idx + 1,
+        widthPt: 595,
+        heightPt: 842,
+        classification: "scanned" as const,
+        ocrTrust: "none" as const,
+        complexityTier: "dense" as const,
+      })),
+      { tokenBudget: 20000, dpi: 150, tiled: true, tileMode: "adaptive" },
+    );
+    expect(denseShards.length).toBeGreaterThan(stdShards.length);
+
+    // 4. Deterministic scenario set hash
+    const hashA = computeQaScenarioSetHash({
+      strategy: "full",
+      policyVersion: 1,
+      viewports: [320, 390, 768, 1280],
+      scales: [100, 200],
+      modes: ["default", "large", "dark", "grayscale"],
+      checks: ["spine", "reflow", "axe"],
+      documents: 4,
+      fullMatrixDocuments: 4,
+      cases: 68,
+      executedCases: 68,
+    });
+    const hashB = computeQaScenarioSetHash({
+      strategy: "full",
+      policyVersion: 1,
+      viewports: [320, 390, 768, 1280],
+      scales: [100, 200],
+      modes: ["default", "large", "dark", "grayscale"],
+      checks: ["spine", "reflow", "axe"],
+      documents: 4,
+      fullMatrixDocuments: 4,
+      cases: 68,
+      executedCases: 68,
+    });
+    expect(hashA).toBe(hashB);
+    expect(hashA).toMatch(/^[0-9a-f]{64}$/);
+
+    // 5. CLI flag guards for --tile-mode and --preview-format
+    const cli = path.join(repoRoot, "packages/cli/src/index.ts");
+    const invoke = (args: string[]) =>
+      run(process.execPath, ["--import", "tsx", cli, ...args], {
+        cwd: repoRoot,
+      });
+    const scanPdf = path.join(root, "flags.pdf");
+    await fs.writeFile(scanPdf, buildScannedPdf());
+    const conflictRes = await invoke([
+      "pdf",
+      "inspect",
+      scanPdf,
+      "--tiles",
+      "--tile-mode",
+      "none",
+      "--json",
+    ]);
+    expect(conflictRes.exitCode).toBe(1);
+    const badFormatRes = await invoke([
+      "pdf",
+      "inspect",
+      scanPdf,
+      "--preview-format",
+      "gif",
+      "--json",
+    ]);
+    expect(badFormatRes.exitCode).toBe(1);
+
+    // 6. Real concurrent multi-page pdftoppm batch rendering when available
+    const hasPdftoppm = await run("pdftoppm", ["-v"], { timeout: 5000 })
+      .then(() => true)
+      .catch(() => false);
+    if (hasPdftoppm) {
+      const batchDir = path.join(root, "batch-renders");
+      const batchRes = await inspectPdf(scanPdf, {
+        renderDir: batchDir,
+        dpi: 72,
+        tileMode: "adaptive",
+        previewFormat: "jpeg",
+        jobs: 2,
+      });
+      expect(batchRes.renderedPages).toHaveLength(3);
+      for (const rp of batchRes.renderedPages ?? []) {
+        expect(rp.path).toMatch(/p000[1-3]\.png$/);
+        expect(rp.previewPath).toMatch(/p000[1-3]\.jpg$/);
+        expect(rp.previewFormat).toBe("jpeg");
+        expect(rp.previewSha256).toMatch(/^[0-9a-f]{64}$/);
+        expect(rp.complexityTier).toMatch(/^(standard|dense)$/);
+        expect(
+          (rp.tiles ?? []).some(
+            (t) => t.kind === "header" || t.kind === "footer",
+          ),
+        ).toBe(false);
+      }
+      // Preview format change without --force-render refuses overwrite
+      await expect(
+        inspectPdf(scanPdf, {
+          renderDir: batchDir,
+          dpi: 72,
+          tileMode: "adaptive",
+          previewFormat: "webp",
+        }),
+      ).rejects.toMatchObject({ code: "OUTPUT_EXISTS" });
+    }
+
+    // 7. Build EPUB from digital-native PdfSpec emits structured qaEvidence in pdf-import.json
+    const digitalSpec: PdfSpec = {
+      schemaVersion: PDF_SPEC_SCHEMA_VERSION,
+      kind: "quillbind-pdf-spec",
+      source: {
+        path: scanPdf,
+        sha256: sha256(await fs.readFile(scanPdf)),
+        pdfVersion: "1.4",
+        pageCount: 1,
+        classification: "digital",
+      },
+      metadata: {
+        title: "QA Evidence Test",
+        authors: ["Test Author"],
+        language: "en",
+        description: "Test description.",
+        tags: [],
+        modified: "2026-01-01T00:00:00Z",
+      },
+      frontmatter: {
+        titlepage: { title: "QA Evidence Test", authors: ["Test Author"] },
+        includeTitlepage: true,
+        includeColophon: false,
+      },
+      outline: [],
+      shards: [{ id: "shard-01", pageStart: 1, pageEnd: 1 }],
+      pages: [
+        {
+          page: 1,
+          widthPt: 595,
+          heightPt: 842,
+          rotate: 0,
+          classification: "digital",
+          ocrTrust: "digital-native",
+          blocks: [
+            { kind: "heading", level: 1, text: "Chapter 1 QA Evidence" },
+            { kind: "paragraph", text: "Verifiable build body text." },
+          ],
+          footnotes: [],
+        },
+      ],
+    };
+    const outEpub = path.join(root, "qa-ev.epub");
+    const built = await buildEpubFromPdfSpec(digitalSpec, outEpub);
+    expect(built.qaEvidence).toBeDefined();
+    expect(built.qaEvidence.outputSha256).toBe(built.outputSha256);
+    expect(built.qaEvidence.toolVersion).toBeTruthy();
+    expect(built.qaEvidence.epubcheckVersion).toBeTruthy();
+    expect(["reading", "not-run"]).toContain(built.qaEvidence.qaMode);
+    expect(built.qaEvidence.reusable).toBe(false);
+    // Also verify --release emits reusable full QA evidence with scenarioSetHash & reportPath
+    const relEpub = path.join(root, "qa-ev-release.epub");
+    const relBuilt = await buildEpubFromPdfSpec(digitalSpec, relEpub, {
+      release: true,
+    });
+    expect(relBuilt.qaEvidence.qaMode).toBe("full");
+    expect(relBuilt.qaEvidence.reusable).toBe(true);
+    expect(relBuilt.qaEvidence.outputSha256).toBe(relBuilt.outputSha256);
+    expect(relBuilt.qaEvidence.scenarioSetHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(relBuilt.qaEvidence.chromiumVersion).toBeTruthy();
+    expect(relBuilt.qaEvidence.reportPath).toContain("report.json");
+  }, 90_000);
 });

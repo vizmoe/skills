@@ -282,6 +282,7 @@ export async function readingQa(
     executablePath: await browserPath(),
     headless: true,
   });
+  const browserVersion = browser.version();
   let server: Awaited<ReturnType<typeof serveEpub>> | undefined;
   const onAbort = () => {
     void browser.close().catch(() => {});
@@ -324,6 +325,7 @@ export async function readingQa(
     status: issues.length ? "findings" : "pass",
     scope: "sampled-reading-smoke-test",
     artifactSha256: info.sha256,
+    browser: browserVersion,
     totalDocuments: all.length,
     sampledDocuments: [...selected],
     cases,

@@ -173,6 +173,7 @@ export async function releaseGates(
       status: qa.status,
       cases: qa.cases.length,
       automatedAccessibilityChecks: qa.automatedAccessibilityChecks,
+      environment: qa.environment,
       coverage: qa.coverage,
     },
     apple,

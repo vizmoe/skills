@@ -9,6 +9,8 @@ import {
   mergePdfShards,
   repairScannedPdf,
   validatePdfShard,
+  type PdfPreviewFormat,
+  type PdfTileMode,
 } from "@quillbind/core";
 import { fail } from "@quillbind/core/errors";
 import {
@@ -19,8 +21,8 @@ import {
 } from "../args.js";
 
 export const PDF_HELP = [
-  "quillbind pdf inspect <file.pdf> [--pages RANGE] [--shard-size N | --token-budget N] [--render-dir DIR] [--dpi N] [--tiles] [--force-render]",
-  "quillbind pdf init-spec <file.pdf> --output SPEC.json [--theme literature|technical] [--pages RANGE] [--shard-size N | --token-budget N] [--render-dir DIR] [--dpi N] [--tiles] [--force-render] [--assets-dir DIR]",
+  "quillbind pdf inspect <file.pdf> [--pages RANGE] [--shard-size N | --token-budget N] [--render-dir DIR] [--dpi N] [--tiles] [--tile-mode adaptive|full|none] [--preview-format webp|jpeg|png] [--jobs N] [--force-render]",
+  "quillbind pdf init-spec <file.pdf> --output SPEC.json [--theme literature|technical] [--pages RANGE] [--shard-size N | --token-budget N] [--render-dir DIR] [--dpi N] [--tiles] [--tile-mode adaptive|full|none] [--preview-format webp|jpeg|png] [--jobs N] [--force-render] [--assets-dir DIR]",
   "quillbind pdf shard-init <base-spec.json> --output SHARDS_DIR [--format md|json] [--render-manifest MANIFEST.json] [--include-ocr-draft]",
   "quillbind pdf validate-shard <shard-or-page-file-or-dir>",
   "quillbind pdf check-spec <spec.json> [--render-manifest MANIFEST.json] [--verification VERIFICATION.json]",
@@ -29,6 +31,30 @@ export const PDF_HELP = [
   "quillbind pdf build-epub <spec.json> --output <book.epub> [--theme literature|technical] [--verification VER.json] [--render-manifest MANIFEST.json] [--release] [--to TARGET] [--online] [--reports DIR]",
   "quillbind pdf repair-ocr <file.pdf> --spec <spec.json> --output <repaired.pdf> [--verification VER.json] [--render-manifest MANIFEST.json] [--backup BAK.pdf] [--reports DIR]",
 ] as const;
+
+function parseTileMode(
+  raw: string | undefined,
+  tilesFlag: boolean | undefined,
+): PdfTileMode | undefined {
+  if (raw === undefined) return undefined;
+  if (raw !== "adaptive" && raw !== "full" && raw !== "none") {
+    fail("ARGUMENT_CONFLICT", "--tile-mode must be adaptive, full, or none");
+  }
+  if (tilesFlag && raw === "none") {
+    fail("ARGUMENT_CONFLICT", "Cannot combine --tiles with --tile-mode none");
+  }
+  return raw;
+}
+
+function parsePreviewFormat(
+  raw: string | undefined,
+): PdfPreviewFormat | undefined {
+  if (raw === undefined) return undefined;
+  if (raw !== "webp" && raw !== "jpeg" && raw !== "png") {
+    fail("ARGUMENT_CONFLICT", "--preview-format must be webp, jpeg, or png");
+  }
+  return raw;
+}
 
 export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
   const { values, subcommand, third, parsedTheme, signal } = ctx;
@@ -46,6 +72,9 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
           renderDir: values["render-dir"],
           dpi: parsePositiveInt(values.dpi, "--dpi"),
           tiles: values.tiles,
+          tileMode: parseTileMode(values["tile-mode"], values.tiles),
+          previewFormat: parsePreviewFormat(values["preview-format"]),
+          jobs: parsePositiveInt(values.jobs, "--jobs"),
           forceRender: values["force-render"],
           signal,
         }),
@@ -63,6 +92,9 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
           renderDir: values["render-dir"],
           dpi: parsePositiveInt(values.dpi, "--dpi"),
           tiles: values.tiles,
+          tileMode: parseTileMode(values["tile-mode"], values.tiles),
+          previewFormat: parsePreviewFormat(values["preview-format"]),
+          jobs: parsePositiveInt(values.jobs, "--jobs"),
           forceRender: values["force-render"],
           assetsDir: values["assets-dir"],
           signal,

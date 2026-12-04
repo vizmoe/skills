@@ -13,10 +13,12 @@ import {
   pdfSpecSchema,
   type PdfDiagnostic,
   type PdfPageFile,
+  type PdfPreviewFormat,
   type PdfRenderManifest,
   type PdfShardFile,
   type PdfSpec,
   type PdfSpecPage,
+  type PdfTileMode,
 } from "../pdf-model.js";
 import type { BookTheme } from "../styles.js";
 import { extractPdfRawPages } from "./inspect.js";
@@ -43,6 +45,9 @@ export async function initPdfSpec(
     renderDir?: string;
     dpi?: number;
     tiles?: boolean;
+    tileMode?: PdfTileMode;
+    previewFormat?: PdfPreviewFormat;
+    jobs?: number;
     forceRender?: boolean;
     assetsDir?: string;
     signal?: AbortSignal;

@@ -49,6 +49,12 @@ export function renderPageDraftToMarkdown(
   if (renderPath) fmLines.push(`renderPath: "${renderPath}"`);
   if (renderSha) fmLines.push(`renderSha256: "${renderSha}"`);
   if (dpi) fmLines.push(`dpi: ${dpi}`);
+  if (manifestPage?.previewPath) {
+    fmLines.push(`previewPath: "${manifestPage.previewPath}"`);
+  }
+  if (manifestPage?.complexityTier) {
+    fmLines.push(`complexityTier: "${manifestPage.complexityTier}"`);
+  }
   if (manifestPage?.tiles?.length) {
     fmLines.push("tiles:");
     for (const t of manifestPage.tiles) {

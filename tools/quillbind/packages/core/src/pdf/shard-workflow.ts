@@ -22,6 +22,7 @@ import {
 } from "../pdf-model.js";
 import type { BookTheme } from "../styles.js";
 import { extractPdfRawPages } from "./inspect.js";
+import { lintPdfShardPages } from "./shard-lint.js";
 import { compilePdfPageMarkdown } from "./shard-md-compile.js";
 import { renderPageDraftToMarkdown } from "./shard-md-render.js";
 import {
@@ -302,6 +303,7 @@ export async function validatePdfShard(inputPath: string): Promise<{
   const files = await resolveShardInputs(inputPath);
   const diagnostics: PdfDiagnostic[] = [];
   const collectedPages: PdfSpecPage[] = [];
+  const fileByPage = new Map<number, string>();
 
   for (const file of files) {
     const text = await fs.readFile(file, "utf8");
@@ -309,6 +311,7 @@ export async function validatePdfShard(inputPath: string): Promise<{
       const compiled = compilePdfPageMarkdown(text, file);
       diagnostics.push(...compiled.diagnostics);
       if (compiled.pageNumber >= 1) {
+        fileByPage.set(compiled.pageNumber, file);
         collectedPages.push({
           page: compiled.pageNumber,
           widthPt: 595,
@@ -364,6 +367,7 @@ export async function validatePdfShard(inputPath: string): Promise<{
           });
         }
       } else {
+        fileByPage.set(parsed.data.page.page, file);
         collectedPages.push(parsed.data.page);
       }
     } else {
@@ -397,6 +401,7 @@ export async function validatePdfShard(inputPath: string): Promise<{
               message: `Page ${p.page} outside shard range ${parsed.data.shard.pageStart}..${parsed.data.shard.pageEnd}`,
             });
           }
+          fileByPage.set(p.page, file);
           collectedPages.push(p);
         }
       }
@@ -410,11 +415,10 @@ export async function validatePdfShard(inputPath: string): Promise<{
       }
     }
   }
+  const sortedCollected = [...collectedPages].sort((a, b) => a.page - b.page);
   diagnostics.push(
-    ...validateSpecFootnotes(
-      [...collectedPages].sort((a, b) => a.page - b.page),
-      { checkPairing: true },
-    ),
+    ...validateSpecFootnotes(sortedCollected, { checkPairing: true }),
+    ...(await lintPdfShardPages(sortedCollected, { fileByPage })),
   );
 
   const hasError = diagnostics.some((d) => d.severity === "error");
@@ -464,6 +468,11 @@ export async function mergePdfShards(
         ? { geometry: incoming.geometry }
         : basePage?.geometry
           ? { geometry: basePage.geometry }
+          : {}),
+      ...(incoming.inkStats
+        ? { inkStats: incoming.inkStats }
+        : basePage?.inkStats
+          ? { inkStats: basePage.inkStats }
           : {}),
       ...(incoming.rawOcrDraft
         ? { rawOcrDraft: incoming.rawOcrDraft }

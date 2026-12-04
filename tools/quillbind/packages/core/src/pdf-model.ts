@@ -365,6 +365,14 @@ export const pdfVerificationFileSchema = z.strictObject({
 });
 export type PdfVerificationFile = z.infer<typeof pdfVerificationFileSchema>;
 
+export const pdfPageInkStatsSchema = z.strictObject({
+  projectionLineCount: z.number().int().nonnegative(),
+  estimatedChars: z.number().int().nonnegative(),
+  inkRatio: z.number().min(0).max(1),
+  renderSha256: sha256Schema.optional(),
+});
+export type PdfPageInkStats = z.infer<typeof pdfPageInkStatsSchema>;
+
 export const pdfSpecPageSchema = z.strictObject({
   page: z.number().int().min(1),
   widthPt: z.number().positive(),
@@ -376,6 +384,7 @@ export const pdfSpecPageSchema = z.strictObject({
   blocks: z.array(pdfBlockSchema),
   footnotes: z.array(pdfFootnoteItemSchema),
   geometry: z.array(pdfLineGeometrySchema).optional(),
+  inkStats: pdfPageInkStatsSchema.optional(),
   rawOcrDraft: z.string().optional(),
   render: pdfPageRenderRefSchema.optional(),
   transcription: pdfPageTranscriptionSchema.optional(),
@@ -486,6 +495,7 @@ export const pdfPageQaSignalSchema = z.strictObject({
   ocrTrust: ocrTrustSchema,
   requiresVerification: z.boolean(),
   transcribedLineCount: z.number().int().nonnegative(),
+  estimatedWrappedLines: z.number().int().nonnegative().optional(),
   transcribedCharCount: z.number().int().nonnegative(),
   projectionLineCount: z.number().int().nonnegative().optional(),
   estimatedCharsFromInk: z.number().int().nonnegative().optional(),
@@ -497,12 +507,31 @@ export const pdfPageQaSignalSchema = z.strictObject({
 });
 export type PdfPageQaSignal = z.infer<typeof pdfPageQaSignalSchema>;
 
+export const pdfPriorityFindingSchema = z.strictObject({
+  priority: z.enum(["critical", "high", "medium"]),
+  code: z.string().min(1),
+  page: z.number().int().min(1).optional(),
+  message: z.string().min(1),
+});
+export type PdfPriorityFinding = z.infer<typeof pdfPriorityFindingSchema>;
+
+export const pdfOcrDiffSummarySchema = z.strictObject({
+  pagesCompared: z.number().int().nonnegative(),
+  highDiffPageCount: z.number().int().nonnegative(),
+  meanRatio: z.number().min(0).max(1),
+  maxRatio: z.number().min(0).max(1),
+  samplePages: z.array(z.number().int().min(1)),
+});
+export type PdfOcrDiffSummary = z.infer<typeof pdfOcrDiffSummarySchema>;
+
 export const pdfCheckReportSchema = z.strictObject({
   schemaVersion: z.literal(PDF_SPEC_SCHEMA_VERSION),
   operation: z.literal("pdf-check-spec"),
   status: z.enum(["pass", "fail"]),
   pageCount: z.number().int().nonnegative(),
   pages: z.array(pdfPageQaSignalSchema),
+  ocrDiffSummary: pdfOcrDiffSummarySchema.optional(),
+  priorityFindings: z.array(pdfPriorityFindingSchema).optional(),
   errors: z.array(pdfDiagnosticSchema),
   warnings: z.array(pdfDiagnosticSchema),
 });

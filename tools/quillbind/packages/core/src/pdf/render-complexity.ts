@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import sharp from "sharp";
+import { fail } from "../errors.js";
 import type {
   PdfLineGeometry,
   PdfTileMode,
@@ -28,6 +29,40 @@ export interface PageVisualComplexityAnalysis {
   hasMultiColumnGutter: boolean;
   inkRatio: number;
   reasons: string[];
+}
+
+export function parsePdfPageSelection(
+  spec: string | undefined,
+  pageCount: number,
+): Set<number> | undefined {
+  if (!spec) return undefined;
+  const set = new Set<number>();
+  for (const part of spec
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)) {
+    const range = /^(\d+)-(\d+)$/.exec(part);
+    if (range) {
+      const a = Number(range[1]);
+      const b = Number(range[2]);
+      if (a < 1 || b < a || b > pageCount) {
+        fail(
+          "PDF_PAGE_RANGE",
+          `Invalid page range "${part}" for ${pageCount}-page PDF`,
+        );
+      }
+      for (let p = a; p <= b; p++) set.add(p);
+    } else if (/^\d+$/.test(part)) {
+      const p = Number(part);
+      if (p < 1 || p > pageCount) {
+        fail("PDF_PAGE_RANGE", `Page ${p} out of bounds (1..${pageCount})`);
+      }
+      set.add(p);
+    } else {
+      fail("PDF_PAGE_RANGE", `Malformed page selector "${part}"`);
+    }
+  }
+  return set;
 }
 
 export function resolveEffectiveTileMode(options: {

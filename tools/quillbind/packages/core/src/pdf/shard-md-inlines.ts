@@ -214,14 +214,42 @@ export function compileMarkdownInlines(
               : {}),
           });
         } else {
-          ctx.diagnostics.push({
-            code: "PDF_MD_DIRECTIVE",
-            severity: "error",
-            file: ctx.fileLabel,
-            page: ctx.pageNumber,
-            line: ctx.lineOf(node),
-            message: `Unsupported inline directive :${node.name}`,
-          });
+          const prev = out[out.length - 1];
+          const hasArgs =
+            Boolean(node.children && node.children.length > 0) ||
+            Boolean(node.attributes && Object.keys(node.attributes).length > 0);
+          const isRatioColonCollision =
+            !hasArgs &&
+            Boolean(node.name) &&
+            prev?.kind === "text" &&
+            /[A-Za-z0-9]$/u.test(prev.text);
+          if (isRatioColonCollision) {
+            out.push({
+              kind: "text",
+              text: `:${node.name}`,
+              ...(marks.bold ? { bold: true } : {}),
+              ...(marks.italic ? { italic: true } : {}),
+              ...(marks.sup ? { sup: true } : {}),
+              ...(marks.sub ? { sub: true } : {}),
+            });
+            ctx.diagnostics.push({
+              code: "PDF_MD_RATIO_COLON_COLLISION",
+              severity: "warning",
+              file: ctx.fileLabel,
+              page: ctx.pageNumber,
+              line: ctx.lineOf(node),
+              message: `Colon token ":${node.name}" after alphanumeric text collided with directive syntax; escape literal colons as "\\:${node.name}"`,
+            });
+          } else {
+            ctx.diagnostics.push({
+              code: "PDF_MD_DIRECTIVE",
+              severity: "error",
+              file: ctx.fileLabel,
+              page: ctx.pageNumber,
+              line: ctx.lineOf(node),
+              message: `Unsupported inline directive :${node.name}`,
+            });
+          }
         }
         break;
       }

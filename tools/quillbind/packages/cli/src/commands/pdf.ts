@@ -1,5 +1,6 @@
 import {
   buildEpubFromPdfSpec,
+  checkPdfChapter,
   checkPdfSpec,
   conversionTarget,
   enhancePdfImage,
@@ -25,7 +26,8 @@ export const PDF_HELP = [
   "quillbind pdf init-spec <file.pdf> --output SPEC.json [--theme literature|technical] [--pages RANGE] [--shard-size N | --token-budget N] [--render-dir DIR] [--dpi N] [--tiles] [--tile-mode adaptive|full|none] [--preview-format webp|jpeg|png] [--jobs N] [--force-render] [--assets-dir DIR]",
   "quillbind pdf shard-init <base-spec.json> --output SHARDS_DIR [--format md|json] [--render-manifest MANIFEST.json] [--include-ocr-draft]",
   "quillbind pdf validate-shard <shard-or-page-file-or-dir>",
-  "quillbind pdf check-spec <spec.json> [--render-manifest MANIFEST.json] [--verification VERIFICATION.json]",
+  "quillbind pdf check-spec <spec.json> [--pages RANGE] [--render-manifest MANIFEST.json] [--verification VERIFICATION.json]",
+  "quillbind pdf check-chapter <spec.json> [--chapter N | --pages RANGE] [--theme literature|technical] [--qa] [--reports DIR]",
   "quillbind pdf merge-shards <base-spec.json> --shards PATHS --output MERGED.json",
   "quillbind pdf enhance-image <input> --output <enhanced> [--deskew DEG] [--denoise] [--sharpen] [--normalize] [--upscale 1|2] [--verify-against SOURCE] [--reports DIR]",
   "quillbind pdf build-epub <spec.json> --output <book.epub> [--theme literature|technical] [--verification VER.json] [--render-manifest MANIFEST.json] [--release] [--to TARGET] [--online] [--reports DIR]",
@@ -122,8 +124,20 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
     case "check-spec":
       return {
         output: await checkPdfSpec(target, {
+          pages: values.pages,
           renderManifest: values["render-manifest"],
           verification: values.verification,
+        }),
+      };
+    case "check-chapter":
+      return {
+        output: await checkPdfChapter(target, {
+          chapter: parsePositiveInt(values.chapter, "--chapter"),
+          pages: values.pages,
+          qa: values.qa,
+          theme: parsedTheme,
+          reports: values.reports,
+          signal,
         }),
       };
     case "merge-shards":
@@ -200,7 +214,7 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
     default:
       fail(
         "COMMAND_UNKNOWN",
-        "Use pdf inspect, init-spec, shard-init, validate-shard, check-spec, merge-shards, enhance-image, build-epub or repair-ocr",
+        "Use pdf inspect, init-spec, shard-init, validate-shard, check-spec, check-chapter, merge-shards, enhance-image, build-epub or repair-ocr",
       );
   }
 }

@@ -89,6 +89,16 @@ export {
   validatePdfShard,
   mergePdfShards,
   checkPdfSpec,
+  checkStitchSymmetry,
+  detectCharsetAnomalies,
+  isSuspectCurrencyMath,
+  lintPdfShardPages,
+  assertReadableTextEquivalent,
+  checkPdfChapter,
+} from "./pdf-shard.js";
+export type {
+  PdfChapterCheckReport,
+  PdfChapterCheckSummary,
 } from "./pdf-shard.js";
 export {
   enhancePdfImage,
@@ -195,6 +205,7 @@ export const formats = {
     "shard-init",
     "validate-shard",
     "check-spec",
+    "check-chapter",
     "merge-shards",
     "enhance-image",
     "build-epub",

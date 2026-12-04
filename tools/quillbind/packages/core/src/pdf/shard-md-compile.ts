@@ -348,11 +348,19 @@ export function compilePdfPageMarkdown(
             message: `:::align requires to in ${validAligns.join("|")}`,
           });
         } else {
-          const innerParas = (node.children ?? []).filter(
-            (c) => c.type === "paragraph",
-          );
-          for (const pNode of innerParas) {
-            const runs = compileInlines(pNode.children);
+          for (const child of node.children ?? []) {
+            if (child.type !== "paragraph") {
+              diagnostics.push({
+                code: "PDF_MD_ALIGN_UNSUPPORTED_CHILD",
+                severity: "error",
+                file: fileLabel,
+                page: pageNumber,
+                line: lineOf(child),
+                message: `:::align supports paragraphs only; move "${child.type}" outside :::align`,
+              });
+              continue;
+            }
+            const runs = compileInlines(child.children);
             const para: Extract<PdfBlock, { kind: "paragraph" }> = {
               kind: "paragraph",
               align: to as Extract<PdfBlock, { kind: "paragraph" }>["align"],
@@ -408,11 +416,19 @@ export function compilePdfPageMarkdown(
             message: `:::voice align must be in ${validAligns.join("|")}`,
           });
         } else {
-          const innerParas = (node.children ?? []).filter(
-            (c) => c.type === "paragraph",
-          );
-          for (const pNode of innerParas) {
-            const runs = compileInlines(pNode.children);
+          for (const child of node.children ?? []) {
+            if (child.type !== "paragraph") {
+              diagnostics.push({
+                code: "PDF_MD_VOICE_UNSUPPORTED_CHILD",
+                severity: "error",
+                file: fileLabel,
+                page: pageNumber,
+                line: lineOf(child),
+                message: `:::voice supports paragraphs only; move "${child.type}" outside :::voice`,
+              });
+              continue;
+            }
+            const runs = compileInlines(child.children);
             const para: Extract<PdfBlock, { kind: "paragraph" }> = {
               kind: "paragraph",
               voice: kind as Extract<PdfBlock, { kind: "paragraph" }>["voice"],
@@ -443,7 +459,23 @@ export function compilePdfPageMarkdown(
             message: "::figure requires src and alt attributes",
           });
         } else {
+          const hasFormattingNode = (n: MdNode): boolean =>
+            n.type === "emphasis" ||
+            n.type === "strong" ||
+            n.type === "inlineCode" ||
+            Boolean(n.children?.some(hasFormattingNode));
           const cap = mdPlain(node).trim();
+          if (hasFormattingNode(node) || /[*`]/u.test(cap)) {
+            diagnostics.push({
+              code: "PDF_MD_FIGURE_CAPTION_FORMATTING",
+              severity: "warning",
+              file: fileLabel,
+              page: pageNumber,
+              line: lineOf(node),
+              message:
+                "::figure[...] caption contains inline Markdown formatting (* or `); captions render as plain text",
+            });
+          }
           blocks.push({
             kind: "figure",
             src: attrs.src,

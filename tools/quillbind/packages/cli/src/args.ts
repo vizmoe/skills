@@ -56,6 +56,8 @@ export const CLI_OPTIONS = {
   "render-manifest": { type: "string" },
   verification: { type: "string" },
   shards: { type: "string" },
+  chapter: { type: "string" },
+  qa: { type: "boolean" },
   deskew: { type: "string" },
   denoise: { type: "boolean" },
   sharpen: { type: "boolean" },
@@ -301,6 +303,8 @@ export function validateCrossCommandFlags(
       values.upscale,
       values["verify-against"],
       values.backup,
+      values.chapter,
+      values.qa,
     ].some((value) => value !== undefined)
   )
     fail("ARGUMENT_CONFLICT", "PDF options are supported by pdf commands only");
@@ -327,12 +331,12 @@ export function validateCrossCommandFlags(
     !(command === "epub" && subcommand === "convert") &&
     !(
       command === "pdf" &&
-      ["init-spec", "build-epub"].includes(subcommand ?? "")
+      ["init-spec", "build-epub", "check-chapter"].includes(subcommand ?? "")
     )
   )
     fail(
       "ARGUMENT_CONFLICT",
-      "--theme is supported by init, epub convert (PDF/Kindle), pdf init-spec and pdf build-epub",
+      "--theme is supported by init, epub convert (PDF/Kindle), pdf init-spec, pdf build-epub and pdf check-chapter",
     );
   const parsedTheme = parseTheme(values.theme);
   if (

@@ -56,6 +56,16 @@ import {
   validateTableGrid,
 } from "./spec-verify.js";
 
+export const PDF_LAYOUT_CSS = [
+  "/* Single-column PDF figure containment without viewport-height units. */",
+  "html.single-column figure > img,",
+  "html.single-column figure > svg {",
+  "  width: auto;",
+  "  max-height: 34em;",
+  "}",
+  "",
+].join("\n");
+
 export async function renderPdfSpecToEpub(
   specInput: PdfSpec,
   specBaseDir: string,
@@ -115,6 +125,7 @@ export async function renderPdfSpecToEpub(
 
   const presetStyles = await loadPresetStyles(theme);
   for (const style of presetStyles) set(style.href, style.bytes);
+  set("EPUB/styles/pdf-layout.css", PDF_LAYOUT_CSS);
 
   const manifestItems: EpubManifestItem[] = [
     {
@@ -128,6 +139,11 @@ export async function renderPdfSpecToEpub(
       href: `styles/${style.file}`,
       mediaType: style.mediaType,
     })),
+    {
+      id: "style-pdf-layout",
+      href: "styles/pdf-layout.css",
+      mediaType: "text/css",
+    },
   ];
 
   const imageMap = new Map<
@@ -185,7 +201,11 @@ export async function renderPdfSpecToEpub(
   const spineIds: string[] = [];
   const spinePaths: string[] = [];
   const frontStyles = ["styles/base.css", "styles/frontmatter.css"];
-  const chapterStyles = ["../styles/base.css", "../styles/theme.css"];
+  const chapterStyles = [
+    "../styles/base.css",
+    "../styles/theme.css",
+    "../styles/pdf-layout.css",
+  ];
 
   const { hasCover, includeTitlepage } = await renderFrontmatterDocuments({
     spec,

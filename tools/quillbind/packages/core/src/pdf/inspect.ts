@@ -349,6 +349,7 @@ export async function extractPdfRawPages(
     renderDir?: string;
     dpi?: number;
     tiles?: boolean;
+    forceRender?: boolean;
     assetsDir?: string;
     signal?: AbortSignal;
   } = {},
@@ -537,6 +538,7 @@ export async function extractPdfRawPages(
         dpi,
         Boolean(options.tiles),
         options.signal,
+        { forceRender: options.forceRender },
       )
     : undefined;
 
@@ -616,6 +618,7 @@ export async function inspectPdf(
     renderDir?: string;
     dpi?: number;
     tiles?: boolean;
+    forceRender?: boolean;
     signal?: AbortSignal;
   } = {},
 ): Promise<PdfInspectionReport> {

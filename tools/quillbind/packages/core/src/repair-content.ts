@@ -61,7 +61,10 @@ export function fingerprint(
       })),
       pageMarkers: elements(doc)
         .filter((el) => attr(el, "epub:type").includes("pagebreak"))
-        .map((el) => ({ id: attr(el, "id"), label: attr(el, "aria-label") })),
+        .map((el) => ({
+          id: attr(el, "id"),
+          label: attr(el, "title") || attr(el, "aria-label"),
+        })),
     };
   });
   const protectedMetadata = elements(

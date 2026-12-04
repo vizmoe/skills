@@ -187,17 +187,26 @@ export async function renderFrontmatterDocuments(args: {
       ));
   if (shouldEmitColophon) {
     const colLines: string[] = [`<h1>${e(labels.colophon)}</h1>`];
-    colLines.push(`<p>${e(spec.metadata.title)}</p>`);
-    if (col?.copyright?.trim()) {
-      colLines.push(`<p>${e(col.copyright.trim())}</p>`);
-    }
+    const seenColophon = new Set<string>();
+    const pushColophonLine = (raw: string | undefined) => {
+      const trimmed = raw?.trim();
+      if (!trimmed) return;
+      const key = trimmed.replace(/\s+/gu, " ").toLowerCase();
+      if (seenColophon.has(key)) return;
+      seenColophon.add(key);
+      colLines.push(`<p>${e(trimmed)}</p>`);
+    };
+    pushColophonLine(spec.metadata.title);
+    pushColophonLine(col?.copyright);
     const pub = col?.publisher?.trim() ?? spec.metadata.publisher?.trim();
-    if (pub) colLines.push(`<p>${e(pub)}</p>`);
-    if (col?.edition?.trim()) colLines.push(`<p>${e(col.edition.trim())}</p>`);
+    pushColophonLine(pub);
+    pushColophonLine(col?.edition);
     const isbnVal = col?.isbn?.trim() ?? spec.metadata.isbn?.trim();
-    if (isbnVal) colLines.push(`<p>ISBN ${e(isbnVal)}</p>`);
+    if (isbnVal) {
+      pushColophonLine(/^isbn\b/iu.test(isbnVal) ? isbnVal : `ISBN ${isbnVal}`);
+    }
     for (const line of col?.lines ?? []) {
-      if (line.trim()) colLines.push(`<p>${e(line.trim())}</p>`);
+      pushColophonLine(line);
     }
     const colophonXhtml = shell(
       labels.colophon,
@@ -358,6 +367,9 @@ export function writePackageOpfAndContainer(args: {
     ),
     ...(spec.metadata.publisher
       ? [`<dc:publisher>${e(spec.metadata.publisher)}</dc:publisher>`]
+      : []),
+    ...(spec.metadata.date?.trim()
+      ? [`<dc:date>${e(spec.metadata.date.trim())}</dc:date>`]
       : []),
     ...(spec.metadata.description.trim()
       ? [

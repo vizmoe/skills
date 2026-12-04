@@ -161,14 +161,28 @@ async function measurePaginationPass(
         const padRight = Number.parseFloat(bodyStyle.paddingRight) || 0;
         const contentWidth = Math.max(1, bodyRect.width - padLeft - padRight);
         const rawColW = Number.parseFloat(bodyStyle.columnWidth);
-        const rawGap = Number.parseFloat(bodyStyle.columnGap) || 0;
+        const rawColCount = Number.parseInt(bodyStyle.columnCount, 10);
+        const parsedGap = Number.parseFloat(bodyStyle.columnGap);
+        const rawGap = Number.isFinite(parsedGap)
+          ? parsedGap
+          : Number.parseFloat(bodyStyle.fontSize) || 16;
         let colWidth = forcedColWidth ?? contentWidth;
-        if (!forcedColWidth && Number.isFinite(rawColW) && rawColW > 0) {
-          const count = Math.max(
-            1,
-            Math.floor((contentWidth + rawGap) / (rawColW + rawGap)),
-          );
-          colWidth = (contentWidth - rawGap * (count - 1)) / count;
+        if (!forcedColWidth) {
+          if (Number.isFinite(rawColW) && rawColW > 0) {
+            let count = Math.max(
+              1,
+              Math.floor((contentWidth + rawGap) / (rawColW + rawGap)),
+            );
+            if (Number.isFinite(rawColCount) && rawColCount >= 1) {
+              count = Math.min(rawColCount, count);
+            }
+            colWidth = (contentWidth - rawGap * (count - 1)) / count;
+          } else if (Number.isFinite(rawColCount) && rawColCount >= 1) {
+            colWidth = Math.max(
+              0,
+              (contentWidth - rawGap * (rawColCount - 1)) / rawColCount,
+            );
+          }
         }
         for (const img of visibleImages) {
           if (

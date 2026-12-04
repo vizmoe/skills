@@ -94,6 +94,33 @@ describe("shard-common foundation primitives", () => {
     ).rejects.toThrow(/does not exist/);
   });
 
+  it("reads strictly from shards-index.json manifest when present and supports filenameFilter", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-manifest-shards-"),
+    );
+    tempDirs.push(root);
+    const shardDir = path.join(root, "shard-01");
+    await fs.mkdir(shardDir, { recursive: true });
+    const p1 = path.join(shardDir, "p0001.md");
+    const stray = path.join(shardDir, "p0617-notes.md");
+    await fs.writeFile(p1, "page 1");
+    await fs.writeFile(stray, "stray note copy");
+    await fs.writeFile(
+      path.join(root, "shards-index.json"),
+      JSON.stringify({
+        shards: [{ id: "shard-01", files: [p1] }],
+      }),
+    );
+
+    const fromManifest = await resolveShardInputFiles(root);
+    expect(fromManifest).toEqual([p1]);
+
+    const fromSubdirFiltered = await resolveShardInputFiles(shardDir, {
+      filenameFilter: /^(?:p\d+\.(?:md|json)|shard-[^/\\]+\.(?:md|json))$/iu,
+    });
+    expect(fromSubdirFiltered).toEqual([p1]);
+  });
+
   it("checks producer/verifier actor distinctness case- and whitespace-insensitively", () => {
     expect(isDistinctActor("worker-1", "verifier-1")).toBe(true);
     expect(isDistinctActor("worker-1", " WORKER-1 ")).toBe(false);

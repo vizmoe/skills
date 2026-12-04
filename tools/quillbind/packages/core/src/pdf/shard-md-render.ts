@@ -1,8 +1,9 @@
-import type {
-  PdfInlineRun,
-  PdfRenderManifest,
-  PdfSpec,
-  PdfSpecPage,
+import {
+  pageRequiresOcrVerification,
+  type PdfInlineRun,
+  type PdfRenderManifest,
+  type PdfSpec,
+  type PdfSpecPage,
 } from "../pdf-model.js";
 
 export function renderInlinesToMarkdown(
@@ -32,6 +33,7 @@ export function renderPageDraftToMarkdown(
   spec: PdfSpec,
   page: PdfSpecPage,
   manifestPage?: PdfRenderManifest["pages"][number],
+  options: { includeOcrDraft?: boolean } = {},
 ): string {
   const fmLines = [
     "---",
@@ -60,8 +62,10 @@ export function renderPageDraftToMarkdown(
   fmLines.push("unresolved: []");
   fmLines.push("---", "");
 
+  const omitUnverifiedBody =
+    pageRequiresOcrVerification(page) && !options.includeOcrDraft;
   const bodyLines: string[] = [];
-  for (const b of page.blocks) {
+  for (const b of omitUnverifiedBody ? [] : page.blocks) {
     if (b.kind === "heading") {
       bodyLines.push(
         `${"#".repeat(b.level)} ${renderInlinesToMarkdown(b.inlines, b.text)}`,
@@ -70,8 +74,14 @@ export function renderPageDraftToMarkdown(
       if (b.subtitle) bodyLines.push(`::subtitle[${b.subtitle}]`, "");
       if (b.byline) bodyLines.push(`::byline[${b.byline}]`, "");
     } else if (b.kind === "paragraph") {
-      if (b.continueFromPrevPage === true)
-        bodyLines.push("::continue-prev", "");
+      if (b.continueFromPrevPage === true) {
+        bodyLines.push(
+          b.stitchTarget
+            ? `::continue-prev{target="${b.stitchTarget}"}`
+            : "::continue-prev",
+          "",
+        );
+      }
       if (b.continueFromPrevPage === false)
         bodyLines.push("::no-continue-prev", "");
       if (b.gapBefore) {
@@ -98,7 +108,12 @@ export function renderPageDraftToMarkdown(
       } else {
         bodyLines.push(text, "");
       }
-      if (b.stitchWithNextPage === true) bodyLines.push("::stitch-next", "");
+      if (b.stitchWithNextPage === true) {
+        bodyLines.push(
+          b.id ? `::stitch-next{id="${b.id}"}` : "::stitch-next",
+          "",
+        );
+      }
       if (b.stitchWithNextPage === false)
         bodyLines.push("::no-stitch-next", "");
     } else if (b.kind === "math-block") {
@@ -125,7 +140,7 @@ export function renderPageDraftToMarkdown(
     }
   }
 
-  for (const fn of page.footnotes) {
+  for (const fn of omitUnverifiedBody ? [] : page.footnotes) {
     if (fn.continueFromPrevPage) {
       bodyLines.push(
         `::footnote-continue[${renderInlinesToMarkdown(fn.inlines, fn.text)}]{id="${fn.id}" label="${fn.label}"}`,

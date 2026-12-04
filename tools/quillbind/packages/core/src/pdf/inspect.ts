@@ -38,6 +38,7 @@ import {
   renderPdfPagesWithPoppler,
   type ExtractedPageImage,
 } from "./render-tiles.js";
+import { parsePdfPageSelection } from "./render-complexity.js";
 import {
   buildFontDecoder,
   parseContentStreamRuns,
@@ -129,40 +130,6 @@ export function collectPages(doc: PdfDocumentParser): PageRecord[] {
 
   walk(pagesRoot, [0, 0, 595, 842], 0, undefined);
   return out;
-}
-
-function parsePageSelection(
-  spec: string | undefined,
-  pageCount: number,
-): Set<number> | undefined {
-  if (!spec) return undefined;
-  const set = new Set<number>();
-  for (const part of spec
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean)) {
-    const range = /^(\d+)-(\d+)$/.exec(part);
-    if (range) {
-      const a = Number(range[1]);
-      const b = Number(range[2]);
-      if (a < 1 || b < a || b > pageCount) {
-        fail(
-          "PDF_PAGE_RANGE",
-          `Invalid page range "${part}" for ${pageCount}-page PDF`,
-        );
-      }
-      for (let p = a; p <= b; p++) set.add(p);
-    } else if (/^\d+$/.test(part)) {
-      const p = Number(part);
-      if (p < 1 || p > pageCount) {
-        fail("PDF_PAGE_RANGE", `Page ${p} out of bounds (1..${pageCount})`);
-      }
-      set.add(p);
-    } else {
-      fail("PDF_PAGE_RANGE", `Malformed page selector "${part}"`);
-    }
-  }
-  return set;
 }
 
 export function extractOutline(
@@ -370,7 +337,7 @@ export async function extractPdfRawPages(
 
   const parser = new PdfDocumentParser(bytes);
   const pageRecords = collectPages(parser);
-  const selected = parsePageSelection(options.pages, pageRecords.length);
+  const selected = parsePdfPageSelection(options.pages, pageRecords.length);
   const pageByObjNum = new Map<number, number>();
   for (const p of pageRecords) {
     if (p.objNum > 0) pageByObjNum.set(p.objNum, p.page);
@@ -572,15 +539,25 @@ export async function extractPdfRawPages(
       widthPx: ren.widthPx,
       heightPx: ren.heightPx,
     };
-    if (
+    const cached = renderOutput?.projectionByPage.get(sp.page);
+    const needsGeometry =
       (!sp.geometry || sp.geometry.length === 0) &&
-      pageRequiresOcrVerification(sp)
-    ) {
-      const cached = renderOutput?.projectionByPage.get(sp.page);
-      const projected =
-        cached ??
-        (await detectLineGeometryFromImage(ren.path, sp.widthPt, sp.heightPt));
-      if (projected.geometry.length > 0) sp.geometry = projected.geometry;
+      pageRequiresOcrVerification(sp);
+    const projected =
+      cached ??
+      (needsGeometry || pageRequiresOcrVerification(sp)
+        ? await detectLineGeometryFromImage(ren.path, sp.widthPt, sp.heightPt)
+        : undefined);
+    if (projected) {
+      if (needsGeometry && projected.geometry.length > 0) {
+        sp.geometry = projected.geometry;
+      }
+      sp.inkStats = {
+        projectionLineCount: projected.geometry.length,
+        estimatedChars: projected.estimatedChars,
+        inkRatio: projected.inkRatio,
+        renderSha256: ren.sha256,
+      };
     }
   }
 

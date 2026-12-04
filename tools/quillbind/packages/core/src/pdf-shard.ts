@@ -22,3 +22,15 @@ export {
   validatePdfShard,
 } from "./pdf/shard-workflow.js";
 export { checkPdfSpec } from "./pdf/spec-check.js";
+export {
+  checkStitchSymmetry,
+  detectCharsetAnomalies,
+  isSuspectCurrencyMath,
+  lintPdfShardPages,
+} from "./pdf/shard-lint.js";
+export {
+  assertReadableTextEquivalent,
+  checkPdfChapter,
+  type PdfChapterCheckReport,
+  type PdfChapterCheckSummary,
+} from "./pdf/chapter-check.js";

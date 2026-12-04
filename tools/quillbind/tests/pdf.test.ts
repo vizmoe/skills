@@ -3268,30 +3268,67 @@ describe("Incremental scanned-PDF OCR/bookmark repair (P0-1, P1-B3)", () => {
     });
 
     const scanPdf = path.join(root, "guard.pdf");
-    await fs.writeFile(scanPdf, buildScannedPdf());
+    const scanPdfBytes = buildScannedPdf();
+    await fs.writeFile(scanPdf, scanPdfBytes);
+    const scanPdfSha = sha256(scanPdfBytes);
     const renderDir = path.join(root, "renders");
-    const firstInspect = await inspectPdf(scanPdf, {
-      renderDir,
+    await fs.mkdir(renderDir, { recursive: true });
+    const synthPages = await Promise.all(
+      [1, 2, 3].map(async (page) => {
+        const pngPath = path.join(
+          renderDir,
+          `p${String(page).padStart(4, "0")}.png`,
+        );
+        const pngSha = await makeSyntheticPagePng(pngPath);
+        return {
+          page,
+          path: pngPath,
+          sha256: pngSha,
+          dpi: 72,
+          widthPx: 400,
+          heightPx: 500,
+          estimatedImageTokens: 300,
+        };
+      }),
+    );
+    const manifestPath = path.join(renderDir, "render-manifest.json");
+    await json(manifestPath, {
+      schemaVersion: PDF_SPEC_SCHEMA_VERSION,
+      kind: "quillbind-pdf-render-manifest",
+      sourcePath: scanPdf,
+      sourceSha256: scanPdfSha,
       dpi: 72,
-      tiles: false,
+      tiled: false,
+      pages: synthPages,
     });
-    expect(firstInspect.renderedPages).toHaveLength(3);
+    const expectedManifestSha = sha256(await fs.readFile(manifestPath));
+
+    // Re-running with identical source/pages/dpi/tiled reuses manifest read-only (no pdftoppm needed)
     const reused = await inspectPdf(scanPdf, {
       renderDir,
       dpi: 72,
       tiles: false,
     });
-    expect(reused.renderManifestSha256).toBe(firstInspect.renderManifestSha256);
+    expect(reused.renderedPages).toHaveLength(3);
+    expect(reused.renderManifestSha256).toBe(expectedManifestSha);
+
+    // Sub-page overwrite without --force-render is rejected before touching manifest
     await expect(
       inspectPdf(scanPdf, { renderDir, pages: "1", dpi: 72, tiles: false }),
     ).rejects.toMatchObject({ code: "OUTPUT_EXISTS" });
-    const forced = await inspectPdf(scanPdf, {
-      renderDir,
-      pages: "1",
-      dpi: 72,
-      tiles: false,
-      forceRender: true,
-    });
-    expect(forced.renderedPages).toHaveLength(1);
+
+    const hasPdftoppm = await run("pdftoppm", ["-v"], { timeout: 5000 })
+      .then(() => true)
+      .catch(() => false);
+    if (hasPdftoppm) {
+      const forced = await inspectPdf(scanPdf, {
+        renderDir,
+        pages: "1",
+        dpi: 72,
+        tiles: false,
+        forceRender: true,
+      });
+      expect(forced.renderedPages).toHaveLength(1);
+    }
   }, 60_000);
 });

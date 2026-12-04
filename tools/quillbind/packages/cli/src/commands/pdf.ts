@@ -2,13 +2,18 @@ import {
   buildEpubFromPdfSpec,
   checkPdfChapter,
   checkPdfSpec,
+  cleanPdfWorkDir,
   conversionTarget,
+  cropPdfFigures,
   enhancePdfImage,
+  getPdfLedgerStatus,
+  initPdfLedger,
   initPdfShards,
   initPdfSpec,
   inspectPdf,
   mergePdfShards,
   repairScannedPdf,
+  syncPdfLedger,
   validatePdfShard,
   type PdfPreviewFormat,
   type PdfTileMode,
@@ -29,9 +34,12 @@ export const PDF_HELP = [
   "quillbind pdf check-spec <spec.json> [--pages RANGE] [--render-manifest MANIFEST.json] [--verification VERIFICATION.json]",
   "quillbind pdf check-chapter <spec.json> [--chapter N | --pages RANGE] [--theme literature|technical] [--qa] [--reports DIR]",
   "quillbind pdf merge-shards <base-spec.json> --shards PATHS --output MERGED.json",
+  "quillbind pdf ledger <init|sync|status> <spec-or-ledger.json> [--output LEDGER.json] [--shards PATHS] [--spec SPEC.json] [--verification VER.json] [--render-manifest MANIFEST.json] [--blocked-pages RANGE]",
+  "quillbind pdf crop-figures <crop-plan.json> --output DIR [--render-manifest MANIFEST.json]",
   "quillbind pdf enhance-image <input> --output <enhanced> [--deskew DEG] [--denoise] [--sharpen] [--normalize] [--upscale 1|2] [--verify-against SOURCE] [--reports DIR]",
   "quillbind pdf build-epub <spec.json> --output <book.epub> [--theme literature|technical] [--verification VER.json] [--render-manifest MANIFEST.json] [--release] [--to TARGET] [--online] [--reports DIR]",
   "quillbind pdf repair-ocr <file.pdf> --spec <spec.json> --output <repaired.pdf> [--verification VER.json] [--render-manifest MANIFEST.json] [--backup BAK.pdf] [--reports DIR]",
+  "quillbind pdf clean-work <work-dir> [--audit DELIVERY_AUDIT.json | --force] [--dry-run]",
 ] as const;
 
 function parseTileMode(
@@ -59,8 +67,11 @@ function parsePreviewFormat(
 }
 
 export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
-  const { values, subcommand, third, parsedTheme, signal } = ctx;
-  const target = required(third, "PDF, spec or shard path");
+  const { values, positionals, subcommand, third, parsedTheme, signal } = ctx;
+  const target = required(
+    third,
+    "PDF, spec, ledger, crop-plan or work-dir path",
+  );
   switch (subcommand ?? "") {
     case "inspect":
       return {
@@ -148,6 +159,57 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
           required(values.output, "--output"),
         ),
       };
+    case "ledger": {
+      const action = target;
+      const ledgerTarget = required(positionals[3], "base spec or ledger path");
+      if (action === "init") {
+        return {
+          output: await initPdfLedger(
+            ledgerTarget,
+            required(values.output, "--output"),
+            { renderManifest: values["render-manifest"] },
+          ),
+        };
+      }
+      if (action === "sync") {
+        return {
+          output: await syncPdfLedger(ledgerTarget, {
+            shards: values.shards,
+            spec: values.spec,
+            verification: values.verification,
+            renderManifest: values["render-manifest"],
+            blockedPages: values["blocked-pages"],
+            output: values.output,
+          }),
+        };
+      }
+      if (action === "status") {
+        return { output: await getPdfLedgerStatus(ledgerTarget) };
+      }
+      return fail(
+        "COMMAND_UNKNOWN",
+        `Unknown pdf ledger action "${action}"; use init, sync or status`,
+      );
+    }
+    case "crop-figures":
+      return {
+        output: await cropPdfFigures(
+          target,
+          required(values.output, "--output"),
+          {
+            renderManifest: values["render-manifest"],
+            signal,
+          },
+        ),
+      };
+    case "clean-work":
+      return {
+        output: await cleanPdfWorkDir(target, {
+          audit: values.audit,
+          force: values.force,
+          dryRun: values["dry-run"],
+        }),
+      };
     case "enhance-image": {
       const upscaleVal =
         values.upscale === undefined
@@ -214,7 +276,7 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
     default:
       fail(
         "COMMAND_UNKNOWN",
-        "Use pdf inspect, init-spec, shard-init, validate-shard, check-spec, check-chapter, merge-shards, enhance-image, build-epub or repair-ocr",
+        "Use pdf inspect, init-spec, shard-init, validate-shard, check-spec, check-chapter, merge-shards, ledger, crop-figures, enhance-image, build-epub, repair-ocr or clean-work",
       );
   }
 }

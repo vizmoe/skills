@@ -34,3 +34,22 @@ export {
   type PdfChapterCheckReport,
   type PdfChapterCheckSummary,
 } from "./pdf/chapter-check.js";
+export {
+  formatCompactPageRanges,
+  getPdfLedgerStatus,
+  initPdfLedger,
+  pdfLedgerFileSchema,
+  pdfLedgerPageEntrySchema,
+  pdfLedgerPageStateSchema,
+  summarizePdfLedger,
+  syncPdfLedger,
+  type PdfLedgerFile,
+  type PdfLedgerPageEntry,
+  type PdfLedgerPageState,
+  type PdfLedgerSummary,
+} from "./pdf/ledger.js";
+export {
+  cleanPdfWorkDir,
+  type CleanPdfWorkResult,
+  type RemovedScratchDir,
+} from "./pdf/clean-work.js";

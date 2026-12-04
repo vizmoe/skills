@@ -52,6 +52,21 @@ Use unique CSS selectors. `click` and `keyboard` cases dismiss via `{"selector":
 
 Explicit selectors can disambiguate a duplicated ID for an interaction test, while the original duplicate-ID findings remain errors. The top-level status can therefore be `fail` with `interactions.status: pass`. This does not repair the ambiguity. Explicit cases have completeness `not-assessed`; do not describe a few selected examples as all-book coverage. Missing automatic cases require an explicit plan rather than a partial automatic pass.
 
+## Repairing unlinked note callouts (`epub link-notes`)
+
+When an existing EPUB contains bare superscript note callouts (`<sup>1</sup>`, `<sup>[1]</sup>`, `<sup>①</sup>`, `<sup>*</sup>`) without hyperlinks — detected automatically as `UNLINKED_NOTE_CALLOUT` by `epub check-notes`, `epub audit`, and `pdf check-spec` (excluding scientific exponents, units like `m²`/`m³`, ordinals, and fractions) — repair the links **in place without re-transcribing any source PDF**:
+
+```sh
+# 1. Inspect matching strategy, linked count, and any unmatched callouts read-only:
+node <skill-directory>/scripts/quillbind.ts epub link-notes book.epub --dry-run --json
+# 2. Write a verified staged EPUB with bidirectional EPUB 3.3 noteref <-> aside links:
+node <skill-directory>/scripts/quillbind.ts epub link-notes book.epub --output /tmp/work/linked.epub --reports /tmp/work/link-reports --json
+# 3. For irregular box/blockquote/symbol notes, supply an explicit reviewed plan JSON:
+node <skill-directory>/scripts/quillbind.ts epub link-notes book.epub --plan /tmp/work/note-plan.json --output /tmp/work/linked.epub --reports /tmp/work/link-reports --json
+```
+
+`epub link-notes` auto-detects `book-end-global` (single endnotes chapter), `book-end-grouped` (endnotes chapter partitioned by chapter headings), and `chapter-end` (per-chapter notes section), wraps contiguous `<aside epub:type="footnote" role="doc-footnote">` targets in `<div class="footnotes">` with bidirectional `role="doc-backlink"` links, patches **only** modified XHTML entries via `patchZip` (preserving all other ZIP entries, OPF, CSS, and images byte-for-byte), and runs internal validation, EPUBCheck, static `check-notes`, and Chromium reading/link QA (`<output>.reports/link-notes.json`). Never fabricate targets for callouts whose notes physically belong to another volume; report those unmatched callouts explicitly.
+
 ## Repair and handoff
 
 For eligible local scripted-note candidates, a [reading repair](repair.md) preserves every content resource byte-for-byte and defers DOM/CSS/layout changes. Its integrity report records protected hashes and `interactions: not-run`. Ambiguous or complex interactions remain unsupported for repair. Publication repair, conversion and enrichment keep their existing release restrictions.

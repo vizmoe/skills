@@ -190,6 +190,40 @@ unresolved: []
 `,
   );
 
+  const validatedShard = await ctx.invoke<{
+    status: string;
+    pageCount: number;
+  }>(["pdf", "validate-shard", editedDir]);
+  assert.equal(validatedShard.status, "pass");
+  assert.equal(validatedShard.pageCount, 1);
+
+  const ledgerPath = path.join(ctx.root, "ledger.json");
+  const ledgerInit = await ctx.invoke<{
+    counts: { pending: number };
+  }>(["pdf", "ledger", "init", baseSpecPath, "--output", ledgerPath]);
+  assert.equal(ledgerInit.counts.pending, 1);
+
+  const cropPlanPath = path.join(ctx.root, "crop-plan.json");
+  await json(cropPlanPath, {
+    schemaVersion: PDF_SPEC_SCHEMA_VERSION,
+    kind: "quillbind-pdf-crop-plan",
+    crops: [
+      {
+        id: "fig-eval-01",
+        page: 1,
+        renderPath: renderPng,
+        normalizedBox: { x: 0.1, y: 0.1, width: 0.7, height: 0.6 },
+      },
+    ],
+  });
+  const croppedDir = path.join(ctx.root, "cropped-figures");
+  const cropRes = await ctx.invoke<{
+    generativeRedraw: boolean;
+    contactSheet: { path: string };
+  }>(["pdf", "crop-figures", cropPlanPath, "--output", croppedDir]);
+  assert.equal(cropRes.generativeRedraw, false);
+  assert.ok((await fs.stat(cropRes.contactSheet.path)).size > 0);
+
   const mergedPath = path.join(ctx.root, "merged.spec.json");
   await ctx.invoke([
     "pdf",
@@ -236,6 +270,29 @@ unresolved: []
     ],
   };
   await json(verPath, verPayload);
+
+  const ledgerSynced = await ctx.invoke<{
+    counts: { verified: number };
+    readyToBuild: boolean;
+  }>([
+    "pdf",
+    "ledger",
+    "sync",
+    ledgerPath,
+    "--shards",
+    editedDir,
+    "--verification",
+    verPath,
+  ]);
+  assert.equal(ledgerSynced.counts.verified, 1);
+  assert.equal(ledgerSynced.readyToBuild, true);
+
+  const chapterCheck = await ctx.invoke<{
+    status: string;
+    chaptersChecked: { id: string }[];
+  }>(["pdf", "check-chapter", mergedPath, "--chapter", "1"]);
+  assert.equal(chapterCheck.status, "pass");
+  assert.equal(chapterCheck.chaptersChecked.length, 1);
 
   const outEpub = path.join(ctx.root, "rebuilt.epub");
   const built = await ctx.invoke<{
@@ -301,8 +358,28 @@ unresolved: []
   assert.ok(repairedBytes.subarray(0, pdfBytes.length).equals(pdfBytes));
   assert.equal(sha256(await fs.readFile(pdfPath)), sourceBefore);
 
+  const workDir = path.join(ctx.root, "clean-work-demo");
+  await fs.mkdir(path.join(workDir, "pages-view"), { recursive: true });
+  await fs.writeFile(path.join(workDir, "pages-view", "p0001.png"), "png-data");
+  await fs.writeFile(path.join(workDir, "spec.merged.json"), "{}");
+  const cleanAudit = path.join(workDir, "delivery-audit.json");
+  await json(cleanAudit, {
+    schemaVersion: 1,
+    operation: "delivery-audit",
+    ok: true,
+    status: "completed",
+    issues: [],
+  });
+  const cleaned = await ctx.invoke<{
+    reclaimedBytes: number;
+    retainedCount: number;
+  }>(["pdf", "clean-work", workDir, "--audit", cleanAudit]);
+  assert.ok(cleaned.reclaimedBytes > 0);
+  assert.ok(cleaned.retainedCount >= 2);
+
   ctx.evidence.push(
     "Unverified scanned PDF rejected with PDF_OCR_VERIFICATION_REQUIRED",
+    "Shift-left pdf validate-shard, pdf check-chapter, pdf ledger init/sync, pdf crop-figures contact-sheet, and audit-gated pdf clean-work verified",
     "Independent verifier record enabled EPUB 3.3 rebuild with cover->titlepage->colophon->toc and colophon excluded from TOC",
     "Incremental PDF OCR repair preserved source prefix bytes and bit-identical image streams while verifying readback text",
     "Deterministic image enhancement produced comparison PNG without generative redraw; EPUBCheck passed and source PDF unchanged",

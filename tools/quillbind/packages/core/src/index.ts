@@ -95,16 +95,40 @@ export {
   lintPdfShardPages,
   assertReadableTextEquivalent,
   checkPdfChapter,
+  formatCompactPageRanges,
+  getPdfLedgerStatus,
+  initPdfLedger,
+  pdfLedgerFileSchema,
+  pdfLedgerPageEntrySchema,
+  pdfLedgerPageStateSchema,
+  summarizePdfLedger,
+  syncPdfLedger,
+  cleanPdfWorkDir,
 } from "./pdf-shard.js";
 export type {
+  CleanPdfWorkResult,
   PdfChapterCheckReport,
   PdfChapterCheckSummary,
+  PdfLedgerFile,
+  PdfLedgerPageEntry,
+  PdfLedgerPageState,
+  PdfLedgerSummary,
+  RemovedScratchDir,
 } from "./pdf-shard.js";
 export {
+  cropPdfFigures,
   enhancePdfImage,
+  pdfCropBoxSpecSchema,
+  pdfCropPlanSchema,
   renderPdfSpecToEpub,
   buildEpubFromPdfSpec,
   convertPdfToEpub,
+} from "./pdf-epub.js";
+export type {
+  PdfCropBoxSpec,
+  PdfCropFiguresReport,
+  PdfCropPlan,
+  PdfCroppedFigureRecord,
 } from "./pdf-epub.js";
 export * from "./bilingual-model.js";
 export {
@@ -207,9 +231,12 @@ export const formats = {
     "check-spec",
     "check-chapter",
     "merge-shards",
+    "ledger",
+    "crop-figures",
     "enhance-image",
     "build-epub",
     "repair-ocr",
+    "clean-work",
     "convert",
   ],
   mangaInputFormats: ["image-directory", "zip", "cbz"],

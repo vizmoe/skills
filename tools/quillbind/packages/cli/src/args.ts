@@ -59,6 +59,9 @@ export const CLI_OPTIONS = {
   shards: { type: "string" },
   chapter: { type: "string" },
   qa: { type: "boolean" },
+  audit: { type: "string" },
+  force: { type: "boolean" },
+  "blocked-pages": { type: "string" },
   deskew: { type: "string" },
   denoise: { type: "boolean" },
   sharpen: { type: "boolean" },
@@ -236,11 +239,11 @@ export function validateCrossCommandFlags(
   if (
     values.spec &&
     !(command === "epub" && subcommand === "convert") &&
-    !(command === "pdf" && subcommand === "repair-ocr")
+    !(command === "pdf" && ["repair-ocr", "ledger"].includes(subcommand ?? ""))
   )
     fail(
       "ARGUMENT_CONFLICT",
-      "--spec is supported by epub convert and pdf repair-ocr only",
+      "--spec is supported by epub convert, pdf repair-ocr and pdf ledger only",
     );
   const isEpubTranslate =
     command === "epub" && (subcommand ?? "").startsWith("translate-");
@@ -306,6 +309,9 @@ export function validateCrossCommandFlags(
       values.backup,
       values.chapter,
       values.qa,
+      values.audit,
+      values.force,
+      values["blocked-pages"],
     ].some((value) => value !== undefined)
   )
     fail("ARGUMENT_CONFLICT", "PDF options are supported by pdf commands only");
@@ -340,8 +346,15 @@ export function validateCrossCommandFlags(
       "--theme is supported by init, epub convert (PDF/Kindle), pdf init-spec, pdf build-epub and pdf check-chapter",
     );
   const parsedTheme = parseTheme(values.theme);
-  if (values["dry-run"] && !(command === "epub" && subcommand === "link-notes"))
-    fail("ARGUMENT_CONFLICT", "--dry-run is supported by epub link-notes only");
+  if (
+    values["dry-run"] &&
+    !(command === "epub" && subcommand === "link-notes") &&
+    !(command === "pdf" && subcommand === "clean-work")
+  )
+    fail(
+      "ARGUMENT_CONFLICT",
+      "--dry-run is supported by epub link-notes and pdf clean-work only",
+    );
   if (
     (values["execute-scripts"] || values.cases) &&
     !(command === "epub" && subcommand === "check-notes")

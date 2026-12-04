@@ -107,10 +107,8 @@ rt {
 }
 img,
 svg {
-  width: auto;
   max-width: 100%;
   height: auto;
-  max-height: 34em;
   object-fit: contain;
 }
 figure > img {

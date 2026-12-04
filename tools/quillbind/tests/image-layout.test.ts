@@ -18,6 +18,7 @@ import {
 import { runPageChecks } from "../packages/core/src/qa-page.js";
 import { browserPath, serveEpub } from "../packages/core/src/qa-environment.js";
 import { readingQa } from "../packages/core/src/reading-qa.js";
+import { PDF_LAYOUT_CSS } from "../packages/core/src/pdf/epub-builder.js";
 import { loadPresetStyles } from "../packages/core/src/styles.js";
 import { pack } from "../packages/core/src/zip.js";
 
@@ -559,7 +560,10 @@ p { margin: 0; line-height: 1.4; }
 <body><main epub:type="bodymatter"><h1>第一章</h1><p class="opening">正文首段。</p><figure><img src="../images/wide.png" alt="Wide chart"/><figcaption>图 1：宽度超过 360px 但小于单栏宽度的插图。</figcaption></figure>${PROSE_PARAGRAPHS}<figure><img src="../images/tall.png" alt="Tall figure"/><figcaption>图 2：竖版长图说明文字。</figcaption></figure>${PROSE_PARAGRAPHS}</main></body>
 </html>`),
           ],
-          ["EPUB/styles/base.css", Buffer.from(`${baseCss}\n${extraCss}`)],
+          [
+            "EPUB/styles/base.css",
+            Buffer.from(`${baseCss}\n${PDF_LAYOUT_CSS}\n${extraCss}`),
+          ],
           ["EPUB/styles/theme.css", Buffer.from(themeCss)],
           ["EPUB/styles/frontmatter.css", Buffer.from(frontCss)],
           ["EPUB/images/cover.png", coverPortrait],

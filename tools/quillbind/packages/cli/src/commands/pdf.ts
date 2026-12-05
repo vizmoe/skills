@@ -12,6 +12,7 @@ import {
   initPdfSpec,
   inspectPdf,
   mergePdfShards,
+  readZhconvertGlossaryFile,
   repairScannedPdf,
   syncPdfLedger,
   validatePdfShard,
@@ -241,7 +242,10 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
         ),
       };
     }
-    case "build-epub":
+    case "build-epub": {
+      const glossary = values.glossary
+        ? await readZhconvertGlossaryFile(values.glossary)
+        : undefined;
       return {
         output: await buildEpubFromPdfSpec(
           target,
@@ -252,12 +256,14 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
             renderManifest: values["render-manifest"],
             release: values.release,
             to: values.to ? conversionTarget(values.to) : undefined,
+            glossary,
             online: values.online,
             reports: values.reports,
             signal,
           },
         ),
       };
+    }
     case "repair-ocr":
       return {
         output: await repairScannedPdf(

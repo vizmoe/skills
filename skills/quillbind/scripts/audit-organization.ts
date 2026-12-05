@@ -168,3 +168,79 @@ export function auditItemAnthologyScreening(
 
   return issues;
 }
+
+const SCRIPT_CONVERSION_DISPOSITIONS = new Set([
+  "converted-to-china",
+  "already-simplified",
+  "not-applicable",
+  "preserved-by-user",
+]);
+const LAYOUT_CONVERSION_DISPOSITIONS = new Set([
+  "converted-to-horizontal",
+  "already-horizontal",
+  "not-applicable",
+  "preserved-by-user",
+]);
+
+export function auditItemScriptAndLayoutConversion(
+  item: Record<string, unknown>,
+  label: string,
+): AuditIssue[] {
+  const issues: AuditIssue[] = [];
+  if (item.scriptConversion !== undefined) {
+    if (!object(item.scriptConversion)) {
+      issues.push({ code: "INVALID_SCRIPT_CONVERSION", item: label });
+    } else {
+      const sc = item.scriptConversion;
+      const disposition =
+        typeof sc.disposition === "string" ? sc.disposition : undefined;
+      if (!disposition || !SCRIPT_CONVERSION_DISPOSITIONS.has(disposition)) {
+        issues.push({
+          code: "INVALID_SCRIPT_CONVERSION_DISPOSITION",
+          item: label,
+          disposition: formatUnknownValue(sc.disposition),
+        });
+      } else if (disposition === "converted-to-china") {
+        if (sc.provider !== "https://zhconvert.org/") {
+          issues.push({
+            code: "INVALID_ZHCONVERT_PROVIDER",
+            item: label,
+            provider: formatUnknownValue(sc.provider),
+          });
+        }
+        if (sc.target !== "china") {
+          issues.push({
+            code: "INVALID_ZHCONVERT_TARGET",
+            item: label,
+            target: formatUnknownValue(sc.target),
+          });
+        }
+        if (
+          sc.glossarySha256 !== undefined &&
+          (typeof sc.glossarySha256 !== "string" ||
+            !/^[a-f0-9]{64}$/u.test(sc.glossarySha256))
+        ) {
+          issues.push({ code: "INVALID_GLOSSARY_SHA256", item: label });
+        }
+      }
+    }
+  }
+
+  if (item.layoutConversion !== undefined) {
+    if (!object(item.layoutConversion)) {
+      issues.push({ code: "INVALID_LAYOUT_CONVERSION", item: label });
+    } else {
+      const lc = item.layoutConversion;
+      const disposition =
+        typeof lc.disposition === "string" ? lc.disposition : undefined;
+      if (!disposition || !LAYOUT_CONVERSION_DISPOSITIONS.has(disposition)) {
+        issues.push({
+          code: "INVALID_LAYOUT_CONVERSION_DISPOSITION",
+          item: label,
+          disposition: formatUnknownValue(lc.disposition),
+        });
+      }
+    }
+  }
+  return issues;
+}

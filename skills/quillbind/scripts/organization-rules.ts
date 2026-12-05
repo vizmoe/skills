@@ -34,6 +34,14 @@ const EXPECTED_ORGANIZATION_ACTIONS: ReadonlyArray<{
   { action: "split-anthologies", defaultPolicy: "required-when-applicable" },
   { action: "convert-formats", defaultPolicy: "required-when-applicable" },
   { action: "inspect-and-repair", defaultPolicy: "required-when-applicable" },
+  {
+    action: "convert-traditional-to-simplified",
+    defaultPolicy: "required-when-applicable",
+  },
+  {
+    action: "convert-vertical-to-horizontal",
+    defaultPolicy: "required-when-applicable",
+  },
   { action: "supplement-bibliography", defaultPolicy: "required" },
   { action: "clean-ratings", defaultPolicy: "required" },
   { action: "align-tags", defaultPolicy: "required" },
@@ -47,9 +55,8 @@ const EXPECTED_ORGANIZATION_ACTIONS: ReadonlyArray<{
 ];
 
 const EXPECTED_OPT_IN_ACTIONS: readonly string[] = [
-  "full-book-zhconvert",
+  "non-china-zhconvert",
   "bilingual-translation",
-  "publication-release-upgrade",
   "execute-note-scripts",
   "markdown-or-novel-authoring",
   "pdf-ocr-inplace-repair",
@@ -106,7 +113,7 @@ export async function readOrganizationRules(
           actions[index]?.action === expected.action &&
           actions[index]?.defaultPolicy === expected.defaultPolicy,
       ),
-    "organization.md must declare all 11 organization actions in canonical order with expected policies",
+    "organization.md must declare all 13 organization actions in canonical order with expected policies",
   );
 
   const optInRows = parseMarkdownSectionTables(

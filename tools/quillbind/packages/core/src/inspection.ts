@@ -8,6 +8,10 @@ import { sha256 } from "./hash.js";
 import { diagnostic } from "./errors.js";
 import { inspectNotes } from "./epub-notes.js";
 import { inspectImageLayout } from "./image-layout.js";
+import {
+  detectChineseScript,
+  detectVerticalLayout,
+} from "./horizontalize-core.js";
 import type { Diagnostic } from "./model.js";
 
 const NCX = NS.ncx;
@@ -509,6 +513,8 @@ export function describeInspection(info: EpubInspection, size: number) {
   const imageLayoutDiagnostics = inspectImageLayout(info);
   diagnostics.push(...imageLayoutDiagnostics);
   const resources = buildResourceList(info, references);
+  const verticalLayout = detectVerticalLayout(info);
+  const chineseScript = detectChineseScript(info);
   return {
     schemaVersion: 1,
     operation: "inspect" as const,
@@ -518,6 +524,8 @@ export function describeInspection(info: EpubInspection, size: number) {
     version: info.version,
     title: info.title,
     language: info.language,
+    chineseScript,
+    verticalLayout,
     packagePath: info.packagePath,
     manifest: info.manifest,
     spine: info.spine,
@@ -576,6 +584,8 @@ export function inspectionSummary(report: InspectionReport) {
     sha256: report.sha256,
     title: report.title,
     language: report.language,
+    chineseScript: report.chineseScript,
+    verticalLayout: report.verticalLayout,
     version: report.version,
     packagePath: report.packagePath,
     unsupported: report.unsupported,

@@ -49,7 +49,12 @@ export const bookSchema = z.strictObject({
   }),
   theme: z.enum(["literature", "technical"]),
   markdown: markdownSchema.default(markdownSchema.parse({})),
-  conversion: z.strictObject({ target: z.enum(conversionTargets) }).optional(),
+  conversion: z
+    .strictObject({
+      target: z.enum(conversionTargets),
+      glossary: z.string().min(1).optional(),
+    })
+    .optional(),
   qa: z
     .strictObject({
       coverage: z.enum(["full", "stratified"]).default("full"),

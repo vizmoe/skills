@@ -19,6 +19,44 @@ export const traditionalText = (text: string) =>
       })[character]!,
   );
 
+function applyReplacePairs(text: string, raw: string | null): string {
+  if (!raw) return text;
+  let out = text;
+  for (const line of raw.split("\n")) {
+    if (!line) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    out = out.split(line.slice(0, eq)).join(line.slice(eq + 1));
+  }
+  return out;
+}
+
+function applyWithProtect(
+  text: string,
+  protectRaw: string | null,
+  converter: (input: string) => string,
+): string {
+  const terms = (protectRaw ?? "")
+    .split("\n")
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  if (!terms.length) return converter(text);
+  const placeholders: [string, string][] = [];
+  let masked = text;
+  for (const [index, term] of terms.entries()) {
+    const token = `\uE000PROTECT_${index}\uE001`;
+    if (masked.includes(term)) {
+      masked = masked.split(term).join(token);
+      placeholders.push([token, term]);
+    }
+  }
+  let converted = converter(masked);
+  for (const [token, term] of placeholders) {
+    converted = converted.split(token).join(term);
+  }
+  return converted;
+}
+
 export function recordedZhconvert(
   options: {
     limit?: number;
@@ -41,11 +79,21 @@ export function recordedZhconvert(
         },
       });
     const body = new URLSearchParams(String(init?.body));
+    const pre = applyReplacePairs(
+      body.get("text")!,
+      body.get("userPreReplace"),
+    );
+    const mid = applyWithProtect(
+      pre,
+      body.get("userProtectReplace"),
+      options.convert ?? traditionalText,
+    );
+    const final = applyReplacePairs(mid, body.get("userPostReplace"));
     return Response.json({
       code: 0,
       data: {
         converter: body.get("converter"),
-        text: (options.convert ?? traditionalText)(body.get("text")!),
+        text: final,
       },
       revisions: { build: options.revision?.() ?? "recorded-dictionary-v1" },
     });

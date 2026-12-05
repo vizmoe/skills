@@ -3,6 +3,7 @@ import path from "node:path";
 import { conversionTarget, type ConversionOptions } from "./zhconvert.js";
 import { convertChineseContent } from "./chinese-conversion.js";
 import { convertWithLock } from "./conversion-lock.js";
+import { horizontalizeEpubBytes } from "./horizontalize-core.js";
 import { doctor, releaseGates } from "./pipeline.js";
 import { ReleaseReporter } from "./reporting.js";
 import { checkAbort, fail } from "./errors.js";
@@ -14,7 +15,12 @@ import type { BookTheme } from "./styles.js";
 
 export async function convertEpub(
   file: string,
-  options: ConversionOptions & { output: string; theme?: BookTheme },
+  options: ConversionOptions & {
+    output: string;
+    theme?: BookTheme;
+    /** Convert vertical-writing layouts to horizontal-tb (defaults to true for target "china"). */
+    horizontalize?: boolean;
+  },
 ) {
   conversionTarget(options.target);
   checkAbort(options.signal);
@@ -34,9 +40,15 @@ export async function convertEpub(
       "Conversion output must be a new path; original EPUB is protected",
     );
   const rawBytes = await readSourceFile(file);
-  const bytes = isKindleBytes(rawBytes)
+  const unpackedBytes = isKindleBytes(rawBytes)
     ? unpackKindle(rawBytes, { theme: options.theme }).bytes
     : rawBytes;
+  const shouldHorizontalize =
+    options.horizontalize ?? options.target === "china";
+  const horizontalized = shouldHorizontalize
+    ? horizontalizeEpubBytes(unpackedBytes)
+    : undefined;
+  const bytes = horizontalized ? horizontalized.bytes : unpackedBytes;
   await fs.mkdir(path.dirname(output), { recursive: true });
   const lockfile = output + ".conversion.lock";
   const lock = await fs
@@ -98,7 +110,15 @@ export async function convertEpub(
       targetStandard: "EPUB 3.4",
       artifact,
       gates,
-      conversion: converted.report,
+      conversion: {
+        ...converted.report,
+        ...(horizontalized
+          ? {
+              horizontalized: horizontalized.changed,
+              horizontalizeChanges: horizontalized.changes,
+            }
+          : {}),
+      },
       reproducibility,
       runId: summary.runId,
       reports: summary.paths,

@@ -43,6 +43,7 @@ import {
 } from "./audit-metadata.ts";
 import {
   auditItemAnthologyScreening,
+  auditItemScriptAndLayoutConversion,
   auditReportOrganizationActions,
 } from "./audit-organization.ts";
 
@@ -326,6 +327,7 @@ async function auditDeliveryItem(
       reportStatus,
       orgRules,
     ),
+    ...auditItemScriptAndLayoutConversion(rawItem, label),
   );
   return issues;
 }

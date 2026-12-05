@@ -20,7 +20,11 @@ import { checkAbort, fail } from "./errors.js";
 import { run } from "./process.js";
 import type { Artifact } from "./model.js";
 import { ReleaseReporter } from "./reporting.js";
-import { ZhconvertSession, type ConversionOptions } from "./zhconvert.js";
+import {
+  resolveBookGlossary,
+  ZhconvertSession,
+  type ConversionOptions,
+} from "./zhconvert.js";
 import { convertChineseContent } from "./chinese-conversion.js";
 import { convertWithLock } from "./conversion-lock.js";
 
@@ -179,7 +183,17 @@ export async function buildBook(
 ) {
   const project = typeof input === "string" ? await openBook(input) : input;
   checkAbort(options.signal);
-  const conversionOptions = options.conversion ?? project.config.conversion;
+  const rawConversion = options.conversion ?? project.config.conversion;
+  const conversionOptions: Omit<ConversionOptions, "signal"> | undefined =
+    rawConversion
+      ? {
+          ...rawConversion,
+          glossary:
+            typeof rawConversion.glossary === "string"
+              ? await resolveBookGlossary(project.root, rawConversion.glossary)
+              : rawConversion.glossary,
+        }
+      : undefined;
   let conversion: ZhconvertSession | undefined;
   let conversionReport:
     Awaited<ReturnType<typeof convertWithLock>>["report"] | undefined;

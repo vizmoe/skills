@@ -19,6 +19,20 @@ export async function browserPath() {
   const { executablePath } = await readJson<{ executablePath: string }>(file);
   if (!(await exists(executablePath)))
     fail("ENVIRONMENT_ERROR", "Pinned Chromium executable is missing");
+  if (process.platform === "darwin") {
+    const match = /\/chromium-(\d+)\/chrome-mac-([^/]+)\//u.exec(
+      executablePath,
+    );
+    if (match) {
+      const headlessShell = path.join(
+        executablePath.slice(0, match.index),
+        `chromium_headless_shell-${match[1]}`,
+        `chrome-headless-shell-mac-${match[2]}`,
+        "chrome-headless-shell",
+      );
+      if (await exists(headlessShell)) return headlessShell;
+    }
+  }
   return executablePath;
 }
 export async function serveEpub(

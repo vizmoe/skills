@@ -115,6 +115,10 @@
         "target": {
           "type": "string",
           "enum": ["simplified", "traditional", "china", "taiwan", "hongkong"]
+        },
+        "glossary": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "required": ["target"],

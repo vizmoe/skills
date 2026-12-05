@@ -3,6 +3,22 @@ import { setTimeout as delay } from "node:timers/promises";
 import { checkAbort, fail } from "./errors.js";
 import { sha256 } from "./hash.js";
 import { stable } from "./json.js";
+import {
+  normalizeZhconvertGlossary,
+  type NormalizedZhconvertGlossary,
+  type ZhconvertGlossary,
+} from "./zhconvert-glossary.js";
+
+export type {
+  NormalizedZhconvertGlossary,
+  ZhconvertGlossary,
+} from "./zhconvert-glossary.js";
+export {
+  normalizeZhconvertGlossary,
+  parseZhconvertGlossaryText,
+  readZhconvertGlossaryFile,
+  resolveBookGlossary,
+} from "./zhconvert-glossary.js";
 
 export const conversionTargets = [
   "simplified",
@@ -39,6 +55,8 @@ export interface ConversionOptions {
   online?: boolean;
   signal?: AbortSignal;
   apiKey?: string;
+  /** Optional custom proper-noun replacement glossary (userPreReplace / userPostReplace / userProtectReplace). */
+  glossary?: ZhconvertGlossary;
   /** Recorded responses for offline tests; production always uses HTTPS. */
   fetcher?: typeof fetch;
 }
@@ -206,6 +224,8 @@ function unpackFramedBatch(
 /** A response snapshot that can be persisted and frozen for independent builds. */
 export class ZhconvertSession {
   readonly target: ConversionTarget;
+  readonly glossarySha256: string | null;
+  private readonly glossary: NormalizedZhconvertGlossary;
   private readonly cache = new Map<string, string>();
   private locked?: ReadonlyMap<string, string>;
   private readonly options: ConversionOptions;
@@ -217,6 +237,8 @@ export class ZhconvertSession {
   constructor(options: ConversionOptions) {
     this.target = conversionTarget(options.target);
     this.options = options;
+    this.glossary = normalizeZhconvertGlossary(options.glossary);
+    this.glossarySha256 = this.glossary.sha256;
     this.apiKey = options.apiKey ?? process.env.ZHCONVERT_API_KEY ?? "";
   }
   freeze() {
@@ -259,6 +281,7 @@ export class ZhconvertSession {
       requests: this.requests,
       uniqueTexts: records.length,
       snapshotSha256: sha256(stable(records)),
+      ...(this.glossarySha256 ? { glossarySha256: this.glossarySha256 } : {}),
       reproducibility: "fixed conversion responses",
     };
   }
@@ -338,6 +361,15 @@ export class ZhconvertSession {
       translateTabsToSpaces: "-1",
       trimTrailingWhiteSpaces: "false",
       unifyLeadingHyphen: "false",
+      ...(this.glossary.userPreReplace
+        ? { userPreReplace: this.glossary.userPreReplace }
+        : {}),
+      ...(this.glossary.userPostReplace
+        ? { userPostReplace: this.glossary.userPostReplace }
+        : {}),
+      ...(this.glossary.userProtectReplace
+        ? { userProtectReplace: this.glossary.userProtectReplace }
+        : {}),
       ...(this.apiKey ? { apiKey: this.apiKey } : {}),
     }).toString();
   }

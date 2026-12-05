@@ -15,6 +15,10 @@ const snapshotSchema = z.strictObject({
   recipeVersion: z.literal(1),
   target: z.enum(conversionTargets),
   inputSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  glossarySha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   revision: z.string().min(1).nullable(),
   entries: z.array(
     z.strictObject({
@@ -61,11 +65,12 @@ export async function convertWithLock(
     const snapshot = parsed.data;
     if (
       snapshot.target !== options.target ||
-      snapshot.inputSha256 !== inputSha256
+      snapshot.inputSha256 !== inputSha256 ||
+      (snapshot.glossarySha256 ?? null) !== session.glossarySha256
     )
       fail(
         "CONVERSION_LOCK_STALE",
-        "The conversion lock does not match this source and target; refresh with --online",
+        "The conversion lock does not match this source, target, or glossary; refresh with --online",
         { lockfile },
       );
     if (
@@ -90,6 +95,9 @@ export async function convertWithLock(
       recipeVersion: 1,
       target: options.target,
       inputSha256,
+      ...(session.glossarySha256
+        ? { glossarySha256: session.glossarySha256 }
+        : {}),
       revision: session.report().revision,
       entries: session.snapshot(),
     });

@@ -7,7 +7,7 @@ import { publicationFromBook } from "./publication.js";
 import { renderPublication } from "./render.js";
 import { pack, compressionPolicy } from "./zip.js";
 import { convertWithLock } from "./conversion-lock.js";
-import type { ConversionOptions } from "./zhconvert.js";
+import { resolveBookGlossary, type ConversionOptions } from "./zhconvert.js";
 import { atomicWrite, bookOutput } from "./files.js";
 import { checkAbort, fail } from "./errors.js";
 import { sha256 } from "./hash.js";
@@ -56,7 +56,20 @@ export async function previewBook(
       await renderPublication(publication),
       project.config.build.epoch,
     );
-    const conversion = options.conversion ?? project.config.conversion;
+    const rawConversion = options.conversion ?? project.config.conversion;
+    const conversion: Omit<ConversionOptions, "signal"> | undefined =
+      rawConversion
+        ? {
+            ...rawConversion,
+            glossary:
+              typeof rawConversion.glossary === "string"
+                ? await resolveBookGlossary(
+                    project.root,
+                    rawConversion.glossary,
+                  )
+                : rawConversion.glossary,
+          }
+        : undefined;
     let conversionReport;
     if (conversion) {
       const converted = await convertWithLock(

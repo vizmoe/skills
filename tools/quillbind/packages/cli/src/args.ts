@@ -77,6 +77,7 @@ export const CLI_OPTIONS = {
   "exclude-docs": { type: "string" },
   "auto-classify": { type: "boolean" },
   glossary: { type: "string" },
+  "keep-vertical": { type: "boolean" },
   translations: { type: "string" },
   style: { type: "string" },
 } as const satisfies ParseArgsOptionsConfig;

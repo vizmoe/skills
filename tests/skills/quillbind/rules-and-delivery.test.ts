@@ -11,6 +11,7 @@ import {
   ORGANIZATION_RULES,
   PDF_RULES,
 } from "../../../skills/quillbind/scripts/rules.ts";
+import { computeRecommendedConcurrency } from "../../../skills/quillbind/scripts/audit-parallel.ts";
 import { loadVocabulary } from "../../../skills/quillbind/scripts/tag-vocabulary.ts";
 import { installSkillCopy, runNode, sha256, SKILL_DIR } from "./support.ts";
 
@@ -1900,6 +1901,14 @@ describe("installed standalone delivery-audit helper", () => {
     expect(partitioned.payload.operation).toBe("book-partition");
     expect(partitioned.payload.granularity).toBe("book");
     expect(partitioned.payload.bookCount).toBe(2);
+    expect(partitioned.payload.recommendedConcurrency).toBeGreaterThanOrEqual(
+      1,
+    );
+    expect(partitioned.payload.recommendedConcurrency).toBeLessThanOrEqual(2);
+    expect(partitioned.payload.resourceBudget).toMatchObject({
+      perWorkerMemoryMiB: 768,
+      maxWorkers: 4,
+    });
     expect(partitioned.payload.sidecarSnapshot.path).toBe(
       path.resolve(snapPath),
     );
@@ -2027,5 +2036,89 @@ describe("installed standalone delivery-audit helper", () => {
     expect(codes.has("FINAL_OUTPUT_COLLISION")).toBe(true);
     expect(codes.has("WORKFLOW_MISMATCH")).toBe(true);
     await expect(fs.stat(badOut)).rejects.toThrow();
+  });
+
+  it("computes resource-budgeted concurrency recommendations and enforces --max-workers on partition", async () => {
+    const high = computeRecommendedConcurrency(10, {
+      cpuCount: 16,
+      usableMemoryBytes: 16 * 1024 * 1024 * 1024,
+    });
+    expect(high.recommendedConcurrency).toBe(4);
+    expect(high.resourceBudget).toEqual({
+      perWorkerMemoryMiB: 768,
+      cpuCount: 16,
+      usableMemoryMiB: 16384,
+      maxWorkers: 4,
+    });
+
+    // Low usable memory clamps to 1 worker even on many CPUs.
+    const lowMem = computeRecommendedConcurrency(10, {
+      cpuCount: 16,
+      usableMemoryBytes: 1024 * 1024 * 1024,
+    });
+    expect(lowMem.recommendedConcurrency).toBe(1);
+
+    // Low CPU count clamps to floor(cpuCount / 2).
+    const lowCpu = computeRecommendedConcurrency(10, {
+      cpuCount: 4,
+      usableMemoryBytes: 16 * 1024 * 1024 * 1024,
+    });
+    expect(lowCpu.recommendedConcurrency).toBe(2);
+
+    // Explicit maxWorkers overrides the default cap of 4 (up to resource & book limits).
+    const customMax = computeRecommendedConcurrency(8, {
+      maxWorkers: 6,
+      cpuCount: 16,
+      usableMemoryBytes: 16 * 1024 * 1024 * 1024,
+    });
+    expect(customMax.recommendedConcurrency).toBe(6);
+    expect(customMax.resourceBudget.maxWorkers).toBe(6);
+
+    expect(
+      computeRecommendedConcurrency(0, {
+        cpuCount: 8,
+        usableMemoryBytes: 8 * 1024 * 1024 * 1024,
+      }).recommendedConcurrency,
+    ).toBe(0);
+
+    expect(() => computeRecommendedConcurrency(2, { maxWorkers: 0 })).toThrow();
+    expect(() =>
+      computeRecommendedConcurrency(2, { maxWorkers: 1.5 }),
+    ).toThrow();
+
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-max-workers-"),
+    );
+    tempDirs.push(root);
+    const inbox = path.join(root, "inbox");
+    const work = path.join(root, "work");
+    await fs.mkdir(inbox, { recursive: true });
+    await fs.writeFile(path.join(inbox, "a.epub"), "a");
+    await fs.writeFile(path.join(inbox, "b.epub"), "b");
+
+    const capped = await runDeliveryCli([
+      "partition",
+      "--input-dir",
+      inbox,
+      "--work-dir",
+      work,
+      "--max-workers",
+      "1",
+    ]);
+    expect(capped.rc).toBe(0);
+    expect(capped.payload.recommendedConcurrency).toBe(1);
+    expect(capped.payload.resourceBudget.maxWorkers).toBe(1);
+
+    const invalid = await runDeliveryCli([
+      "partition",
+      "--input-dir",
+      inbox,
+      "--work-dir",
+      work,
+      "--max-workers",
+      "0",
+    ]);
+    expect(invalid.rc).toBe(2);
+    expect(invalid.payload.code).toBe("DELIVERY_INPUT");
   });
 });

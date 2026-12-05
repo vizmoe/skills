@@ -1391,7 +1391,64 @@ def _partition_unit_root(rel: str) -> str:
     return "/".join(parent_segs)
 
 
-def partition(root: Path, *, run_id: str | None = None, state_dirs: list[str] | None = None) -> dict:
+DEFAULT_PER_ALBUM_MEMORY_MIB = 256
+DEFAULT_MAX_ALBUM_WORKERS = 4
+
+
+def _usable_memory_bytes() -> int | None:
+    proc_meminfo = Path("/proc/meminfo")
+    if proc_meminfo.is_file():
+        try:
+            text = proc_meminfo.read_text(encoding="ascii", errors="ignore")
+            avail = re.search(r"^MemAvailable:\s+(\d+)\s+kB$", text, re.M)
+            if avail:
+                return int(avail.group(1)) * 1024
+            total = re.search(r"^MemTotal:\s+(\d+)\s+kB$", text, re.M)
+            if total:
+                return (int(total.group(1)) * 1024) // 2
+        except OSError:
+            pass
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            return (pages * page_size) // 2
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def compute_recommended_concurrency(
+    parallel_safe_count: int,
+    *,
+    max_workers: int | None = None,
+    cpu_count: int | None = None,
+    usable_memory_bytes: int | None = None,
+) -> tuple[int, dict]:
+    if max_workers is not None and (isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1):
+        raise GuardError("INVALID_MAX_WORKERS", "", "Expected --max-workers to be a positive integer.")
+    effective_max = max_workers if max_workers is not None else DEFAULT_MAX_ALBUM_WORKERS
+    cpus = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 1)))
+    mem_bytes = usable_memory_bytes if usable_memory_bytes is not None else _usable_memory_bytes()
+    usable_mib = int(max(0, mem_bytes) // (1024 * 1024)) if mem_bytes is not None else None
+    by_cpu = max(1, cpus // 2)
+    by_mem = max(1, usable_mib // DEFAULT_PER_ALBUM_MEMORY_MIB) if usable_mib is not None else effective_max
+    recommended = 0 if parallel_safe_count <= 0 else max(1, min(parallel_safe_count, effective_max, by_cpu, by_mem))
+    return recommended, {
+        "per_worker_memory_mib": DEFAULT_PER_ALBUM_MEMORY_MIB,
+        "cpu_count": cpus,
+        "usable_memory_mib": usable_mib,
+        "max_workers": effective_max,
+    }
+
+
+def partition(
+    root: Path,
+    *,
+    run_id: str | None = None,
+    state_dirs: list[str] | None = None,
+    max_workers: int | None = None,
+) -> dict:
     """Deterministically partition a multi-album library into disjoint album-level work units for parallel subagents.
 
     Strictly album-level: never splits tracks of one album across subagents; keeps CUE sheets and referenced targets together.
@@ -1494,6 +1551,10 @@ def partition(root: Path, *, run_id: str | None = None, state_dirs: list[str] | 
                 "preserved_dir": f".musagetes/runs/{run_segment}/preserved/{album_id}",
             },
         })
+    parallel_safe_count = sum(1 for u in units if u["parallel_safe"])
+    recommended_concurrency, resource_budget = compute_recommended_concurrency(
+        parallel_safe_count, max_workers=max_workers
+    )
     return {
         "schema_version": 1,
         "ok": scan["ok"],
@@ -1501,7 +1562,9 @@ def partition(root: Path, *, run_id: str | None = None, state_dirs: list[str] | 
         "granularity": "album",
         "root": str(root),
         "unit_count": len(units),
-        "parallel_safe_count": sum(1 for u in units if u["parallel_safe"]),
+        "parallel_safe_count": parallel_safe_count,
+        "recommended_concurrency": recommended_concurrency,
+        "resource_budget": resource_budget,
         "shared_throttle_state": f".musagetes/runs/{run_segment}/throttle-state.json",
         "units": units,
         "issues": scan["issues"],
@@ -1511,7 +1574,7 @@ def partition(root: Path, *, run_id: str | None = None, state_dirs: list[str] | 
 GUARD_SCHEMAS: dict[str, dict] = {
     "inventory": {"flags": ["--root <abs-dir>", "[--hash]", "[--jobs N]", "[--subdir <rel>]", "[--skip-video-hash]", "[--include-state]", "[--state-dir <rel>]", "[--compact]", "[--output <file>]"]},
     "partition": {
-        "flags": ["--root <abs-dir>", "[--run-id <id>]", "[--state-dir <rel>]", "[--compact]", "[--output <file>]"],
+        "flags": ["--root <abs-dir>", "[--run-id <id>]", "[--max-workers N]", "[--state-dir <rel>]", "[--compact]", "[--output <file>]"],
         "notes": "Groups a multi-album library into disjoint album-level work units (1 complete album per subagent; never splits a single album).",
     },
     "inspect-album": {
@@ -1595,6 +1658,7 @@ def _build_parser() -> argparse.ArgumentParser:
     part = commands.add_parser("partition", help="Partition a multi-album library into disjoint album-level work units for parallel subagents.")
     part.add_argument("--root", required=True, help="Explicit authorized absolute root directory.")
     part.add_argument("--run-id", default=None, help="Optional run_id for pre-computing isolated per-album state paths.")
+    part.add_argument("--max-workers", type=int, default=None, help="Optional positive integer upper bound for recommended_concurrency (default: 4).")
     album_cmd = commands.add_parser("inspect-album", help="Single-process preflight for one complete album (audio, CUE, archives, images) with cover decode caching.")
     album_cmd.add_argument("--root", required=True)
     album_group = album_cmd.add_mutually_exclusive_group(required=True)
@@ -1759,7 +1823,7 @@ def _dispatch_command(args: argparse.Namespace) -> dict:
             root, args.hash, args.state_dir, args.include_state,
             subdir=args.subdir, skip_video_hash=args.skip_video_hash, jobs=args.jobs,
         ),
-        "partition": lambda: partition(root, run_id=args.run_id, state_dirs=args.state_dir),
+        "partition": lambda: partition(root, run_id=args.run_id, state_dirs=args.state_dir, max_workers=args.max_workers),
         "inspect-album": lambda: _inspect_album_request(root, args),
         "check-paths": lambda: check_paths(root, _read_json_source(args.plan), args.state_dir),
         "history": lambda: history(root, args.state_dir),

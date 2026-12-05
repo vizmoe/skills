@@ -8,6 +8,10 @@ import re
 import shutil
 import subprocess
 import sys
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +32,107 @@ DATA_SUFFIXES = {".json", ".yaml", ".yml"}
 FRONTMATTER_ORDER = ("name", "description", "license", "compatibility", "metadata", "allowed-tools")
 HYPHENATED_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+)*$")
 PYTHON_NAME = re.compile(r"^(?:__init__|[a-z][a-z0-9_]*|[a-z0-9]+(?:-[a-z0-9]+)*)\.py$")
+REQ_SPEC = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(==|>=)\s*([0-9][A-Za-z0-9._+-]*)$")
+PEP723_SCRIPT_BLOCK = re.compile(r"(?m)^# /// script\s*$\n(?P<body>(?:#[^\n]*\n)*)# ///\s*$")
+
+
+def _normalize_pkg(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _parse_version_tuple(version: str) -> tuple[int, ...]:
+    match = re.match(r"^(\d+(?:\.\d+)*)", version.strip())
+    if not match:
+        raise ValueError(f"Unsupported version format: {version!r}")
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def _compare_versions(left: str, right: str) -> int:
+    a = _parse_version_tuple(left)
+    b = _parse_version_tuple(right)
+    width = max(len(a), len(b))
+    a_pad = a + (0,) * (width - len(a))
+    b_pad = b + (0,) * (width - len(b))
+    return (a_pad > b_pad) - (a_pad < b_pad)
+
+
+def _parse_req_spec(raw: str, source: Path) -> tuple[str, str, str, str]:
+    cleaned = raw.split("#", 1)[0].strip()
+    match = REQ_SPEC.match(cleaned)
+    if not match:
+        raise ValueError(f"Unsupported Python requirement spec in {source}: {cleaned!r}")
+    name, op, version = match.groups()
+    return _normalize_pkg(name), name, op, version
+
+
+def _parse_requirements_file(req_file: Path) -> dict[str, tuple[str, str, str]]:
+    parsed: dict[str, tuple[str, str, str]] = {}
+    for line in req_file.read_text(encoding="utf-8").splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if not cleaned or " @ " in cleaned:
+            continue
+        norm, name, op, version = _parse_req_spec(cleaned, req_file)
+        parsed[norm] = (name, op, version)
+    return parsed
+
+
+def _extract_pep723_dependencies(py_file: Path) -> list[str]:
+    match = PEP723_SCRIPT_BLOCK.search(py_file.read_text(encoding="utf-8"))
+    if not match:
+        return []
+    body_lines = [
+        line[2:] if line.startswith("# ") else line[1:]
+        for line in match.group("body").splitlines()
+    ]
+    toml_text = "\n".join(body_lines)
+    if tomllib is not None:
+        data = tomllib.loads(toml_text)
+        deps = data.get("dependencies", [])
+        return [str(item) for item in deps] if isinstance(deps, list) else []
+    block = re.search(r"dependencies\s*=\s*\[(.*?)\]", toml_text, re.S)
+    return [a or b for a, b in re.findall(r'"([^"]+)"|\'([^\']+)\'', block.group(1))] if block else []
+
+
+def validate_python_requirements(root: Path, skills: list[Path]) -> None:
+    """Verify skills/*/requirements.txt and PEP 723 script headers align with root requirements-skill.txt."""
+    root = root.resolve()
+    pins_file = root / "requirements-skill.txt"
+    pins = _parse_requirements_file(pins_file) if pins_file.is_file() else None
+    for skill in skills:
+        req_file = skill / "requirements.txt"
+        skill_reqs = _parse_requirements_file(req_file) if req_file.is_file() else {}
+        if pins is not None:
+            for norm, (name, op, version) in skill_reqs.items():
+                if norm not in pins:
+                    raise ValueError(
+                        f"Skill requirement {name} missing from requirements-skill.txt ({req_file})"
+                    )
+                _, pin_op, pin_ver = pins[norm]
+                if pin_op != "==":
+                    raise ValueError(
+                        f"Root requirements-skill.txt must pin {name} with == (got {pin_op}{pin_ver})"
+                    )
+                cmp = _compare_versions(pin_ver, version)
+                if (op == ">=" and cmp < 0) or (op == "==" and cmp != 0):
+                    raise ValueError(
+                        f"Pinned {name}=={pin_ver} in requirements-skill.txt does not satisfy "
+                        f"{name}{op}{version} in {req_file}"
+                    )
+        for py_file in sorted(skill.rglob("*.py")):
+            deps = _extract_pep723_dependencies(py_file)
+            if not deps:
+                continue
+            if not req_file.is_file():
+                raise ValueError(
+                    f"PEP 723 dependencies in {py_file} require a matching {req_file}"
+                )
+            for raw_dep in deps:
+                norm, name, op, version = _parse_req_spec(raw_dep, py_file)
+                declared = skill_reqs.get(norm)
+                if declared is None or (declared[1], declared[2]) != (op, version):
+                    raise ValueError(
+                        f"PEP 723 dependency {raw_dep!r} in {py_file} does not match {req_file}"
+                    )
 
 
 def validate_frontmatter_order(skill: Path) -> None:
@@ -563,6 +668,7 @@ def main() -> None:
         validate_license(skill, root / "LICENSE", properties.get("license"))
         print(f"Resource validation passed: {skill.name}")
     validate_catalog_docs(root, skills)
+    validate_python_requirements(root, skills)
     print(f"Repository link validation passed: {validate_documentation(root, files)} Markdown files")
 
 

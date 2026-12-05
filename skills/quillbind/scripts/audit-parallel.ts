@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { digestFile, object, readInput } from "./tag-vocabulary.ts";
@@ -21,6 +22,61 @@ const SUPPORTED_BOOK_EXTS = new Set([
 const PROTECTED_SIDECAR_NAMES = new Set(
   DELIVERY_RULES.protectedSidecars.map((item) => item.filename.toLowerCase()),
 );
+
+const DEFAULT_PER_BOOK_MEMORY_MIB = 768;
+const DEFAULT_MAX_BOOK_WORKERS = 4;
+
+export interface ResourceBudget {
+  perWorkerMemoryMiB: number;
+  cpuCount: number;
+  usableMemoryMiB: number;
+  maxWorkers: number;
+}
+
+export function computeRecommendedConcurrency(
+  bookCount: number,
+  options: {
+    maxWorkers?: number;
+    cpuCount?: number;
+    usableMemoryBytes?: number;
+  } = {},
+): { recommendedConcurrency: number; resourceBudget: ResourceBudget } {
+  if (options.maxWorkers !== undefined) {
+    check(
+      Number.isInteger(options.maxWorkers) && options.maxWorkers >= 1,
+      "Expected --max-workers to be a positive integer",
+    );
+  }
+  const maxWorkers = options.maxWorkers ?? DEFAULT_MAX_BOOK_WORKERS;
+  const cpuCount = Math.max(
+    1,
+    Math.floor(options.cpuCount ?? os.availableParallelism()),
+  );
+  // macOS os.freemem() excludes reclaimable page cache; floor default usable RAM at 50% of total RAM.
+  const usableMemoryBytes =
+    options.usableMemoryBytes !== undefined
+      ? Math.max(0, options.usableMemoryBytes)
+      : Math.max(os.freemem(), Math.floor(os.totalmem() * 0.5));
+  const usableMemoryMiB = Math.floor(usableMemoryBytes / (1024 * 1024));
+  const byCpu = Math.max(1, Math.floor(cpuCount / 2));
+  const byMemory = Math.max(
+    1,
+    Math.floor(usableMemoryMiB / DEFAULT_PER_BOOK_MEMORY_MIB),
+  );
+  const recommendedConcurrency =
+    bookCount <= 0
+      ? 0
+      : Math.max(1, Math.min(bookCount, maxWorkers, byCpu, byMemory));
+  return {
+    recommendedConcurrency,
+    resourceBudget: {
+      perWorkerMemoryMiB: DEFAULT_PER_BOOK_MEMORY_MIB,
+      cpuCount,
+      usableMemoryMiB,
+      maxWorkers,
+    },
+  };
+}
 
 export interface BookPartitionUnit {
   unitId: string;
@@ -45,6 +101,8 @@ export interface BookPartitionPlan {
   workDir: string;
   sidecarSnapshot: { path: string; sha256: string } | null;
   bookCount: number;
+  recommendedConcurrency: number;
+  resourceBudget: ResourceBudget;
   units: BookPartitionUnit[];
 }
 
@@ -107,6 +165,7 @@ export async function partitionBooks(options: {
   workDir: string;
   runId?: string;
   snapshotPath?: string;
+  maxWorkers?: number;
   compact?: boolean;
 }): Promise<BookPartitionPlan> {
   const inputResolved = path.resolve(options.inputDir);
@@ -185,6 +244,11 @@ export async function partitionBooks(options: {
     };
   });
 
+  const { recommendedConcurrency, resourceBudget } =
+    computeRecommendedConcurrency(units.length, {
+      maxWorkers: options.maxWorkers,
+    });
+
   return {
     schemaVersion: 1,
     operation: "book-partition",
@@ -194,6 +258,8 @@ export async function partitionBooks(options: {
     workDir: runRoot,
     sidecarSnapshot,
     bookCount: units.length,
+    recommendedConcurrency,
+    resourceBudget,
     units,
   };
 }

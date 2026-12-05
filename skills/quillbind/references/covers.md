@@ -1,6 +1,6 @@
 # Official covers in existing ebook files
 
-Run cover retrieval or adoption only when cover work is explicitly in scope (never during tags-only or bibliography-only tasks). Match exact work, creators, language, edition, adaptation and volume using [bibliography](bibliography.md).
+Run cover inspection, retrieval and adoption during [general book organization](organization.md) (inspecting every organized book — especially newly split single volumes whose source bundle cover cannot be reused — retaining clean verified single-volume official covers and replacing missing, broken, placeholder, distorted or bundle/wrong-volume covers) or whenever cover work is explicitly requested; never during narrow tags-only, bibliography-only or naming-only tasks. Match exact work, creators, language, edition, adaptation and volume using [bibliography](bibliography.md).
 
 ## Fetch and inspect candidates
 

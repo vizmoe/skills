@@ -8,11 +8,13 @@ import {
   readBilingualTranslationRules,
   readDeliveryRules,
   readImageLayoutRules,
+  readOrganizationRules,
   readPdfRules,
   type BibliographyRules,
   type BilingualTranslationRules,
   type DeliveryStatusRule,
   type ImageLayoutRules,
+  type OrganizationRules,
   type PdfRules,
 } from "./skill-rules.ts";
 import {
@@ -39,6 +41,10 @@ import {
   auditItemIsbn,
   auditItemSynopsis,
 } from "./audit-metadata.ts";
+import {
+  auditItemAnthologyScreening,
+  auditReportOrganizationActions,
+} from "./audit-organization.ts";
 
 async function verifyFileRefHash(
   label: string,
@@ -81,6 +87,7 @@ interface ItemWriteInvariantCheck {
   item: Record<string, unknown>;
   sourceObj: Record<string, unknown>;
   finalObj: Record<string, unknown> | null;
+  hasFinalOutput: boolean;
   backupObj: Record<string, unknown> | null;
   stagedObj: Record<string, unknown> | null;
   inPlace: boolean;
@@ -93,9 +100,9 @@ function auditItemWriteInvariants(
   context: ItemWriteInvariantCheck,
 ): AuditIssue[] {
   const {
-    item,
     sourceObj,
     finalObj,
+    hasFinalOutput,
     backupObj,
     stagedObj,
     inPlace,
@@ -104,12 +111,12 @@ function auditItemWriteInvariants(
     statusRule,
   } = context;
   const issues: AuditIssue[] = [];
-  if (statusRule?.filesWritten && !item.final) {
+  if (statusRule?.filesWritten && !hasFinalOutput) {
     issues.push({ code: "MISSING_FINAL_FILE", item: label });
   }
   if (
     !statusRule?.filesWritten &&
-    Boolean(item.final) &&
+    hasFinalOutput &&
     reportStatus !== "partial"
   ) {
     issues.push({
@@ -151,6 +158,12 @@ async function auditItemFileChain(
   originalDispositions: Record<string, string>,
 ): Promise<AuditIssue[]> {
   const finalObj = object(item.final) ? item.final : null;
+  const finalOutputsArr = Array.isArray(item.finalOutputs)
+    ? item.finalOutputs
+    : null;
+  const hasFinalOutput =
+    Boolean(item.final) ||
+    (finalOutputsArr !== null && finalOutputsArr.length > 0);
   const backupObj = object(item.backup) ? item.backup : null;
   const stagedObj = object(item.staged) ? item.staged : null;
   const inPlace =
@@ -160,6 +173,12 @@ async function auditItemFileChain(
 
   const rawDisposition = item.originalDisposition;
   const issues: AuditIssue[] = [];
+  if (
+    item.finalOutputs !== undefined &&
+    (!finalOutputsArr || finalOutputsArr.length === 0)
+  ) {
+    issues.push({ code: "INVALID_FINAL_OUTPUTS", item: label });
+  }
   if (rawDisposition !== undefined) {
     if (
       typeof rawDisposition !== "string" ||
@@ -174,7 +193,11 @@ async function auditItemFileChain(
   }
   const deletedAfterVerification =
     rawDisposition === "deleted-after-verification";
-  if (deletedAfterVerification && (reportStatus !== "completed" || !finalObj)) {
+  if (
+    deletedAfterVerification &&
+    (reportStatus !== "completed" ||
+      (!finalObj && !(finalOutputsArr && finalOutputsArr.length > 0)))
+  ) {
     issues.push({
       code: "ORIGINAL_DELETE_REQUIRES_COMPLETED",
       item: label,
@@ -191,6 +214,11 @@ async function auditItemFileChain(
   }
   if (item.staged) hashChecks.push(["staged", item.staged]);
   if (item.final) hashChecks.push(["final", item.final]);
+  if (finalOutputsArr) {
+    for (let i = 0; i < finalOutputsArr.length; i++) {
+      hashChecks.push([`finalOutputs[${i}]`, finalOutputsArr[i]]);
+    }
+  }
 
   const hashResults = await Promise.all(
     hashChecks.map(([role, ref]) => verifyFileRefHash(label, role, ref)),
@@ -230,6 +258,7 @@ async function auditItemFileChain(
       item,
       sourceObj,
       finalObj,
+      hasFinalOutput,
       backupObj,
       stagedObj,
       inPlace,
@@ -244,6 +273,7 @@ async function auditItemFileChain(
 async function auditDeliveryItem(
   rawItem: unknown,
   index: number,
+  reportWorkflow: string | undefined,
   reportStatus: string,
   statusRule: DeliveryStatusRule | undefined,
   originalDispositions: Record<string, string>,
@@ -251,6 +281,7 @@ async function auditDeliveryItem(
   pdfRules: PdfRules,
   translationRules: BilingualTranslationRules,
   imageLayoutRules: ImageLayoutRules,
+  orgRules: OrganizationRules,
 ): Promise<AuditIssue[]> {
   const sourceObj =
     object(rawItem) && object(rawItem.source) ? rawItem.source : null;
@@ -288,6 +319,14 @@ async function auditDeliveryItem(
       label,
       imageLayoutRules,
     ),
+    ...auditItemAnthologyScreening(
+      rawItem,
+      format,
+      label,
+      reportWorkflow,
+      reportStatus,
+      orgRules,
+    ),
   );
   return issues;
 }
@@ -299,6 +338,7 @@ async function auditDelivery(reportPath: string, beforePath?: string) {
     pdfRules,
     translationRules,
     imageLayoutRules,
+    orgRules,
     reportInput,
   ] = await Promise.all([
     readBibliographyRules(),
@@ -306,6 +346,7 @@ async function auditDelivery(reportPath: string, beforePath?: string) {
     readPdfRules(),
     readBilingualTranslationRules(),
     readImageLayoutRules(),
+    readOrganizationRules(),
     readInput(reportPath),
   ]);
   const report = reportInput.value;
@@ -316,6 +357,8 @@ async function auditDelivery(reportPath: string, beforePath?: string) {
       Array.isArray(report.items),
     "Expected a schemaVersion 1 delivery report with status and items[]",
   );
+  const reportWorkflow =
+    typeof report.workflow === "string" ? report.workflow : undefined;
   const reportStatus = report.status;
   const issues: AuditIssue[] = [];
   const statusRule = Object.hasOwn(deliveryRules.statuses, reportStatus)
@@ -327,6 +370,9 @@ async function auditDelivery(reportPath: string, beforePath?: string) {
       status: reportStatus,
     });
   }
+  issues.push(
+    ...auditReportOrganizationActions(report, reportStatus, orgRules),
+  );
   if (beforePath) {
     issues.push(...(await auditCalibreSidecars(beforePath)));
   }
@@ -335,6 +381,7 @@ async function auditDelivery(reportPath: string, beforePath?: string) {
       auditDeliveryItem(
         rawItem,
         index,
+        reportWorkflow,
         reportStatus,
         statusRule,
         deliveryRules.originalDispositions,
@@ -342,6 +389,7 @@ async function auditDelivery(reportPath: string, beforePath?: string) {
         pdfRules,
         translationRules,
         imageLayoutRules,
+        orgRules,
       ),
     ),
   );

@@ -8,6 +8,7 @@ import {
   readDeliveryRules,
   readImageLayoutRules,
   readNamingRules,
+  readOrganizationRules,
   readParallelWorkflowRules,
   readPdfRules,
   readWorkTypeTagRules,
@@ -50,6 +51,7 @@ describe("reference rule table parser", () => {
       pdf,
       bilingual,
       imageLayout,
+      organization,
     ] = await Promise.all([
       readWorkTypeTagRules(refsDir),
       readNamingRules(refsDir),
@@ -59,6 +61,7 @@ describe("reference rule table parser", () => {
       readPdfRules(refsDir),
       readBilingualTranslationRules(refsDir),
       readImageLayoutRules(refsDir),
+      readOrganizationRules(refsDir),
     ]);
 
     expect(tags["light-novel"]).toEqual({
@@ -140,6 +143,87 @@ describe("reference rule table parser", () => {
       IMAGE_PLATFORM_SCRIPT: { scope: "static-script" },
       QA_IMAGE_OVERLAP: { scope: "browser-paginated" },
       QA_IMAGE_CLIP: { scope: "browser-paginated" },
+    });
+    expect(organization.actions.map((item) => item.action)).toEqual([
+      "snapshot-and-triage",
+      "split-anthologies",
+      "convert-formats",
+      "inspect-and-repair",
+      "supplement-bibliography",
+      "clean-ratings",
+      "align-tags",
+      "normalize-series",
+      "check-and-adopt-covers",
+      "standardize-naming",
+      "validate-audit-and-cleanup",
+    ]);
+    const splitOrder = organization.actions.find(
+      (item) => item.action === "split-anthologies",
+    )?.order;
+    const bibOrder = organization.actions.find(
+      (item) => item.action === "supplement-bibliography",
+    )?.order;
+    const seriesOrder = organization.actions.find(
+      (item) => item.action === "normalize-series",
+    )?.order;
+    expect(splitOrder).toBeDefined();
+    expect(bibOrder).toBeDefined();
+    expect(seriesOrder).toBeDefined();
+    expect(splitOrder!).toBeLessThan(bibOrder!);
+    expect(splitOrder!).toBeLessThan(seriesOrder!);
+    expect(organization.optInActions).toEqual({
+      "full-book-zhconvert": "opt-in-only",
+      "bilingual-translation": "opt-in-only",
+      "publication-release-upgrade": "opt-in-only",
+      "execute-note-scripts": "opt-in-only",
+      "markdown-or-novel-authoring": "opt-in-only",
+      "pdf-ocr-inplace-repair": "opt-in-only",
+      "preserve-originals": "opt-in-only",
+    });
+    expect(organization.anthologyDispositions).toEqual({
+      "single-volume": { requiresEvidence: true, blocksCompleted: false },
+      "split-completed": { requiresEvidence: true, blocksCompleted: false },
+      "preserved-by-user": { requiresEvidence: true, blocksCompleted: false },
+      "blocked-unsplittable": { requiresEvidence: true, blocksCompleted: true },
+      "not-applicable": { requiresEvidence: false, blocksCompleted: false },
+    });
+
+    const tmpOrg = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-rules-org-"),
+    );
+    tempDirs.push(tmpOrg);
+    const copiedOrg = path.join(tmpOrg, "references");
+    await fs.cp(refsDir, copiedOrg, { recursive: true });
+    const orgMd = path.join(copiedOrg, "organization.md");
+    await fs.writeFile(
+      orgMd,
+      (await fs.readFile(orgMd, "utf8")).replace(
+        "| `2` | `split-anthologies` | `required-when-applicable` |",
+        "| `2` | `split-anthologies` | `opt-in-only` |",
+      ),
+      "utf8",
+    );
+    await expect(readOrganizationRules(copiedOrg)).rejects.toMatchObject({
+      code: "RULE_TABLE_INVALID",
+    });
+
+    const tmpOrg2 = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-rules-org2-"),
+    );
+    tempDirs.push(tmpOrg2);
+    const copiedOrg2 = path.join(tmpOrg2, "references");
+    await fs.cp(refsDir, copiedOrg2, { recursive: true });
+    const orgMd2 = path.join(copiedOrg2, "organization.md");
+    await fs.writeFile(
+      orgMd2,
+      (await fs.readFile(orgMd2, "utf8")).replace(
+        "| `blocked-unsplittable` | `yes` | `yes` |",
+        "| `blocked-unsplittable` | `yes` | `no` |",
+      ),
+      "utf8",
+    );
+    await expect(readOrganizationRules(copiedOrg2)).rejects.toMatchObject({
+      code: "RULE_TABLE_INVALID",
     });
 
     const tmpImg = await fs.mkdtemp(
@@ -1491,6 +1575,195 @@ describe("delivery audit helper", () => {
       "IMAGE_LAYOUT_OVERLAP_UNRESOLVED",
       "IMAGE_LAYOUT_CLIP_UNRESOLVED",
       "IMAGE_LAYOUT_CHECK_FAILED",
+    ]) {
+      expect(badCodes.has(expectedCode), `Expected ${expectedCode}`).toBe(true);
+    }
+  });
+
+  it("audits general-organization actions, anthology screening, and 1-to-N split finalOutputs", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-org-audit-"),
+    );
+    tempDirs.push(root);
+
+    const boxsetPath = path.join(root, "trilogy-boxset.epub");
+    const boxsetSha = sha256("trilogy-boxset-bytes");
+    const vol1 = path.join(root, "trilogy-01.epub");
+    const vol2 = path.join(root, "trilogy-02.epub");
+    const singleSrc = path.join(root, "single.azw3");
+    const singleOut = path.join(root, "single.epub");
+    const cbzSrc = path.join(root, "manga-01.cbz");
+    const cbzOut = path.join(root, "manga-01-clean.cbz");
+    await fs.writeFile(vol1, "vol1-bytes");
+    await fs.writeFile(vol2, "vol2-bytes");
+    await fs.writeFile(singleOut, "single-epub-bytes");
+    await fs.writeFile(cbzOut, "cbz-clean-bytes");
+
+    const requiredActions = [
+      "snapshot-and-triage",
+      "split-anthologies",
+      "convert-formats",
+      "inspect-and-repair",
+      "supplement-bibliography",
+      "clean-ratings",
+      "align-tags",
+      "normalize-series",
+      "check-and-adopt-covers",
+      "standardize-naming",
+      "validate-audit-and-cleanup",
+    ];
+
+    const okReport = path.join(root, "org-ok.json");
+    await fs.writeFile(
+      okReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        workflow: "general-organization",
+        status: "completed",
+        actionsExecuted: [...requiredActions, "full-book-zhconvert"],
+        explicitlyRequestedActions: ["full-book-zhconvert"],
+        items: [
+          {
+            source: { path: boxsetPath, sha256: boxsetSha },
+            finalOutputs: [
+              { path: vol1, sha256: sha256("vol1-bytes") },
+              { path: vol2, sha256: sha256("vol2-bytes") },
+            ],
+            originalDisposition: "deleted-after-verification",
+            anthologyScreening: {
+              disposition: "split-completed",
+              evidence: ["Verified 2 volumes via NAV and copyright pages."],
+            },
+          },
+          {
+            source: { path: singleSrc, sha256: sha256("single-azw3") },
+            final: { path: singleOut, sha256: sha256("single-epub-bytes") },
+            originalDisposition: "deleted-after-verification",
+            anthologyScreening: {
+              disposition: "single-volume",
+              evidence: ["Confirmed one published volume with single ISBN."],
+            },
+          },
+          {
+            source: { path: cbzSrc, sha256: sha256("cbz-raw") },
+            final: { path: cbzOut, sha256: sha256("cbz-clean-bytes") },
+            originalDisposition: "deleted-after-verification",
+            anthologyScreening: {
+              disposition: "not-applicable",
+            },
+          },
+        ],
+      }),
+    );
+    const okRes = await runDeliveryCli(["audit", "--input", okReport]);
+    expect(okRes.rc, JSON.stringify(okRes.payload)).toBe(0);
+    expect(okRes.payload.ok).toBe(true);
+
+    const blockedBoxset = path.join(root, "scripted-boxset.epub");
+    await fs.writeFile(blockedBoxset, "scripted-boxset-bytes");
+    const partialReport = path.join(root, "org-partial.json");
+    await fs.writeFile(
+      partialReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        workflow: "general-organization",
+        status: "partial",
+        actionsExecuted: [
+          "snapshot-and-triage",
+          "supplement-bibliography",
+          "validate-audit-and-cleanup",
+        ],
+        items: [
+          {
+            source: {
+              path: blockedBoxset,
+              sha256: sha256("scripted-boxset-bytes"),
+            },
+            anthologyScreening: {
+              disposition: "blocked-unsplittable",
+              evidence: ["Scripted boxset rejected by epub split-plan."],
+            },
+          },
+        ],
+      }),
+    );
+    const partialRes = await runDeliveryCli([
+      "audit",
+      "--input",
+      partialReport,
+    ]);
+    expect(partialRes.rc, JSON.stringify(partialRes.payload)).toBe(0);
+    expect(partialRes.payload.ok).toBe(true);
+
+    const unscreenedPath = path.join(root, "unscreened.epub");
+    const dodgedPath = path.join(root, "dodged.mobi");
+    const oneVolSplitPath = path.join(root, "one-vol-split.epub");
+    await fs.writeFile(unscreenedPath, "unscreened-bytes");
+    await fs.writeFile(dodgedPath, "dodged-bytes");
+    await fs.writeFile(oneVolSplitPath, "one-vol-bytes");
+    const badReport = path.join(root, "org-bad.json");
+    await fs.writeFile(
+      badReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        workflow: "general-organization",
+        status: "completed",
+        actionsExecuted: [
+          "snapshot-and-triage",
+          "bilingual-translation",
+          "bogus-action",
+        ],
+        items: [
+          {
+            source: {
+              path: unscreenedPath,
+              sha256: sha256("unscreened-bytes"),
+            },
+            final: { path: singleOut, sha256: sha256("single-epub-bytes") },
+          },
+          {
+            source: { path: dodgedPath, sha256: sha256("dodged-bytes") },
+            final: { path: singleOut, sha256: sha256("single-epub-bytes") },
+            anthologyScreening: { disposition: "not-applicable" },
+          },
+          {
+            source: {
+              path: blockedBoxset,
+              sha256: sha256("scripted-boxset-bytes"),
+            },
+            final: { path: singleOut, sha256: sha256("single-epub-bytes") },
+            anthologyScreening: {
+              disposition: "blocked-unsplittable",
+              evidence: [],
+            },
+          },
+          {
+            source: { path: oneVolSplitPath, sha256: sha256("one-vol-bytes") },
+            finalOutputs: [{ path: vol1, sha256: sha256("vol1-bytes") }],
+            originalDisposition: "deleted-after-verification",
+            anthologyScreening: {
+              disposition: "split-completed",
+              evidence: ["Split claimed with only one output."],
+            },
+          },
+        ],
+      }),
+    );
+    const badRes = await runDeliveryCli(["audit", "--input", badReport]);
+    expect(badRes.rc).toBe(1);
+    const badCodes = new Set(
+      (badRes.payload.issues as Array<{ code: string }>).map((i) => i.code),
+    );
+    for (const expectedCode of [
+      "UNREQUESTED_OPT_IN_ACTION",
+      "UNKNOWN_ORGANIZATION_ACTION",
+      "MISSING_REQUIRED_ORGANIZATION_ACTION",
+      "ANTHOLOGY_SCREENING_MISSING",
+      "INVALID_NOT_APPLICABLE_ANTHOLOGY_SCREENING",
+      "MISSING_ANTHOLOGY_EVIDENCE",
+      "ANTHOLOGY_SPLIT_BLOCKED",
+      "INVALID_SPLIT_OUTPUTS",
+      "ORIGINAL_NOT_DELETED",
     ]) {
       expect(badCodes.has(expectedCode), `Expected ${expectedCode}`).toBe(true);
     }

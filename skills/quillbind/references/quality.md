@@ -4,6 +4,7 @@
 
 | Operation | Required verification & handoff evidence | Publication status |
 | --- | --- | --- |
+| General book / inbox organization (`organization.md`) | `workflow: "general-organization"`, `actionsExecuted` (plus `explicitlyRequestedActions` if any opt-in workflow ran), per-item `anthologyScreening` (`single-volume`, `split-completed`, `preserved-by-user`, `blocked-unsplittable`), 1-to-N `finalOutputs` (or per-volume `final` + `splitVolumeCount >= 2`) for split anthologies, per-volume metadata/cover/naming/validator readback, untouched Calibre sidecars, and `originalDisposition` verified via `scripts/delivery-audit.ts audit`. | File maintenance / reading copy (`publicationReady: false` unless explicit release gates ran) |
 | Tag inventory audit (`scripts/tags.ts`) | Input/vocabulary/decision SHA-256 digests, per-book `proposed` and `unresolved` arrays; writes no ebooks. | `libraryWritten: false`, `publicationReady: false` |
 | Embedded metadata maintenance (`metadata *-clean`, `tags-apply`, `series-normalize`, `cover-adopt`) | Source/backup/staged/final SHA-256 chain, `<output>.reports/metadata.json`, independent field readback, actual EPUBCheck or `xmllint --nonet` ComicInfo 2.0 XSD pass, ISBN disposition (`attemptedSources` when `unresolved`), [self-made identification](bibliography.md#self-made-and-non-retail-editions), [author name conventions](bibliography.md#author-name-conventions), `zhconvertLock` from `metadata zhconvert --to china` when Traditional Chinese metadata is normalized to `zh-cn`, [synopsis translation source](bibliography.md#describe-the-work-not-the-file), and unchanged Calibre sidecars via `scripts/delivery-audit.ts`. | File maintenance (`publicationReady: false` unless `epub enrich` release gates ran) |
 | Preparation (`init`) | `metadata/preparation.json` with copied-source hashes and readiness. | Release gates `not-run` |
@@ -19,7 +20,7 @@
 
 ### Maintenance delivery statuses
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and enforced by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts) (backed by [scripts/audit-shared.ts](../scripts/audit-shared.ts), [scripts/audit-sidecars.ts](../scripts/audit-sidecars.ts), [scripts/audit-metadata.ts](../scripts/audit-metadata.ts), and [scripts/audit-evidence.ts](../scripts/audit-evidence.ts)):
+Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) (backed by [scripts/rule-table.ts](../scripts/rule-table.ts) and [scripts/organization-rules.ts](../scripts/organization-rules.ts)) and enforced by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts) (backed by [scripts/audit-shared.ts](../scripts/audit-shared.ts), [scripts/audit-sidecars.ts](../scripts/audit-sidecars.ts), [scripts/audit-metadata.ts](../scripts/audit-metadata.ts), [scripts/audit-evidence.ts](../scripts/audit-evidence.ts), [scripts/audit-layout.ts](../scripts/audit-layout.ts), and [scripts/audit-organization.ts](../scripts/audit-organization.ts)):
 
 | Status | Files written | Meaning |
 | --- | --- | --- |

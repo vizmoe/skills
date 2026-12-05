@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 
@@ -88,19 +90,34 @@ def _parse_files(raw_files, groups, vocabulary):
     return files
 
 
-def _verify_actual_files(root, files, issues):
+def _verify_one_file(root: Path, pair: tuple[str, dict]) -> tuple[str, str, dict | None]:
+    ident, item = pair
+    try:
+        digest = fingerprint(source_path(root, item['path']))
+        if digest == item['sha256']:
+            return ident, 'present', None
+        return ident, 'changed', {'file_id': ident, 'code': 'FILE_CHANGED', 'expected_sha256': item['sha256'], 'actual_sha256': digest}
+    except FileNotFoundError:
+        return ident, 'missing', None
+    except (GuardError, OSError) as error:
+        return ident, 'unsafe', {'file_id': ident, 'code': 'FILE_UNVERIFIED', 'detail': str(error)}
+
+
+def _verify_actual_files(root, files, issues, jobs: int = 4):
     actual = {}
-    for ident, item in files.items():
-        try:
-            digest = fingerprint(source_path(root, item['path']))
-            actual[ident] = 'present' if digest == item['sha256'] else 'changed'
-            if actual[ident] == 'changed':
-                issues.append({'file_id': ident, 'code': 'FILE_CHANGED', 'expected_sha256': item['sha256'], 'actual_sha256': digest})
-        except FileNotFoundError:
-            actual[ident] = 'missing'
-        except (GuardError, OSError) as error:
-            actual[ident] = 'unsafe'
-            issues.append({'file_id': ident, 'code': 'FILE_UNVERIFIED', 'detail': str(error)})
+    items = list(files.items())
+    workers = max(1, int(jobs))
+    if workers > 1 and len(items) >= 4:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+            outcomes = list(pool.map(lambda pair: _verify_one_file(root, pair), items))
+    else:
+        outcomes = [_verify_one_file(root, pair) for pair in items]
+    for ident, state, issue in outcomes:
+        actual[ident] = state
+        if issue is not None:
+            issues.append(issue)
     return actual
 
 
@@ -153,7 +170,22 @@ def _collect_cover_gaps(groups, categories):
             categories[f"{group['cover']}_cover"].append(ident)
 
 
-def audit(root: Path, request: dict) -> dict:
+def merge_requests(requests: list[dict]) -> dict:
+    """Deterministically merge per-album report-audit inputs before whole-library reconciliation."""
+    keys = ('files', 'groups', 'publications', 'cleanups', 'cues')
+    require(bool(requests), 'Expected at least one report manifest.')
+    if len(requests) == 1:
+        return requests[0]
+    merged = {key: [] for key in keys}
+    for req in requests:
+        require(isinstance(req, dict) and set(req) == set(keys) and all(isinstance(req[k], list) for k in keys),
+                'Expected files, groups, publications, cleanups and cues arrays.')
+        for key in keys:
+            merged[key].extend(req[key])
+    return merged
+
+
+def audit(root: Path, request: dict, *, jobs: int = 4) -> dict:
     keys = {'files', 'groups', 'publications', 'cleanups', 'cues'}
     require(isinstance(request, dict) and set(request) == keys and all(isinstance(request[k], list) for k in keys),
             'Expected files, groups, publications, cleanups and cues arrays.')
@@ -163,7 +195,7 @@ def audit(root: Path, request: dict) -> dict:
     cleanups = latest(request['cleanups'], files, ('removed', 'pending', 'preserved'))
     cues = latest(request['cues'], files, ('missing_source', 'duplicate', 'resolved', 'pending'), False)
     issues = []
-    actual = _verify_actual_files(root, files, issues)
+    actual = _verify_actual_files(root, files, issues, jobs=jobs)
     categories = {key: [] for key in read_report_categories()}
     published, _, pub_superseded, pub_accounted = _apply_completed_outcomes(publications, 'published', actual, issues)
     _, cleaned, clean_superseded, clean_accounted = _apply_completed_outcomes(cleanups, 'removed', actual, issues)
@@ -229,7 +261,7 @@ def schema():
     return {
         'schema_version': 1,
         'script': 'report-audit.py',
-        'flags': ['--root <abs-dir>', '--input <file.json|->', '[--report-md <new-file.md>]', '--schema'],
+        'flags': ['--root <abs-dir>', '--input <file.json|-> [--input ...]', '[--jobs N]', '[--report-md <new-file.md>]', '[--compact]', '[--output <file>]', '--schema'],
         'output_categories': list(read_report_categories()),
         'input': {
             'groups': [{'id': 'group-id', 'cover': 'present|missing|unknown|not_applicable'}],
@@ -238,14 +270,36 @@ def schema():
             'cleanups': [{'file_id': 'file-id', 'sequence': 1, 'status': 'removed|pending|preserved', 'outputs': ['file-id'], 'evidence': 'ref'}],
             'cues': [{'file_id': 'file-id', 'sequence': 1, 'status': 'missing_source|duplicate|resolved|pending', 'evidence': 'ref'}],
         },
+        'notes': 'Repeat --input to merge per-album manifests from parallel subagents and audit the complete library in one pass.',
     }
+
+
+def _atomic_write_json(target: Path, payload: dict, *, compact: bool) -> int:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, separators=(',', ':') if compact else None, indent=None if compact else 2) + '\n'
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{target.name}.', suffix='.tmp', dir=str(target.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+            handle.flush()
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return len(text.encode('utf-8'))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root')
-    parser.add_argument('--input')
+    parser.add_argument('--input', action='append', help='JSON report manifest path or - for stdin (repeatable to merge per-album manifests).')
+    parser.add_argument('--jobs', type=int, default=4, help='Bounded worker threads for SHA-256 verification (default: 4).')
     parser.add_argument('--report-md', help='Optional new path to write a human-readable Markdown summary.')
+    parser.add_argument('--compact', action='store_true', help='Emit compact single-line JSON.')
+    parser.add_argument('--output', type=Path, default=None, help='Atomically write full JSON to file and print a compact summary to stdout.')
     parser.add_argument('--schema', action='store_true', help='Print machine-readable input/output schema and exit.')
     args = parser.parse_args(argv)
     if args.schema:
@@ -254,8 +308,12 @@ def main(argv=None):
     if not args.root or not args.input:
         parser.error('--root and --input are required unless --schema is used.')
     try:
-        raw = sys.stdin.read() if args.input == '-' else Path(args.input).read_text(encoding='utf-8')
-        result = audit(root_path(args.root), json.loads(raw, object_pairs_hook=unique_object))
+        manifests = []
+        for item in args.input:
+            raw = sys.stdin.read() if item == '-' else Path(item).read_text(encoding='utf-8')
+            manifests.append(json.loads(raw, object_pairs_hook=unique_object))
+        merged = merge_requests(manifests)
+        result = audit(root_path(args.root), merged, jobs=args.jobs)
         if args.report_md:
             out = Path(args.report_md)
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -264,7 +322,15 @@ def main(argv=None):
     except (ValueError, OSError) as error:
         print(json.dumps({'ok': False, 'error': str(error)}))
         return 2
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.output is not None:
+        written = _atomic_write_json(args.output, result, compact=args.compact)
+        summary = {'ok': result['ok'], 'output': str(args.output), 'bytes': written,
+                   'issue_count': len(result['issues']), 'review_group_count': len(result['review_groups'])}
+        print(json.dumps(summary, ensure_ascii=False, separators=(',', ':') if args.compact else None))
+    elif args.compact:
+        print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+    else:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result['ok'] else 1
 
 

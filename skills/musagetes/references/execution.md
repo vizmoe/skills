@@ -30,6 +30,7 @@
 每次开始先运行 `library_guard.py history` 核对最新专辑快照并与本轮 `inventory` 对账；`sequence` 按 `album_id` 跨运行严格递增，旧快照保持不可变。仅最新快照完整、指纹一致、`removed_paths` 仍不存在且 `skill_version` 一致时才可复用；任何改写过的成品都须追加新序号修订快照，绝不篡改旧事件。
 
 - 默认每批 `batch_size=10` 张专辑；优先恢复未完成事务，其余按相对路径 NFC + casefold 排序；整轨分轨后的子轨接回原专辑队列不另算入队。
+- **多专辑并行 subagent（禁止单专辑内拆分）**：多张专辑可先用 `library_guard.py partition --root <abs> --run-id <id>` 划分为互不相交的**整张专辑**工作单元（每张专辑分派给一名独立 worker，绝不把同一专辑内音轨拆给多个 subagent）。单专辑内部使用 `inspect-album` 及批量 `check-tags` / `check-readback` 单进程完成；并发在线请求共用 `source-throttle.py --state-file <shared_throttle_state>` 的 `operation: "reserve"` 原子占位；实际发布前必须由 coordinator 对所有专辑的拟写目标路径汇总运行一次跨专辑 `check-paths`，收尾用 `cleanup-audit.py` / `report-audit.py` 重复 `--input` 合并核验。
 - 连续 **3 张实际执行失败** 后暂停该根目录后续写操作并报告共同错误；成功一张重置计数，跳过/待复核/部分匹配不重置计数。
 - 事务阶段按 `policies.json` 定义执行：`PLANNED → STAGED → VERIFIED → COMMITTED → FINALIZED`。需要改写但目标等于源路径时按冲突处理，须先将已登记源迁至无冲突恢复位置并核验后再预检发布。
 

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from collections import namedtuple
 from datetime import date
 import hashlib
 from io import BytesIO
@@ -10,13 +10,8 @@ import json
 from pathlib import Path
 import re
 import struct
-from typing import BinaryIO
 import unicodedata
 import zlib
-
-import mutagen
-from mutagen import apev2, flac, id3, mp4
-from PIL import Image, ImageOps
 
 
 class RuleError(ValueError):
@@ -25,43 +20,17 @@ class RuleError(ValueError):
         self.issue = {"code": code, "detail": detail}
 
 
-@dataclass(frozen=True)
-class Whitelist:
-    allowed: frozenset[str]
-    common_required: frozenset[str]
-    album_required: frozenset[str]
-    omittable: frozenset[str]
+Whitelist = namedtuple("Whitelist", ("allowed", "common_required", "album_required", "omittable"))
+Vocabulary = namedtuple("Vocabulary", ("phases", "execution", "match", "disposition"))
+StagingPolicy = namedtuple(
+    "StagingPolicy",
+    ("root_temp_suffixes", "root_temp_infixes", "staging_temp_suffixes", "state_staging_dirs", "bypass_dirs"),
+)
+SidecarRule = namedtuple("SidecarRule", ("category", "extensions", "when_online_verified", "when_online_incomplete"))
 
 
-@dataclass(frozen=True)
-class Vocabulary:
-    phases: tuple[str, ...]
-    execution: frozenset[str]
-    match: frozenset[str]
-    disposition: frozenset[str]
-
-
-@dataclass(frozen=True)
-class StagingPolicy:
-    root_temp_suffixes: frozenset[str]
-    root_temp_infixes: frozenset[str]
-    staging_temp_suffixes: frozenset[str]
-    state_staging_dirs: frozenset[str]
-    bypass_dirs: frozenset[str]
-
-
-@dataclass(frozen=True)
-class SidecarRule:
-    category: str
-    extensions: frozenset[str]
-    when_online_verified: str
-    when_online_incomplete: str
-
-
-@dataclass(frozen=True)
-class SidecarPolicy:
-    rules: dict[str, SidecarRule]
-    extension_index: dict[str, SidecarRule]
+class SidecarPolicy(namedtuple("_SidecarPolicy", ("rules", "extension_index"))):
+    __slots__ = ()
 
     def lookup(self, extension: str) -> SidecarRule | None:
         return self.extension_index.get(extension.lower())
@@ -74,48 +43,79 @@ EXTENSION_PATTERN = re.compile(r"\.[a-z0-9]+", re.ASCII)
 STATUS_VALUE_PATTERN = re.compile(r"[A-Z][A-Z_]*", re.ASCII)
 
 
+_POLICY_CACHE: dict[tuple[Path, int, int], dict] = {}
+_DERIVED_POLICY_CACHE: dict[tuple[str, Path, int, int], Any] = {}
+
+
+def _policy_cache_key(path: Path | None) -> tuple[Path, int, int]:
+    target = (path or POLICIES_PATH).resolve()
+    try:
+        st = target.stat()
+    except OSError as error:
+        raise RuleError("INVALID_POLICIES", f"Could not read policies JSON ({target}): {error}") from error
+    return (target, st.st_mtime_ns, st.st_size)
+
+
 def load_policies(path: Path | None = None) -> dict:
-    """Load the single authoritative machine-readable Musagetes policy store."""
-    target = path or POLICIES_PATH
+    """Load the single authoritative machine-readable Musagetes policy store (cached by file stat)."""
+    key = _policy_cache_key(path)
+    cached = _POLICY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    target = key[0]
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise RuleError("INVALID_POLICIES", f"Could not read policies JSON ({target}): {error}") from error
     if not isinstance(data, dict):
         raise RuleError("INVALID_POLICIES", "Policies file must contain a JSON object.")
+    _POLICY_CACHE[key] = data
     return data
+
+
+def _cached_policy_read(kind: str, path: Path | None, builder):
+    target_key = _policy_cache_key(path)
+    cache_key = (kind, *target_key)
+    cached = _DERIVED_POLICY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    value = builder(target_key[0])
+    _DERIVED_POLICY_CACHE[cache_key] = value
+    return value
 
 
 def read_sidecar_policy(path: Path | None = None) -> SidecarPolicy:
     """Read conditional sidecar cleanup rules from policies.json."""
-    raw = load_policies(path).get("sidecar_policy")
-    if not isinstance(raw, dict):
-        raise RuleError("INVALID_SIDECAR_POLICY", "Missing sidecar_policy object in policies.json.")
-    rules_map: dict[str, SidecarRule] = {}
-    ext_index: dict[str, SidecarRule] = {}
-    for category, entry in raw.items():
-        if not isinstance(category, str) or not category.strip() or not isinstance(entry, dict):
-            raise RuleError("INVALID_SIDECAR_POLICY", f"Malformed sidecar policy entry: {category}")
-        raw_exts = entry.get("extensions")
-        if not isinstance(raw_exts, list) or not raw_exts or any(not isinstance(item, str) for item in raw_exts):
-            raise RuleError("INVALID_SIDECAR_POLICY", f"Invalid sidecar extensions for {category}")
-        parts = [item.strip().lower() for item in raw_exts]
-        if any(not EXTENSION_PATTERN.fullmatch(item) for item in parts) or len(parts) != len(set(parts)):
-            raise RuleError("INVALID_SIDECAR_POLICY", f"Invalid or duplicate sidecar extensions for {category}")
-        when_verified = entry.get("when_online_verified")
-        when_incomplete = entry.get("when_online_incomplete")
-        if when_verified not in SIDECAR_ACTIONS or when_incomplete not in SIDECAR_ACTIONS:
-            raise RuleError("INVALID_SIDECAR_POLICY", f"Unsupported sidecar action for {category}")
-        rule = SidecarRule(category, frozenset(parts), when_verified, when_incomplete)
-        for ext in parts:
-            if ext in ext_index:
-                raise RuleError("INVALID_SIDECAR_POLICY", f"Overlapping sidecar extension: {ext}")
-            ext_index[ext] = rule
-        rules_map[category] = rule
-    missing = REQUIRED_SIDECAR_CATEGORIES - set(rules_map)
-    if missing:
-        raise RuleError("INVALID_SIDECAR_POLICY", f"Sidecar policy is missing categories: {', '.join(sorted(missing))}")
-    return SidecarPolicy(rules_map, ext_index)
+    def _build(target: Path) -> SidecarPolicy:
+        raw = load_policies(target).get("sidecar_policy")
+        if not isinstance(raw, dict):
+            raise RuleError("INVALID_SIDECAR_POLICY", "Missing sidecar_policy object in policies.json.")
+        rules_map: dict[str, SidecarRule] = {}
+        ext_index: dict[str, SidecarRule] = {}
+        for category, entry in raw.items():
+            if not isinstance(category, str) or not category.strip() or not isinstance(entry, dict):
+                raise RuleError("INVALID_SIDECAR_POLICY", f"Malformed sidecar policy entry: {category}")
+            raw_exts = entry.get("extensions")
+            if not isinstance(raw_exts, list) or not raw_exts or any(not isinstance(item, str) for item in raw_exts):
+                raise RuleError("INVALID_SIDECAR_POLICY", f"Invalid sidecar extensions for {category}")
+            parts = [item.strip().lower() for item in raw_exts]
+            if any(not EXTENSION_PATTERN.fullmatch(item) for item in parts) or len(parts) != len(set(parts)):
+                raise RuleError("INVALID_SIDECAR_POLICY", f"Invalid or duplicate sidecar extensions for {category}")
+            when_verified = entry.get("when_online_verified")
+            when_incomplete = entry.get("when_online_incomplete")
+            if when_verified not in SIDECAR_ACTIONS or when_incomplete not in SIDECAR_ACTIONS:
+                raise RuleError("INVALID_SIDECAR_POLICY", f"Unsupported sidecar action for {category}")
+            rule = SidecarRule(category, frozenset(parts), when_verified, when_incomplete)
+            for ext in parts:
+                if ext in ext_index:
+                    raise RuleError("INVALID_SIDECAR_POLICY", f"Overlapping sidecar extension: {ext}")
+                ext_index[ext] = rule
+            rules_map[category] = rule
+        missing = REQUIRED_SIDECAR_CATEGORIES - set(rules_map)
+        if missing:
+            raise RuleError("INVALID_SIDECAR_POLICY", f"Sidecar policy is missing categories: {', '.join(sorted(missing))}")
+        return SidecarPolicy(rules_map, ext_index)
+    return _cached_policy_read("sidecar", path, _build)
 
 
 STAGING_KEYS = ("root_temp_suffixes", "root_temp_infixes", "staging_temp_suffixes", "state_staging_dirs", "bypass_dirs")
@@ -123,19 +123,21 @@ STAGING_KEYS = ("root_temp_suffixes", "root_temp_infixes", "staging_temp_suffixe
 
 def read_staging_policy(path: Path | None = None) -> StagingPolicy:
     """Read staging and temporary-residue rules from policies.json."""
-    raw = load_policies(path).get("staging_policy")
-    if not isinstance(raw, dict) or set(raw) != set(STAGING_KEYS):
-        raise RuleError("INVALID_STAGING_POLICY", "Staging policy is missing required rule categories.")
-    buckets: dict[str, frozenset[str]] = {}
-    for key in STAGING_KEYS:
-        items = raw.get(key)
-        if not isinstance(items, list) or not items or any(not isinstance(v, str) or not v.strip() for v in items):
-            raise RuleError("INVALID_STAGING_POLICY", f"Staging policy bucket {key} must be a nonempty string list.")
-        normalized = [unicodedata.normalize("NFC", v.strip()).casefold() for v in items]
-        if len(normalized) != len(set(normalized)):
-            raise RuleError("INVALID_STAGING_POLICY", f"Duplicate staging policy entry in {key}.")
-        buckets[key] = frozenset(normalized)
-    return StagingPolicy(**buckets)
+    def _build(target: Path) -> StagingPolicy:
+        raw = load_policies(target).get("staging_policy")
+        if not isinstance(raw, dict) or set(raw) != set(STAGING_KEYS):
+            raise RuleError("INVALID_STAGING_POLICY", "Staging policy is missing required rule categories.")
+        buckets: dict[str, frozenset[str]] = {}
+        for key in STAGING_KEYS:
+            items = raw.get(key)
+            if not isinstance(items, list) or not items or any(not isinstance(v, str) or not v.strip() for v in items):
+                raise RuleError("INVALID_STAGING_POLICY", f"Staging policy bucket {key} must be a nonempty string list.")
+            normalized = [unicodedata.normalize("NFC", v.strip()).casefold() for v in items]
+            if len(normalized) != len(set(normalized)):
+                raise RuleError("INVALID_STAGING_POLICY", f"Duplicate staging policy entry in {key}.")
+            buckets[key] = frozenset(normalized)
+        return StagingPolicy(**buckets)
+    return _cached_policy_read("staging", path, _build)
 
 
 # Values the helpers branch on. A policy rename must fail loudly, not silently disable a check.
@@ -146,38 +148,40 @@ BRANCHED_ON = {"phases": ("PLANNED", "FINALIZED"),
 
 def read_vocabulary(path: Path | None = None) -> Vocabulary:
     """Read transaction phases and status values from policies.json."""
-    raw = load_policies(path).get("vocabulary")
-    if not isinstance(raw, dict):
-        raise RuleError("INVALID_STATUS_TABLE", "Missing vocabulary object in policies.json.")
-    raw_phases = raw.get("phases")
-    if not isinstance(raw_phases, list) or not raw_phases or any(
-        not isinstance(item, str) or not STATUS_VALUE_PATTERN.fullmatch(item) for item in raw_phases
-    ):
-        raise RuleError("INVALID_STATUS_TABLE", "Policy must declare valid transaction phases.")
-    if len(raw_phases) != len(set(raw_phases)):
-        raise RuleError("INVALID_STATUS_TABLE", "Transaction phases must be unique.")
-    groups: dict[str, set[str]] = {}
-    seen_statuses: set[str] = set()
-    for dimension in ("execution", "match", "disposition"):
-        items = raw.get(dimension)
-        if not isinstance(items, list) or not items:
-            raise RuleError("INVALID_STATUS_TABLE", f"Policy must declare status dimension: {dimension}")
-        parsed: set[str] = set()
-        for value in items:
-            if not isinstance(value, str) or not STATUS_VALUE_PATTERN.fullmatch(value):
-                raise RuleError("INVALID_STATUS_TABLE", f"Invalid status value: {value}")
-            if value in seen_statuses:
-                raise RuleError("INVALID_STATUS_TABLE", f"Duplicate status declaration: {value}")
-            seen_statuses.add(value)
-            parsed.add(value)
-        groups[dimension] = parsed
-    vocabulary = Vocabulary(tuple(raw_phases), frozenset(groups["execution"]),
-                            frozenset(groups["match"]), frozenset(groups["disposition"]))
-    for name, expected in BRANCHED_ON.items():
-        declared = getattr(vocabulary, name)
-        if not declared or not set(expected) <= set(declared):
-            raise RuleError("INVALID_STATUS_TABLE", f"Policy must declare {name}: {', '.join(expected)}")
-    return vocabulary
+    def _build(target: Path) -> Vocabulary:
+        raw = load_policies(target).get("vocabulary")
+        if not isinstance(raw, dict):
+            raise RuleError("INVALID_STATUS_TABLE", "Missing vocabulary object in policies.json.")
+        raw_phases = raw.get("phases")
+        if not isinstance(raw_phases, list) or not raw_phases or any(
+            not isinstance(item, str) or not STATUS_VALUE_PATTERN.fullmatch(item) for item in raw_phases
+        ):
+            raise RuleError("INVALID_STATUS_TABLE", "Policy must declare valid transaction phases.")
+        if len(raw_phases) != len(set(raw_phases)):
+            raise RuleError("INVALID_STATUS_TABLE", "Transaction phases must be unique.")
+        groups: dict[str, set[str]] = {}
+        seen_statuses: set[str] = set()
+        for dimension in ("execution", "match", "disposition"):
+            items = raw.get(dimension)
+            if not isinstance(items, list) or not items:
+                raise RuleError("INVALID_STATUS_TABLE", f"Policy must declare status dimension: {dimension}")
+            parsed: set[str] = set()
+            for value in items:
+                if not isinstance(value, str) or not STATUS_VALUE_PATTERN.fullmatch(value):
+                    raise RuleError("INVALID_STATUS_TABLE", f"Invalid status value: {value}")
+                if value in seen_statuses:
+                    raise RuleError("INVALID_STATUS_TABLE", f"Duplicate status declaration: {value}")
+                seen_statuses.add(value)
+                parsed.add(value)
+            groups[dimension] = parsed
+        vocabulary = Vocabulary(tuple(raw_phases), frozenset(groups["execution"]),
+                                frozenset(groups["match"]), frozenset(groups["disposition"]))
+        for name, expected in BRANCHED_ON.items():
+            declared = getattr(vocabulary, name)
+            if not declared or not set(expected) <= set(declared):
+                raise RuleError("INVALID_STATUS_TABLE", f"Policy must declare {name}: {', '.join(expected)}")
+        return vocabulary
+    return _cached_policy_read("vocabulary", path, _build)
 
 
 def _read_string_set(raw: dict, key: str, code: str) -> frozenset[str]:
@@ -190,37 +194,43 @@ def _read_string_set(raw: dict, key: str, code: str) -> frozenset[str]:
 
 
 def read_whitelist(path: Path | None = None) -> Whitelist:
-    raw = load_policies(path).get("whitelist")
-    if not isinstance(raw, dict):
-        raise RuleError("INVALID_WHITELIST", "Missing whitelist object in policies.json.")
-    common = _read_string_set(raw, "common_required", "INVALID_WHITELIST")
-    album = _read_string_set(raw, "album_required", "INVALID_WHITELIST")
-    optional = _read_string_set(raw, "optional", "INVALID_WHITELIST")
-    raw_omittable = raw.get("omittable", [])
-    if not isinstance(raw_omittable, list) or any(not isinstance(v, str) or not v.strip() for v in raw_omittable):
-        raise RuleError("INVALID_WHITELIST", "omittable must be a list of strings.")
-    omittable = frozenset(raw_omittable)
-    if (common & album) or (common & optional) or (album & optional):
-        raise RuleError("INVALID_WHITELIST", "Duplicate field declaration across whitelist scopes.")
-    if not omittable <= common:
-        raise RuleError("INVALID_WHITELIST", "Omittable fields must belong to common_required.")
-    return Whitelist(common | album | optional, common, album, omittable)
+    def _build(target: Path) -> Whitelist:
+        raw = load_policies(target).get("whitelist")
+        if not isinstance(raw, dict):
+            raise RuleError("INVALID_WHITELIST", "Missing whitelist object in policies.json.")
+        common = _read_string_set(raw, "common_required", "INVALID_WHITELIST")
+        album = _read_string_set(raw, "album_required", "INVALID_WHITELIST")
+        optional = _read_string_set(raw, "optional", "INVALID_WHITELIST")
+        raw_omittable = raw.get("omittable", [])
+        if not isinstance(raw_omittable, list) or any(not isinstance(v, str) or not v.strip() for v in raw_omittable):
+            raise RuleError("INVALID_WHITELIST", "omittable must be a list of strings.")
+        omittable = frozenset(raw_omittable)
+        if (common & album) or (common & optional) or (album & optional):
+            raise RuleError("INVALID_WHITELIST", "Duplicate field declaration across whitelist scopes.")
+        if not omittable <= common:
+            raise RuleError("INVALID_WHITELIST", "Omittable fields must belong to common_required.")
+        return Whitelist(common | album | optional, common, album, omittable)
+    return _cached_policy_read("whitelist", path, _build)
 
 
 def read_allowed_genres(path: Path | None = None) -> frozenset[str]:
-    raw = load_policies(path).get("allowed_genres")
-    if not isinstance(raw, list) or not raw or any(not isinstance(v, str) or not v.strip() for v in raw):
-        raise RuleError("INVALID_GENRE_LIST", "allowed_genres must be a nonempty list of strings.")
-    return frozenset(raw)
+    def _build(target: Path) -> frozenset[str]:
+        raw = load_policies(target).get("allowed_genres")
+        if not isinstance(raw, list) or not raw or any(not isinstance(v, str) or not v.strip() for v in raw):
+            raise RuleError("INVALID_GENRE_LIST", "allowed_genres must be a nonempty list of strings.")
+        return frozenset(raw)
+    return _cached_policy_read("genres", path, _build)
 
 
 def read_report_categories(path: Path | None = None) -> tuple[str, ...]:
-    raw = load_policies(path).get("report_categories")
-    if not isinstance(raw, list) or not raw or any(not isinstance(v, str) or not v.strip() for v in raw):
-        raise RuleError("INVALID_REPORT_CATEGORIES", "report_categories must be a nonempty list of strings.")
-    if len(raw) != len(set(raw)):
-        raise RuleError("INVALID_REPORT_CATEGORIES", "Duplicate report category.")
-    return tuple(raw)
+    def _build(target: Path) -> tuple[str, ...]:
+        raw = load_policies(target).get("report_categories")
+        if not isinstance(raw, list) or not raw or any(not isinstance(v, str) or not v.strip() for v in raw):
+            raise RuleError("INVALID_REPORT_CATEGORIES", "report_categories must be a nonempty list of strings.")
+        if len(raw) != len(set(raw)):
+            raise RuleError("INVALID_REPORT_CATEGORIES", "Duplicate report category.")
+        return tuple(raw)
+    return _cached_policy_read("report_categories", path, _build)
 
 
 # Path rendering reads these as one value each; schema CLI documents the value rules.
@@ -295,17 +305,6 @@ def _credit_pair_issues(tags: dict) -> list[dict]:
     for name, role in sorted(personnel):
         if role in PERFORMANCE_PERSONNEL_ROLES and (name, role) not in performers:
             issues.append({"code": "UNPAIRED_PERFORMANCE_PERSONNEL", "field": "PERSONNEL", "value": f"{name} - {role}"})
-    for key in PERSON_NAME_FIELDS:
-        if _has_usable_values(tags, key):
-            for value in tags[key]:
-                if CJK_INTERNAL_SPACE_PATTERN.search(value):
-                    issues.append({"code": "CJK_NAME_INTERNAL_SPACE", "field": key, "value": value})
-    for key, pattern in (("PERFORMER", PERFORMER_PATTERN), ("PERSONNEL", PERSONNEL_PATTERN)):
-        if _has_usable_values(tags, key):
-            for value in tags[key]:
-                match = pattern.fullmatch(value.strip())
-                if match and CJK_INTERNAL_SPACE_PATTERN.search(match.group(1)):
-                    issues.append({"code": "CJK_NAME_INTERNAL_SPACE", "field": key, "value": value})
     if _has_usable_values(tags, "ARTIST"):
         for artist in tags["ARTIST"]:
             for cv_match in CV_PATTERN.finditer(artist):
@@ -472,18 +471,26 @@ def _validate_crop_box(crop: tuple[int, int, int, int], width: int, height: int)
 
 def decode_image(source: Path | bytes, crop: tuple[int, int, int, int] | None = None) -> dict:
     """Decode raster pixels via Pillow and verify dimensions, optional crop box, and cover aspect ratio."""
+    from PIL import Image, ImageOps
+
     try:
         stream = BytesIO(source) if isinstance(source, bytes) else source.open("rb")
         with stream, Image.open(stream) as raw:
             image_format = raw.format or "UNKNOWN"
-            transposed = ImageOps.exif_transpose(raw)
-            try:
-                transposed.load()
-                src_width, src_height = transposed.size
-                mode = transposed.mode
-            finally:
-                if transposed is not raw:
-                    transposed.close()
+            orientation = raw.getexif().get(274, 1)
+            if orientation == 1:
+                raw.load()
+                src_width, src_height = raw.size
+                mode = raw.mode
+            else:
+                transposed = ImageOps.exif_transpose(raw)
+                try:
+                    transposed.load()
+                    src_width, src_height = transposed.size
+                    mode = transposed.mode
+                finally:
+                    if transposed is not raw:
+                        transposed.close()
     except (Image.DecompressionBombError, OSError, SyntaxError,
             ValueError, EOFError, struct.error, zlib.error) as error:
         raise RuleError("INVALID_IMAGE", f"Cannot decode image: {error}") from error
@@ -639,9 +646,13 @@ def _mp4_codec(info: object) -> tuple[str, bool | None]:
 
 
 def _describe_picture(index: int, data: bytes, pic_type: int, mime: str | None,
-                      description: str, issues: list[dict]) -> dict:
+                      description: str, issues: list[dict],
+                      cover_cache: dict[str, dict] | None = None) -> dict:
+    from mutagen import id3
+
     label = str(id3.PictureType(int(pic_type)))
     type_name = label.removeprefix("PictureType.").lower() if label.startswith("PictureType.") else "other"
+    digest = hashlib.sha256(data).hexdigest()
     entry: dict = {
         "index": index,
         "type": int(pic_type),
@@ -649,45 +660,55 @@ def _describe_picture(index: int, data: bytes, pic_type: int, mime: str | None,
         "mime": mime or None,
         "description": description or "",
         "byte_length": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
+        "sha256": digest,
     }
+    cached = cover_cache.get(digest) if cover_cache is not None else None
+    if cached is not None:
+        if cached["decoded"]:
+            entry.update(cached["fields"])
+        else:
+            entry.update(decoded=False, full_decode_verified=False)
+            issues.append({"code": "INVALID_EMBEDDED_IMAGE", "index": index, "detail": cached["detail"]})
+        return entry
     try:
         decoded = decode_image(data)
-        entry.update(
-            decoded=True,
-            format=decoded["format"],
-            mode=decoded["mode"],
-            width=decoded["width"],
-            height=decoded["height"],
-            ratio=decoded["ratio"],
-            pixels=decoded["pixels"],
-            ratio_ok=decoded["ok"],
-            full_decode_verified=True,
-        )
+        fields = {
+            "decoded": True,
+            "format": decoded["format"],
+            "mode": decoded["mode"],
+            "width": decoded["width"],
+            "height": decoded["height"],
+            "ratio": decoded["ratio"],
+            "pixels": decoded["pixels"],
+            "ratio_ok": decoded["ok"],
+            "full_decode_verified": True,
+        }
+        entry.update(fields)
+        if cover_cache is not None:
+            cover_cache[digest] = {"decoded": True, "fields": fields}
     except RuleError as error:
         entry.update(decoded=False, full_decode_verified=False)
-        issues.append({"code": "INVALID_EMBEDDED_IMAGE", "index": index, "detail": error.issue["detail"]})
+        detail = error.issue["detail"]
+        issues.append({"code": "INVALID_EMBEDDED_IMAGE", "index": index, "detail": detail})
+        if cover_cache is not None:
+            cover_cache[digest] = {"decoded": False, "detail": detail}
     return entry
 
 
-def _text_cue_entry(field: str, text: str) -> dict:
+def _text_cue_entry(field: str, text: str, *, include_text: bool = True) -> dict:
     track_count = len(re.findall(r"(?im)^\s*TRACK\s+\d+\s+AUDIO\b", text))
-    return {
+    entry = {
         "kind": "tag_text",
         "field": field,
         "track_count": track_count,
         "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-        "text": text,
     }
+    if include_text:
+        entry["text"] = text
+    return entry
 
 
-MP4_COVER_MIMES = {
-    mp4.MP4Cover.FORMAT_PNG: "image/png",
-    mp4.MP4Cover.FORMAT_JPEG: "image/jpeg",
-}
-
-
-def _extract_flac_cuesheet(audio: mutagen.FileType, embedded_cue: list[dict]) -> None:
+def _extract_flac_cuesheet(audio: Any, embedded_cue: list[dict]) -> None:
     cuesheet = getattr(audio, "cuesheet", None)
     if cuesheet is None:
         return
@@ -709,13 +730,17 @@ def _extract_flac_cuesheet(audio: mutagen.FileType, embedded_cue: list[dict]) ->
     })
 
 
-def _append_text_cues(field: str, values: list[str], embedded_cue: list[dict]) -> None:
+def _append_text_cues(field: str, values: list[str], embedded_cue: list[dict], *, include_text: bool = True) -> None:
     for text_val in values:
         if text_val.strip():
-            embedded_cue.append(_text_cue_entry(field, text_val))
+            embedded_cue.append(_text_cue_entry(field, text_val, include_text=include_text))
 
 
-def _decode_vorbis_picture(text_val: str, pictures: list[dict], issues: list[dict]) -> None:
+def _decode_vorbis_picture(text_val: str, pictures: list[dict], issues: list[dict],
+                           cover_cache: dict[str, dict] | None = None) -> None:
+    import mutagen
+    from mutagen import flac
+
     try:
         pic = flac.Picture(base64.b64decode(text_val, validate=True))
     except (mutagen.MutagenError, ValueError) as error:
@@ -723,37 +748,43 @@ def _decode_vorbis_picture(text_val: str, pictures: list[dict], issues: list[dic
         pictures.append({"index": idx, "decoded": False, "full_decode_verified": False})
         issues.append({"code": "INVALID_EMBEDDED_IMAGE", "index": idx, "detail": str(error)})
     else:
-        pictures.append(_describe_picture(len(pictures), pic.data, int(pic.type), pic.mime, pic.desc, issues))
+        pictures.append(_describe_picture(len(pictures), pic.data, int(pic.type), pic.mime, pic.desc, issues, cover_cache))
 
 
 def _extract_vorbis_tags(raw_tags, tags: dict[str, list[str]], embedded_cue: list[dict],
-                         pictures: list[dict], issues: list[dict]) -> None:
+                         pictures: list[dict], issues: list[dict],
+                         cover_cache: dict[str, dict] | None = None, *, include_cue_text: bool = True) -> None:
     for raw_key, raw_val in raw_tags:
         norm_key = str(raw_key).upper()
         text_val = str(raw_val)
         if norm_key == "METADATA_BLOCK_PICTURE":
-            _decode_vorbis_picture(text_val, pictures, issues)
+            _decode_vorbis_picture(text_val, pictures, issues, cover_cache)
             continue
         tags.setdefault(norm_key, []).append(text_val)
         if norm_key == "CUESHEET" and text_val.strip():
-            embedded_cue.append(_text_cue_entry(str(raw_key), text_val))
+            embedded_cue.append(_text_cue_entry(str(raw_key), text_val, include_text=include_cue_text))
 
 
-def _extract_id3_text_frame(frame, tags: dict[str, list[str]], embedded_cue: list[dict]) -> None:
+def _extract_id3_text_frame(frame, tags: dict[str, list[str]], embedded_cue: list[dict], *, include_cue_text: bool = True) -> None:
+    from mutagen import id3
+
     values = [str(v) for v in frame.text if str(v) != ""]
     if values:
         tags.setdefault(frame.HashKey, []).extend(values)
     if isinstance(frame, id3.TXXX) and frame.desc.strip().upper() == "CUESHEET":
-        _append_text_cues(frame.HashKey, values, embedded_cue)
+        _append_text_cues(frame.HashKey, values, embedded_cue, include_text=include_cue_text)
 
 
-def _extract_id3_tags(raw_tags: id3.ID3, tags: dict[str, list[str]], embedded_cue: list[dict],
-                      pictures: list[dict], issues: list[dict]) -> None:
+def _extract_id3_tags(raw_tags: Any, tags: dict[str, list[str]], embedded_cue: list[dict],
+                      pictures: list[dict], issues: list[dict],
+                      cover_cache: dict[str, dict] | None = None, *, include_cue_text: bool = True) -> None:
+    from mutagen import id3
+
     for frame in raw_tags.values():
         if isinstance(frame, id3.APIC):
-            pictures.append(_describe_picture(len(pictures), frame.data, int(frame.type), frame.mime, frame.desc, issues))
+            pictures.append(_describe_picture(len(pictures), frame.data, int(frame.type), frame.mime, frame.desc, issues, cover_cache))
         elif hasattr(frame, "text") and isinstance(frame.text, list):
-            _extract_id3_text_frame(frame, tags, embedded_cue)
+            _extract_id3_text_frame(frame, tags, embedded_cue, include_cue_text=include_cue_text)
         elif isinstance(frame, id3.USLT) and frame.text:
             tags.setdefault(frame.HashKey, []).append(str(frame.text))
 
@@ -772,23 +803,31 @@ def _render_mp4_values(values) -> list[str]:
     return [_render_mp4_item(item) for item in values]
 
 
-def _extract_mp4_covers(values, pictures: list[dict], issues: list[dict]) -> None:
+def _extract_mp4_covers(values, pictures: list[dict], issues: list[dict],
+                        cover_cache: dict[str, dict] | None = None) -> None:
+    from mutagen import mp4
+
+    mimes = {
+        mp4.MP4Cover.FORMAT_PNG: "image/png",
+        mp4.MP4Cover.FORMAT_JPEG: "image/jpeg",
+    }
     for cover in values:
-        mime = MP4_COVER_MIMES.get(getattr(cover, "imageformat", None))
-        pictures.append(_describe_picture(len(pictures), bytes(cover), 3, mime, "", issues))
+        mime = mimes.get(getattr(cover, "imageformat", None))
+        pictures.append(_describe_picture(len(pictures), bytes(cover), 3, mime, "", issues, cover_cache))
 
 
-def _extract_mp4_tags(raw_tags: mp4.MP4Tags, tags: dict[str, list[str]], embedded_cue: list[dict],
-                      pictures: list[dict], issues: list[dict]) -> None:
+def _extract_mp4_tags(raw_tags: Any, tags: dict[str, list[str]], embedded_cue: list[dict],
+                      pictures: list[dict], issues: list[dict],
+                      cover_cache: dict[str, dict] | None = None, *, include_cue_text: bool = True) -> None:
     for key, values in raw_tags.items():
         if key == "covr":
-            _extract_mp4_covers(values, pictures, issues)
+            _extract_mp4_covers(values, pictures, issues, cover_cache)
             continue
         rendered = _render_mp4_values(values)
         if rendered:
             tags[str(key)] = rendered
         if str(key).lower().endswith(":cuesheet"):
-            _append_text_cues(str(key), rendered, embedded_cue)
+            _append_text_cues(str(key), rendered, embedded_cue, include_text=include_cue_text)
 
 
 def _ape_picture_type(key_lower: str) -> int:
@@ -799,7 +838,8 @@ def _ape_picture_type(key_lower: str) -> int:
     return 0
 
 
-def _handle_apev2_binary(key_str: str, item, pictures: list[dict], issues: list[dict]) -> None:
+def _handle_apev2_binary(key_str: str, item, pictures: list[dict], issues: list[dict],
+                         cover_cache: dict[str, dict] | None = None) -> None:
     key_lower = key_str.lower()
     if not key_lower.startswith("cover art"):
         return
@@ -808,21 +848,24 @@ def _handle_apev2_binary(key_str: str, item, pictures: list[dict], issues: list[
     payload = img_bytes if sep else raw_bytes
     desc = desc_bytes.decode("utf-8", errors="replace") if sep else ""
     pic_type = _ape_picture_type(key_lower)
-    pictures.append(_describe_picture(len(pictures), payload, pic_type, None, desc, issues))
+    pictures.append(_describe_picture(len(pictures), payload, pic_type, None, desc, issues, cover_cache))
 
 
-def _extract_apev2_tags(raw_tags: apev2.APEv2, tags: dict[str, list[str]], embedded_cue: list[dict],
-                        pictures: list[dict], issues: list[dict]) -> None:
+def _extract_apev2_tags(raw_tags: Any, tags: dict[str, list[str]], embedded_cue: list[dict],
+                        pictures: list[dict], issues: list[dict],
+                        cover_cache: dict[str, dict] | None = None, *, include_cue_text: bool = True) -> None:
+    from mutagen import apev2
+
     for key, item in raw_tags.items():
         key_str = str(key)
         if item.kind == apev2.BINARY:
-            _handle_apev2_binary(key_str, item, pictures, issues)
+            _handle_apev2_binary(key_str, item, pictures, issues, cover_cache)
             continue
         rendered = [str(v) for v in item if str(v) != ""]
         if rendered:
             tags[key_str] = rendered
         if key_str.strip().upper() == "CUESHEET":
-            _append_text_cues(key_str, rendered, embedded_cue)
+            _append_text_cues(key_str, rendered, embedded_cue, include_text=include_cue_text)
 
 
 def _extract_generic_tags(raw_tags, tags: dict[str, list[str]]) -> None:
@@ -833,33 +876,37 @@ def _extract_generic_tags(raw_tags, tags: dict[str, list[str]]) -> None:
             tags[str(key)] = rendered
 
 
-def _extract_metadata(audio: mutagen.FileType, issues: list[dict]) -> tuple[str | None, dict[str, list[str]], list[dict], list[dict]]:
+def _extract_metadata(audio: Any, issues: list[dict],
+                      cover_cache: dict[str, dict] | None = None,
+                      *, include_cue_text: bool = True) -> tuple[str | None, dict[str, list[str]], list[dict], list[dict]]:
+    from mutagen import apev2, id3, mp4
+
     tags: dict[str, list[str]] = {}
     embedded_cue: list[dict] = []
     pictures: list[dict] = []
     _extract_flac_cuesheet(audio, embedded_cue)
     for pic in getattr(audio, "pictures", None) or ():
-        pictures.append(_describe_picture(len(pictures), pic.data, int(pic.type), pic.mime, pic.desc, issues))
+        pictures.append(_describe_picture(len(pictures), pic.data, int(pic.type), pic.mime, pic.desc, issues, cover_cache))
     raw_tags = audio.tags
     if raw_tags is None:
         return None, tags, embedded_cue, pictures
     if hasattr(raw_tags, "vendor"):
-        _extract_vorbis_tags(raw_tags, tags, embedded_cue, pictures, issues)
+        _extract_vorbis_tags(raw_tags, tags, embedded_cue, pictures, issues, cover_cache, include_cue_text=include_cue_text)
         return "vorbis", tags, embedded_cue, pictures
     if isinstance(raw_tags, id3.ID3):
-        _extract_id3_tags(raw_tags, tags, embedded_cue, pictures, issues)
+        _extract_id3_tags(raw_tags, tags, embedded_cue, pictures, issues, cover_cache, include_cue_text=include_cue_text)
         return "id3", tags, embedded_cue, pictures
     if isinstance(raw_tags, mp4.MP4Tags):
-        _extract_mp4_tags(raw_tags, tags, embedded_cue, pictures, issues)
+        _extract_mp4_tags(raw_tags, tags, embedded_cue, pictures, issues, cover_cache, include_cue_text=include_cue_text)
         return "mp4", tags, embedded_cue, pictures
     if isinstance(raw_tags, apev2.APEv2):
-        _extract_apev2_tags(raw_tags, tags, embedded_cue, pictures, issues)
+        _extract_apev2_tags(raw_tags, tags, embedded_cue, pictures, issues, cover_cache, include_cue_text=include_cue_text)
         return "apev2", tags, embedded_cue, pictures
     _extract_generic_tags(raw_tags, tags)
     return type(raw_tags).__name__.lower(), tags, embedded_cue, pictures
 
 
-def _detect_audio_format(audio: mutagen.FileType, stream: BinaryIO) -> tuple[str, str, bool | None, bool]:
+def _detect_audio_format(audio: Any, stream: BinaryIO) -> tuple[str, str, bool | None, bool]:
     kind_name = type(audio).__name__
     if kind_name in {"ID3FileType", "APEv2File", "SMF", "OggTheora"}:
         raise RuleError("UNRECOGNIZED_AUDIO", f"Unsupported or non-audio stream type: {kind_name}")
@@ -912,8 +959,11 @@ def _audio_policy_action(container: str, codec: str, lossless: bool | None, dsd:
     return "review_required"
 
 
-def inspect_audio(path: Path) -> dict:
+def inspect_audio(path: Path, *, cover_cache: dict[str, dict] | None = None,
+                  include_cue_text: bool = True) -> dict:
     """Read-only audio container, codec, stream header, native tags, embedded CUE, and artwork inspection."""
+    import mutagen
+
     try:
         with path.open("rb") as stream:
             audio = mutagen.File(stream)
@@ -926,7 +976,9 @@ def inspect_audio(path: Path) -> dict:
             extension_matches = bool(extension and extension in expected_exts)
             if not extension_matches:
                 issues.append({"code": "CONTAINER_EXTENSION_MISMATCH", "extension": extension, "container": container})
-            tag_format, tags, embedded_cue, pictures = _extract_metadata(audio, issues)
+            tag_format, tags, embedded_cue, pictures = _extract_metadata(
+                audio, issues, cover_cache, include_cue_text=include_cue_text,
+            )
             return {
                 "ok": not issues,
                 "container": container,

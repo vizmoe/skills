@@ -1,13 +1,13 @@
 # Normalize story series in existing files
 
-Use this workflow when Series membership and reading order are in scope, sourcing facts from [bibliography by book type](bibliography.md) without touching Calibre's database, titles, filenames, tags, ISBNs, ratings or body content. Whole-series filename/title unification across all book types is a separate [whole-series naming](naming.md) operation.
+Use this workflow when Series membership and reading order are in scope (including stage 8 of [general book organization](organization.md)), sourcing facts from [bibliography by book type](bibliography.md) without touching Calibre's database, titles, filenames, tags, ISBNs, ratings or body content. Whole-series filename/title unification across all book types is a separate [whole-series naming](naming.md) operation, and multi-book boxset/anthology splitting runs earlier under [local splitting](local-splitting.md).
 
 ## Decide membership and order
 
 | Relationship / case | `decision` values | Rule |
 | --- | --- | --- |
 | Continuing narrative (`story-continuity`) or recurring protagonist + world (`shared-protagonist-world`) | `series: "<actual name>"`, `position: "<Arabic>" \| null` | Strip explicit quantity marketing (`全3册`, `共三冊`, `套装共3册`) while preserving intrinsic wording (`银河三部曲`); unify Chinese series names to `zh-cn` via `metadata zhconvert --to china` ([Chinese metadata normalization](bibliography.md#chinese-metadata-normalization)). When a marketing bundle wraps a real story subseries, assign the subseries's own name and position. |
-| Shared author, imprint, topic, publisher collection, omnibus or multivolume nonfiction | Non-story relation, `series: null`, `position: null` | Clear non-story groupings without splitting the book or altering its title. |
+| Shared author, imprint, topic, publisher collection, retained anthology/omnibus or multivolume nonfiction | Non-story relation, `series: null`, `position: null` | Clear non-story groupings without altering the title. (`metadata series-normalize` itself only edits series metadata and does not split files; during [general book organization](organization.md), multi-book boxsets/omnibuses with verifiable single-volume boundaries must be split first via [local splitting](local-splitting.md) before per-volume series normalization.) |
 | Missing, unverified or invalid position on a valid story series | `position: null`, `positionEvidence` (`null` if absent; required explanation if clearing an invalid old number) | Never use series totals (`Count`), default to `1`, guess from filename sorting, or clear an existing valid position due to lookup failure. |
 
 ## Arabic series positions for all books

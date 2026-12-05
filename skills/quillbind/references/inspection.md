@@ -18,7 +18,7 @@ Full inspection adds:
 - `references`, `resources[].referencedBy`: links from XML URL attributes and CSS URLs/imports, with local resolution or external/unsafe/missing status. No external link is contacted.
 - `diagnostics`, `unsupported`: parsing caveats and operation-specific limitations. For `interactive-content`, use the [scripted-book organization boundary](embedded-metadata.md#scripted-epubs-preserve-content-during-organization) before deciding which requested operations can continue.
 
-Inspection success means the inventory was produced. `validation: not-run` is explicit; an inventory is not an EPUBCheck or platform result. For suspected formatting bugs, locate the referenced chapter and inspect its packaged XHTML through the CLI/core reader or ZIP tools as data. Keep the original unchanged. Only use `validate`/`qa` when their report-writing operation is in scope, and only repair when the user requested it.
+Inspection success means the inventory was produced. `validation: not-run` is explicit; an inventory is not an EPUBCheck or platform result. For suspected formatting bugs, locate the referenced chapter and inspect its packaged XHTML through the CLI/core reader or ZIP tools as data. Keep the original unchanged. In standalone read-only inspection, only use `validate`/`qa` when their report-writing operation is in scope, and only repair when repair or [general book organization](organization.md) is in scope.
 
 Unreadable ZIP/XML inputs fail with a structured error. Extra XML/CSS resources that cannot be interpreted are reported as inspection warnings. The reference graph covers `href`, `src`, `poster`, `data`, CSS `url()` and imports; it is not execution of scripts, website routing, or a network-link checker.
 

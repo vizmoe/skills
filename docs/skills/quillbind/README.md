@@ -15,6 +15,7 @@ npx skills add vizmoe/skills --skill quillbind
 在支持技能调用的代理中指定任务和文件范围，例如在 Codex 中输入：
 
 ```text
+$quillbind 整理 /absolute/path/to/inbox 里的书籍，并尝试修复未通过 EPUBCheck 的文件（完整执行套装/合订本拆卷、格式转换、阅读修复、书目/ISBN/评分/标签/系列/封面/命名整理与校验后原档清理）。
 $quillbind 按 /absolute/library 的当前受控词表审计所选 EPUB/CBZ 的标签，生成文件修改计划。
 $quillbind 统一所选系列书籍的正传、外传、短篇集和番外命名（格式为「系列名 (卷号) 书名」，适用于各类书籍），采用目标版本官方编号；确无官方编号时才按首次出版顺序使用本地 .5 排序。
 $quillbind 从出版社官方资料补充 /absolute/path/to/book.epub 的元数据，尽可能补全 ISBN，保留有效值，直接写入 EPUB。
@@ -30,7 +31,11 @@ $quillbind 参考中日 BookWalker 补充这本轻小说或漫画 EPUB 的元数
 $quillbind 将 /absolute/path/to/volume-01 的漫画扫图制作为 CBZ，使用 JXL 无损压缩和 ComicInfo。
 ```
 
-示例路径需替换为实际路径。支持的操作、输入条件和交付检查从技能入口按任务分支查阅；发布 EPUB 前必须完成其规定的全部检查。执行与校验阶段始终先写入新路径或暂存副本以保护原档；对于元数据维护/原位替换、修复、格式转换（MOBI/AZW3/PDF/繁简转换）、合订本拆卷、双语翻译及漫画打包等产出替代品的工作流，**在全部校验、独立读回和 `scripts/delivery-audit.ts audit` 全部通过（`status: "completed"`）后默认删除被替代的原档或原位备份**（报告保留删前 `source.sha256` 审计链）；Markdown 书稿、只读检查（`inspect`/`audit`/`check-notes`）、Calibre 边车文件（`metadata.db`/`metadata.opf`/`cover.jpg`）、失败/部分完成/阻断任务以及用户明确要求保留的原档始终保留不动（见[原档清理策略](../../../skills/quillbind/references/quality.md#original-cleanup-policy)）。
+示例路径需替换为实际路径。支持的操作、输入条件和交付检查从技能入口按任务分支查阅；发布 EPUB 前必须完成其规定的全部检查。
+
+当用户发出**综合整理请求**（如「整理」「整理书籍」「整理 inbox」，或「整理 inbox 里的书籍并修复未通过 EPUBCheck 的文件」）时，按[综合整理工作流](../../../skills/quillbind/references/organization.md)依次执行全部适用动作：1) 预跑边车快照、锁定受控词表并按格式盘点；2) **筛查所有 `.epub`/`.mobi`/`.azw3` 的实际目录、版权页与正文边界，对确认包含多册独立作品的套装/合订本/全集先行执行 `epub split-plan` + `epub split` 拆卷**（单卷短篇集或分部单行本记为 `single-volume` 不拆，因脚本/DRM/边界不明受阻的套装显式报告 `blocked-unsplittable` 而不静默跳过）；3) 转换剩余 `.mobi`/`.azw3`/`.pdf` 或漫画扫图目录为规范格式；4) 检查并执行阅读修复（EPUBCheck、分页图片排版、`epub link-notes` 裸角标补链与合规脚本保留）；5) 按书类补全书目、ISBN、作者名规范与 `zh-cn` 元数据；6) 清理评分字段；7) 对齐受控标签；8) 规范故事系列与阿拉伯数字卷次（`series-normalize` 仅改系列字段，不替代前置拆卷）；9) 核查并按需采用官方单卷封面（拆卷产出的单册不得沿用套书封面）；10) 统一整系列与单行本命名；11) 完成验证器检查、独立读回与 `scripts/delivery-audit.ts audit`。局部单一请求（如「只改标签」「仅补 ISBN」「只读检查」）仍严格限定在所选范围；整书繁简转换（`--to`）、双语翻译、EPUB 3.3 出版升级、Chromium `--execute-scripts` 弹窗执行、Markdown/网站制书、PDF 原位 OCR 修复以及保留被替代原档均属显式 opt-in 操作，默认不随「整理」触发。
+
+执行与校验阶段始终先写入新路径或暂存副本以保护原档；对于元数据维护/原位替换、修复、格式转换（MOBI/AZW3/PDF/繁简转换）、合订本拆卷、双语翻译及漫画打包等产出替代品的工作流，**在全部校验、独立读回和 `scripts/delivery-audit.ts audit` 全部通过（`status: "completed"`）后默认删除被替代的原档或原位备份**（报告保留删前 `source.sha256` 审计链）；Markdown 书稿、只读检查（`inspect`/`audit`/`check-notes`）、Calibre 边车文件（`metadata.db`/`metadata.opf`/`cover.jpg`）、失败/部分完成/阻断任务以及用户明确要求保留的原档始终保留不动（见[原档清理策略](../../../skills/quillbind/references/quality.md#original-cleanup-policy)）。
 
 [整系列书籍命名](../../../skills/quillbind/references/naming.md)适用于所有类型的系列书籍（不限于轻小说，单行本保留版本书名），采用「系列名 (卷号) 书名」格式（统一主系列名、两位起的阿拉伯编号及可选原文分册名），优先级为官方统一编号、官方独立子系列编号、本地 `.5` 插入编号。同一位置的多册无编号外传统一用 `.5-01`、`.5-02`；本地编号仅用于文件名和排序。命名工具生成带证据的方案，实际文件操作仍须核对源文件哈希、冲突及元数据验证。所有类型书籍的系列卷次元数据都使用阿拉伯数字，书名原文中的罗马数字等字符保持原样。
 

@@ -15,6 +15,8 @@ import sys
 import time
 from urllib.parse import urlsplit
 
+sys.dont_write_bytecode = True
+
 
 def number(value, name, *, positive=False):
     if (isinstance(value, bool) or not isinstance(value, (int, float))

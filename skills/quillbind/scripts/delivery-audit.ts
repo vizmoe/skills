@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { digestFile, object, readInput } from "./tag-vocabulary.ts";
@@ -236,12 +237,28 @@ async function auditItemFileChain(
       issues.push({ code: "INVALID_FILE_REF", item: label, role: "source" });
     }
     if (!inPlace) {
-      if (await lstatIfExists(path.resolve(sourcePath))) {
+      const resolvedSource = path.resolve(sourcePath);
+      if (await lstatIfExists(resolvedSource)) {
         issues.push({
           code: "ORIGINAL_NOT_DELETED",
           item: label,
           path: sourcePath,
         });
+      }
+      const sourceDir = path.dirname(resolvedSource);
+      const lockPrefix = `${path.basename(resolvedSource)}.`;
+      const siblings = await fs.readdir(sourceDir).catch(() => []);
+      for (const entry of siblings) {
+        if (
+          entry.startsWith(lockPrefix) &&
+          entry.endsWith(".conversion.lock.json")
+        ) {
+          issues.push({
+            code: "ORPHANED_CONVERSION_LOCK",
+            item: label,
+            path: path.join(sourceDir, entry),
+          });
+        }
       }
     } else if (backupObj && typeof backupObj.path === "string") {
       if (await lstatIfExists(path.resolve(backupObj.path))) {
@@ -419,7 +436,11 @@ function formatDeliveryMarkdown(
     const id = typeof item.id === "string" ? item.id : `item-${idx + 1}`;
     const format = typeof item.format === "string" ? item.format : "—";
     const isbn =
-      typeof item.isbnDisposition === "string" ? item.isbnDisposition : "—";
+      object(item.isbn) && typeof item.isbn.disposition === "string"
+        ? item.isbn.disposition
+        : typeof item.isbnDisposition === "string"
+          ? item.isbnDisposition
+          : "—";
     const anthology =
       object(item.anthologyScreening) &&
       typeof item.anthologyScreening.disposition === "string"

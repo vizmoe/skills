@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -124,6 +125,37 @@ class MechanicalTagChecksTests(unittest.TestCase):
         vocaloid_ok = rules.check_tags(base_album_tags() | {"GENRE": ["J-Pop", "Vocaloid"]})
         self.assertTrue(vocaloid_ok["ok"], vocaloid_ok)
 
+    def test_cjk_name_internal_space_caught_and_allowed_forms_pass(self):
+        for field, bad_val in (
+            ("ARTIST", ["麻枝 准"]),
+            ("ALBUMARTIST", ["麻枝\u3000准"]),
+            ("COMPOSER", ["澤野\u00a0弘之"]),
+            ("ARTIST", ["月見ヤチヨ (CV: 早見 沙織)"]),
+        ):
+            with self.subTest(field=field, bad_val=bad_val):
+                res = rules.check_tags(base_album_tags() | {field: bad_val})
+                self.assertIn("CJK_NAME_INTERNAL_SPACE", {i["code"] for i in res["issues"]})
+
+        bad_credit = rules.check_tags(base_album_tags() | {
+            "PERFORMER": ["早見 沙織 (vocals)"],
+            "PERSONNEL": ["早見 沙織 - Vocals"],
+        })
+        cjk_fields = {i["field"] for i in bad_credit["issues"] if i["code"] == "CJK_NAME_INTERNAL_SPACE"}
+        self.assertEqual(cjk_fields, {"PERFORMER", "PERSONNEL"})
+
+        for good_tags in (
+            base_album_tags() | {"ARTIST": ["麻枝准", "熊木杏里"], "ALBUMARTIST": ["麻枝准"]},
+            base_album_tags() | {"ARTIST": ["John Williams"], "ALBUMARTIST": ["Simon & Garfunkel"]},
+            base_album_tags() | {"ARTIST": ["NHK 交響楽団"]},
+            base_album_tags() | {
+                "ARTIST": ["月見ヤチヨ (CV: 早見沙織)"],
+                "PERFORMER": ["早見沙織 (vocals)"],
+                "PERSONNEL": ["早見沙織 - Vocals"],
+            },
+        ):
+            res = rules.check_tags(good_tags)
+            self.assertTrue(res["ok"], res)
+
     def test_inspect_audio_emits_policy_action(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -206,6 +238,59 @@ class GuardNewSubcommandsTests(unittest.TestCase):
         self.assertIn("READBACK_UNEXPECTED_TAG", codes)
         self.assertIn("READBACK_MISSING_COVER", codes)
 
+    def test_render_paths_rejects_video_bonus_counted_in_disctotal(self):
+        cd1 = self.root / "Album_OST/CD1/01.flac"
+        cd2 = self.root / "Album_OST/CD2/01.flac"
+        dvd = self.root / "Album_OST/DVD_Bonus/VIDEO_TS/VTS_01_1.VOB"
+        cd1.parent.mkdir(parents=True)
+        cd2.parent.mkdir(parents=True)
+        dvd.parent.mkdir(parents=True)
+        cd1.write_bytes(b"cd1")
+        cd2.write_bytes(b"cd2")
+        dvd.write_bytes(b"vob")
+        sha1 = hashlib.sha256(b"cd1").hexdigest()
+        sha2 = hashlib.sha256(b"cd2").hexdigest()
+
+        def make_req(disc_total: str) -> dict:
+            return {
+                "tracks": [
+                    {
+                        "source": "Album_OST/CD1/01.flac",
+                        "source_sha256": sha1,
+                        "kind": "album",
+                        "extension": ".flac",
+                        "operation": "create",
+                        "tags": base_album_tags() | {"DISCNUMBER": ["1"], "DISCTOTAL": [disc_total]},
+                    },
+                    {
+                        "source": "Album_OST/CD2/01.flac",
+                        "source_sha256": sha2,
+                        "kind": "album",
+                        "extension": ".flac",
+                        "operation": "create",
+                        "tags": base_album_tags() | {"DISCNUMBER": ["2"], "DISCTOTAL": [disc_total]},
+                    },
+                ]
+            }
+
+        with self.assertRaises(guard.GuardError) as ctx:
+            guard.render_paths(self.root, make_req("3"))
+        self.assertEqual(ctx.exception.issue["code"], "VIDEO_BONUS_COUNTED_IN_DISCTOTAL")
+
+        fixed = guard.render_paths(self.root, make_req("2"))
+        self.assertEqual(
+            [e["target"] for e in fixed["entries"]],
+            [
+                "[麻枝准][作品][2024]/0101 - 雨 - 麻枝准.flac",
+                "[麻枝准][作品][2024]/0201 - 雨 - 麻枝准.flac",
+            ],
+        )
+
+        # Without VIDEO_TS/BDMV, missing disc 3 (DISCTOTAL=3) must not false-positive.
+        shutil.rmtree(self.root / "Album_OST/DVD_Bonus")
+        no_dvd = guard.render_paths(self.root, make_req("3"))
+        self.assertEqual(len(no_dvd["entries"]), 2)
+
 
 class CliSchemaAndParityTests(unittest.TestCase):
     def test_all_scripts_support_schema_and_dual_source_enforcement(self):
@@ -246,6 +331,29 @@ class CliSchemaAndParityTests(unittest.TestCase):
         payload = json.loads(res_missing.stdout)
         self.assertFalse(payload["coverage_complete"])
         self.assertEqual(payload["missing_sources"], ["apple"])
+
+    def test_guard_schema_matches_validators_and_suppresses_pycache(self):
+        cp = guard.guard_schema("check-paths")["schema"]["input_schema"]
+        self.assertEqual(cp["schema_version"], 1)
+        self.assertEqual(cp["entries"][0]["operation"], "create|keep")
+        rp = guard.guard_schema("render-paths")["schema"]["input_schema"]
+        self.assertEqual(rp["tracks"][0]["operation"], "create|keep")
+        cs = guard.guard_schema("check-sidecars")["schema"]["input_schema"]
+        self.assertEqual(cs["schema_version"], 1)
+        self.assertEqual(set(cs["cover_source"].split("|")), set(guard.COVER_SOURCES))
+        self.assertIn("sha256", cs["entries"][0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts_copy = Path(tmp) / "scripts"
+            shutil.copytree(SCRIPTS, scripts_copy, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            for cmd in (
+                [sys.executable, str(scripts_copy / "library_guard.py"), "schema"],
+                [sys.executable, str(scripts_copy / "report-audit.py"), "--schema"],
+                [sys.executable, str(scripts_copy / "cleanup-audit.py"), "--schema"],
+            ):
+                res = subprocess.run(cmd, text=True, capture_output=True, check=True)
+                self.assertTrue(json.loads(res.stdout))
+            self.assertEqual(list(scripts_copy.rglob("__pycache__")), [])
 
     def test_documented_library_guard_subcommands_exist_in_cli(self):
         subparsers = next(a for a in guard._build_parser()._actions if isinstance(a.choices, dict))

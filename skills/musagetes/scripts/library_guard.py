@@ -23,11 +23,13 @@ import tarfile
 import unicodedata
 import zipfile
 
+sys.dont_write_bytecode = True
+
 import yaml
 
 from music_rules import (RuleError, check_tags, inspect_audio, inspect_cover, load_policies,
-                         read_sidecar_policy, read_staging_policy, read_vocabulary, read_whitelist,
-                         render_path, sanitize_component)
+                         positive_number, read_sidecar_policy, read_staging_policy, read_vocabulary,
+                         read_whitelist, render_path, sanitize_component)
 
 
 class GuardError(ValueError):
@@ -221,7 +223,7 @@ def validate_target_name(root: Path, value: str) -> tuple[str, ...]:
         except RuleError:
             normalized = None
         if normalized != component:
-            raise GuardError("INVALID_TARGET_NAME", value, "Apply paths.md display and filename rules first.")
+            raise GuardError("INVALID_TARGET_NAME", value, "Apply canonical display and filename rules first.")
         if len(os.fsencode(component)) > fs_limit(root, "PC_NAME_MAX", 255):
             raise GuardError("NAME_TOO_LONG", value, "A target component is too long; do not truncate it.")
     if len(os.fsencode(str(root.joinpath(*components)))) >= fs_limit(root, "PC_PATH_MAX", 4096):
@@ -766,6 +768,83 @@ def staging_audit(root: Path, state_dirs: list[str] | None = None) -> dict:
     }
 
 
+DISC_SUBDIR_RE = re.compile(r"^(?:cd|disc|disk)\s*\d+$", re.IGNORECASE)
+
+
+def _album_source_dir(root: Path, source_rel: str) -> Path | None:
+    try:
+        candidate = (root.joinpath(*parts(source_rel))).parent
+    except GuardError:
+        return None
+    if candidate == root or not candidate.is_dir():
+        return None
+    if DISC_SUBDIR_RE.fullmatch(candidate.name) and candidate.parent != root:
+        return candidate.parent
+    return candidate
+
+
+def _scan_album_disc_layout(album_dir: Path, root: Path, state_dirs: list[str] | None) -> tuple[int, int]:
+    """Count distinct audio-disc directories and excluded VIDEO_TS/BDMV bonus directories under an album dir."""
+    audio_dirs: set[Path] = set()
+    video_dirs: set[Path] = set()
+    queue: list[tuple[Path, int]] = [(album_dir, 0)]
+    while queue:
+        current, depth = queue.pop()
+        if depth > 2:
+            continue
+        try:
+            if not stat.S_ISDIR(current.lstat().st_mode):
+                continue
+            entries = sorted(os.scandir(current), key=lambda e: e.name)
+        except OSError:
+            continue
+        has_audio = False
+        for entry in entries:
+            child = current / entry.name
+            rel = child.relative_to(root).as_posix()
+            if is_protected(rel, state_dirs):
+                continue
+            try:
+                mode = child.lstat().st_mode
+            except OSError:
+                continue
+            if stat.S_ISLNK(mode):
+                continue
+            if stat.S_ISDIR(mode):
+                if entry.name.lower() in ("video_ts", "bdmv"):
+                    video_dirs.add(child)
+                elif depth < 2:
+                    queue.append((child, depth + 1))
+            elif stat.S_ISREG(mode) and child.suffix.lower() in AUDIO_EXTS:
+                has_audio = True
+        if has_audio:
+            audio_dirs.add(current)
+    return len(audio_dirs), len(video_dirs)
+
+
+def _check_video_bonus_disctotal(root: Path, tracks: list[dict], state_dirs: list[str] | None) -> None:
+    layout_cache: dict[Path, tuple[int, int]] = {}
+    for track in tracks:
+        if track.get("kind") != "album":
+            continue
+        album_dir = _album_source_dir(root, track["source"])
+        if album_dir is None:
+            continue
+        if album_dir not in layout_cache:
+            layout_cache[album_dir] = _scan_album_disc_layout(album_dir, root, state_dirs)
+        audio_disc_count, video_bonus_count = layout_cache[album_dir]
+        if video_bonus_count <= 0 or audio_disc_count <= 0:
+            continue
+        disc_total = positive_number(track["tags"], "DISCTOTAL")
+        if audio_disc_count < disc_total <= audio_disc_count + video_bonus_count:
+            raise GuardError(
+                "VIDEO_BONUS_COUNTED_IN_DISCTOTAL",
+                track["source"],
+                f"DISCTOTAL={disc_total} appears to include {video_bonus_count} excluded VIDEO_TS/BDMV bonus disc(s) "
+                f"alongside {audio_disc_count} audio disc(s); exclude video discs and renumber audio discs continuously.",
+            )
+
+
 def render_paths(root: Path, request: dict, state_dirs: list[str] | None = None) -> dict:
     if not isinstance(request, dict) or set(request) != {"tracks"} or not isinstance(request["tracks"], list) or not request["tracks"]:
         raise GuardError("INVALID_RENDER_INPUT", "", "Expected a nonempty tracks list.")
@@ -780,6 +859,7 @@ def render_paths(root: Path, request: dict, state_dirs: list[str] | None = None)
         reject_state_path(target, state_dirs)
         validate_target_name(root, target)
         entries.append({"source": track["source"], "source_sha256": track["source_sha256"], "target": target, "operation": track["operation"]})
+    _check_video_bonus_disctotal(root, request["tracks"], state_dirs)
     result = {"schema_version": 1, "entries": entries}
     validate_plan_shape(result)
     return result
@@ -1100,11 +1180,16 @@ GUARD_SCHEMAS: dict[str, dict] = {
     "inventory": {"flags": ["--root <abs-dir>", "[--hash]", "[--include-state]", "[--state-dir <rel>]"]},
     "check-paths": {
         "flags": ["--root <abs-dir>", "--plan <file.json>", "[--state-dir <rel>]"],
-        "input_schema": {"entries": [{"source": "rel/source", "source_sha256": "<64-hex>", "target": "rel/target", "operation": "create|move|replace"}]},
+        "input_schema": {
+            "schema_version": 1,
+            "entries": [{"source": "rel/source", "source_sha256": "<64-hex>", "target": "rel/target", "operation": "create|keep"}],
+        },
+        "notes": "Use operation='create' for rendered canonical targets (including 0101/0201 multi-disc prefixes); 'keep' requires target == source.",
     },
     "render-paths": {
         "flags": ["--root <abs-dir>", "--input <file.json>", "[--state-dir <rel>]"],
-        "input_schema": {"tracks": [{"source": "rel/source", "source_sha256": "<64-hex>", "kind": "album|singleton", "tags": {"TITLE": ["..."]}, "extension": ".flac", "operation": "create|move|replace", "omissions": {}}]},
+        "input_schema": {"tracks": [{"source": "rel/source", "source_sha256": "<64-hex>", "kind": "album|singleton", "tags": {"TITLE": ["..."]}, "extension": ".flac", "operation": "create|keep", "omissions": {}}]},
+        "notes": "Emits canonical album/singleton targets (0101/0201 when DISCTOTAL > 1) and rejects VIDEO_TS/BDMV discs counted in DISCTOTAL.",
     },
     "check-tags": {
         "flags": ["--input <file.json>"],
@@ -1112,7 +1197,14 @@ GUARD_SCHEMAS: dict[str, dict] = {
     },
     "check-sidecars": {
         "flags": ["--root <abs-dir>", "--input <file.json|->", "[--state-dir <rel>]"],
-        "input_schema": {"album_id": "id", "online_metadata_verified": True, "online_cover_verified": True, "cover_source": "online|local|none", "entries": [{"path": "rel/sidecar", "action": "clean|preserve"}]},
+        "input_schema": {
+            "schema_version": 1,
+            "album_id": "id",
+            "online_metadata_verified": True,
+            "online_cover_verified": True,
+            "cover_source": "online|embedded|local_scan_front|local_scan_crop|missing",
+            "entries": [{"path": "rel/sidecar", "sha256": "<64-hex>", "action": "clean|preserve"}],
+        },
     },
     "check-cue": {"flags": ["--root <abs-dir>", "--cue <rel/sheet.cue>", "[--state-dir <rel>]"]},
     "check-archive": {"flags": ["--root <abs-dir>", "--archive <rel/archive.zip|tar>"]} ,

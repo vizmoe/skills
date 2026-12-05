@@ -297,6 +297,89 @@ describe("typed skill rules and vocabulary constants", () => {
     ]);
     expect(tagPayload.books[0]?.unresolved).toEqual([]);
   });
+
+  it("rejects bare Chinese dc:language without Hans/Hant script, flags orphaned conversion locks, and renders item.isbn.disposition in Markdown", async () => {
+    const tmp = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-ablation-hardening-"),
+    );
+    tempDirs.push(tmp);
+    const deletedSrc = path.join(tmp, "trad_ln.epub");
+    const orphanedLock = path.join(
+      tmp,
+      "trad_ln.epub.china.conversion.lock.json",
+    );
+    const finalOut = path.join(tmp, "狼与香辛料 (01).epub");
+    await fs.writeFile(
+      orphanedLock,
+      JSON.stringify({ kind: "quillbind-zhconvert-lock" }),
+    );
+    await fs.writeFile(finalOut, "final-epub-bytes");
+    const srcSha = sha256("deleted-source-bytes");
+    const finalSha = sha256("final-epub-bytes");
+
+    const badReport = path.join(tmp, "bad-lang-and-orphan.json");
+    await fs.writeFile(
+      badReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            id: "ln-1",
+            format: "epub",
+            language: "zh-CN",
+            isbn: { disposition: "retained", value: "9789861745121" },
+            source: { path: deletedSrc, sha256: srcSha },
+            final: { path: finalOut, sha256: finalSha },
+            originalDisposition: "deleted-after-verification",
+          },
+        ],
+      }),
+    );
+    const badRes = await runDeliveryCli(["audit", "--input", badReport]);
+    expect(badRes.rc).toBe(1);
+    const badCodes = new Set(
+      (badRes.payload.issues as Array<{ code: string }>).map((i) => i.code),
+    );
+    expect(badCodes.has("CHINESE_LANGUAGE_SCRIPT_MISSING")).toBe(true);
+    expect(badCodes.has("ORPHANED_CONVERSION_LOCK")).toBe(true);
+
+    // Removing the orphaned lock and using explicit zh-Hans-CN passes cleanly and renders ISBN disposition in Markdown.
+    await fs.rm(orphanedLock);
+    const goodReport = path.join(tmp, "good-lang-clean.json");
+    const reportMd = path.join(tmp, "audit.md");
+    await fs.writeFile(
+      goodReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            id: "ln-1",
+            format: "epub",
+            language: "zh-Hans-CN",
+            isbn: { disposition: "retained", value: "9789861745121" },
+            source: { path: deletedSrc, sha256: srcSha },
+            final: { path: finalOut, sha256: finalSha },
+            originalDisposition: "deleted-after-verification",
+          },
+        ],
+      }),
+    );
+    const goodRes = await runDeliveryCli([
+      "audit",
+      "--input",
+      goodReport,
+      "--report-md",
+      reportMd,
+    ]);
+    expect(goodRes.rc, JSON.stringify(goodRes.payload)).toBe(0);
+    expect(goodRes.payload.ok).toBe(true);
+    const md = await fs.readFile(reportMd, "utf8");
+    expect(md).toContain(
+      "| `ln-1` | epub | — | retained | deleted-after-verification |",
+    );
+  });
 });
 
 describe("delivery audit helper", () => {

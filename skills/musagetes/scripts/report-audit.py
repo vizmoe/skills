@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import sys
 
+sys.dont_write_bytecode = True
+
 from library_guard import (GuardError, collision_key, fingerprint, parts, root_path,
                            source_path, unique_object)
 from music_rules import read_report_categories, read_vocabulary

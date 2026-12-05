@@ -27,6 +27,10 @@ function isZhCnTag(value: string): boolean {
   return /^(?:zh-cn|zh-hans|zh-hans-cn)$/iu.test(value.trim());
 }
 
+function hasExplicitChineseScript(value: string): boolean {
+  return /^zh-(?:hans|hant)(?:-|$)/iu.test(value.trim());
+}
+
 function hasValidAttemptedSources(isbn: Record<string, unknown>): boolean {
   return (
     strings(isbn.attemptedSources) &&
@@ -391,6 +395,13 @@ export async function auditItemAuthorAndZhCnPolicy(
   const isChineseWork = /^zh(?:-|$)/iu.test(bookLang);
 
   if (isChineseWork) {
+    if (!hasExplicitChineseScript(bookLang)) {
+      issues.push({
+        code: "CHINESE_LANGUAGE_SCRIPT_MISSING",
+        item: label,
+        language: bookLang,
+      });
+    }
     if (typeof item.titleScript === "string" && !isZhCnTag(item.titleScript)) {
       issues.push({
         code: "CHINESE_METADATA_NOT_ZH_CN",

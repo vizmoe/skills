@@ -233,6 +233,8 @@ APPLE_SUFFIX_PATTERN = re.compile(r"\s+-\s+(?:Single|EP)$")
 PERFORMER_PATTERN = re.compile(r"^(.+?)\s*\(([^()]+)\)$")
 PERSONNEL_PATTERN = re.compile(r"^(.+?)\s+-\s+(.+)$")
 CV_PATTERN = re.compile(r"\(CV:\s*([^()]+?)\)")
+CJK_INTERNAL_SPACE_PATTERN = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff][\s\u3000\u00a0]+[\u4e00-\u9fff\u3040-\u30ff]")
+PERSON_NAME_FIELDS = ("ARTIST", "ALBUMARTIST", "COMPOSER", "LYRICIST", "ARRANGER", "CONDUCTOR")
 PERFORMANCE_PERSONNEL_ROLES = frozenset({"vocals", "featured artist", "voice synthesizer", "orchestra"})
 
 
@@ -293,6 +295,17 @@ def _credit_pair_issues(tags: dict) -> list[dict]:
     for name, role in sorted(personnel):
         if role in PERFORMANCE_PERSONNEL_ROLES and (name, role) not in performers:
             issues.append({"code": "UNPAIRED_PERFORMANCE_PERSONNEL", "field": "PERSONNEL", "value": f"{name} - {role}"})
+    for key in PERSON_NAME_FIELDS:
+        if _has_usable_values(tags, key):
+            for value in tags[key]:
+                if CJK_INTERNAL_SPACE_PATTERN.search(value):
+                    issues.append({"code": "CJK_NAME_INTERNAL_SPACE", "field": key, "value": value})
+    for key, pattern in (("PERFORMER", PERFORMER_PATTERN), ("PERSONNEL", PERSONNEL_PATTERN)):
+        if _has_usable_values(tags, key):
+            for value in tags[key]:
+                match = pattern.fullmatch(value.strip())
+                if match and CJK_INTERNAL_SPACE_PATTERN.search(match.group(1)):
+                    issues.append({"code": "CJK_NAME_INTERNAL_SPACE", "field": key, "value": value})
     if _has_usable_values(tags, "ARTIST"):
         for artist in tags["ARTIST"]:
             for cv_match in CV_PATTERN.finditer(artist):
@@ -313,6 +326,17 @@ def value_issues(tags: dict, allowed_genres: frozenset[str] | None = None) -> li
             issues.append({"code": "INVALID_DATE", "field": key})
     for pair in NUMBER_PAIRS:
         issues.extend(_number_pair_issues(tags, pair))
+    for key in PERSON_NAME_FIELDS:
+        if _has_usable_values(tags, key):
+            for value in tags[key]:
+                if CJK_INTERNAL_SPACE_PATTERN.search(value):
+                    issues.append({"code": "CJK_NAME_INTERNAL_SPACE", "field": key, "value": value})
+    for key, pattern in (("PERFORMER", PERFORMER_PATTERN), ("PERSONNEL", PERSONNEL_PATTERN)):
+        if _has_usable_values(tags, key):
+            for value in tags[key]:
+                match = pattern.fullmatch(value.strip())
+                if match and CJK_INTERNAL_SPACE_PATTERN.search(match.group(1)):
+                    issues.append({"code": "CJK_NAME_INTERNAL_SPACE", "field": key, "value": value})
     if _has_usable_values(tags, "ARTIST"):
         for value in tags["ARTIST"]:
             if FEATURING_PATTERN.search(value):

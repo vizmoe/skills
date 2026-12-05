@@ -226,7 +226,7 @@ describe("edition-aware whole-series naming helper", () => {
   it("matches the documented naming-example.json contract", async () => {
     const example = JSON.parse(
       await fs.readFile(
-        path.join(SKILL_DIR, "references/naming-example.json"),
+        new URL("./fixtures/naming-example.json", import.meta.url),
         "utf8",
       ),
     );

@@ -7,6 +7,8 @@ import re
 import runpy
 import sys
 
+sys.dont_write_bytecode = True
+
 
 def recording_fields(path=None):
     target = path or Path(__file__).resolve().with_name('policies.json')

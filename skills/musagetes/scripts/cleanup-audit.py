@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import sys
 
+sys.dont_write_bytecode = True
+
 from library_guard import (collision_key, fingerprint, is_protected,
                            parts, root_path, source_path, unique_object)
 

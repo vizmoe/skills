@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { digest, object, readInput } from "./tag-vocabulary.ts";
+import { digestFile, object, readInput } from "./tag-vocabulary.ts";
 import {
   readNamingRules,
   type NamingRules,
@@ -67,13 +67,12 @@ async function inspectSidecar(
       mtimeMs: Math.trunc(stat.mtimeMs),
     };
   }
-  const bytes = await fs.readFile(filePath);
   return {
     exists: true,
     type: "file",
     size: stat.size,
     mtimeMs: Math.trunc(stat.mtimeMs),
-    sha256: digest(bytes),
+    sha256: await digestFile(filePath),
   };
 }
 
@@ -258,7 +257,7 @@ async function inspectNamingBookDisk(
     };
   }
   const issues: AuditIssue[] = [];
-  const actualSha = digest(await fs.readFile(sourceResolved));
+  const actualSha = await digestFile(sourceResolved);
   if (actualSha !== book.source.sha256) {
     issues.push({
       code: "SOURCE_HASH_MISMATCH",

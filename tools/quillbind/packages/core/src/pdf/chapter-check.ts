@@ -18,7 +18,7 @@ import {
   type PdfSpec,
   type PdfTableCell,
 } from "../pdf-model.js";
-import { readingQa, type ReadingIssue } from "../reading-qa.js";
+import { runInspectedQa } from "../qa.js";
 import { loadPresetStyles, type BookTheme } from "../styles.js";
 import { validateInternal } from "../validate.js";
 import { relative } from "../xhtml.js";
@@ -170,7 +170,7 @@ export interface PdfChapterCheckReport {
     status: string;
     browser?: string;
     cases: number;
-    issues: ReadingIssue[];
+    issues: { resource: string; code: string; message: string }[];
     reason?: string;
   };
 }
@@ -466,18 +466,34 @@ export async function checkPdfChapter(
         ? path.resolve(options.reports)
         : await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-chapter-qa-"));
       try {
-        const rq = await readingQa(
+        const qaReport = await runInspectedQa(
+          path.join(qaDir, "chapter-check.epub"),
           inspectBytes(epubBytes, true),
-          qaDir,
-          options.signal,
+          {
+            coverage: "stratified",
+            screenshots: "failures-only",
+            preserveSourceStyles: true,
+            reports: qaDir,
+            signal: options.signal,
+          },
         );
+        const issues = qaReport.diagnostics
+          .filter((d) => d.severity === "error")
+          .map((d) => ({
+            resource: d.source ?? "chapter",
+            code: d.code,
+            message: d.message,
+          }));
         qaResult = {
-          status: rq.status,
-          browser: rq.browser,
-          cases: rq.cases.length,
-          issues: rq.issues,
+          status: qaReport.status,
+          browser:
+            typeof qaReport.environment.browser === "string"
+              ? qaReport.environment.browser
+              : undefined,
+          cases: qaReport.cases.length,
+          issues,
         };
-        for (const issue of rq.issues) {
+        for (const issue of issues) {
           diagnostics.push({
             code: "PDF_CHAPTER_QA_FINDING",
             severity: "error",

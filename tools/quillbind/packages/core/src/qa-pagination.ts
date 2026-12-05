@@ -37,16 +37,20 @@ async function measurePaginationPass(
     viewport,
     style,
     explicitColumnWidth,
+    preserveSourceStyles = false,
+    navigate = true,
   }: {
     name: string;
     origin: string;
     viewport: { width: number; height: number };
     style: string;
     explicitColumnWidth?: number;
+    preserveSourceStyles?: boolean;
+    navigate?: boolean;
   },
 ) {
   await page.setViewportSize(viewport);
-  await page.goto(`${origin}/${name}`);
+  if (navigate) await page.goto(`${origin}/${name}`);
   const isVertical = await page.evaluate(() => {
     const htmlMode = getComputedStyle(document.documentElement).writingMode;
     const bodyMode = getComputedStyle(document.body).writingMode;
@@ -58,11 +62,30 @@ async function measurePaginationPass(
       )
     );
   });
-  if (!isVertical) await page.addStyleTag({ content: style });
-  await ready(page);
+  await page.evaluate(
+    ({ css, apply }) => {
+      let el = document.getElementById("__quillbind_qa_pagination");
+      if (!apply) {
+        el?.remove();
+        return;
+      }
+      if (!el) {
+        el = document.createElement("style");
+        el.id = "__quillbind_qa_pagination";
+        (document.head ?? document.documentElement).appendChild(el);
+      }
+      el.textContent = css;
+      window.scrollTo(0, 0);
+    },
+    { css: style, apply: !isVertical },
+  );
+  await ready(
+    page,
+    navigate ? undefined : { settledFrames: 1, skipMediaDecode: true },
+  );
   const paginatedText = await page.locator("body").textContent();
   const metrics = await page.evaluate(
-    ({ vertical, forcedColWidth }) => {
+    ({ vertical, forcedColWidth, allowSourceHidden }) => {
       const walker = document.createTreeWalker(
         document.body,
         NodeFilter.SHOW_TEXT,
@@ -79,6 +102,21 @@ async function measurePaginationPass(
           )
         )
           continue;
+        let intentionallyHidden = false;
+        for (
+          let cur = node.parentElement;
+          cur && cur !== document.body;
+          cur = cur.parentElement
+        ) {
+          if (
+            cur.hasAttribute("hidden") ||
+            (allowSourceHidden && getComputedStyle(cur).display === "none")
+          ) {
+            intentionallyHidden = true;
+            break;
+          }
+        }
+        if (intentionallyHidden) continue;
         const range = document.createRange();
         range.selectNodeContents(node);
         const visible = Array.from(range.getClientRects()).filter(
@@ -205,7 +243,11 @@ async function measurePaginationPass(
         clippedImages,
       };
     },
-    { vertical: isVertical, forcedColWidth: explicitColumnWidth },
+    {
+      vertical: isVertical,
+      forcedColWidth: explicitColumnWidth,
+      allowSourceHidden: preserveSourceStyles,
+    },
   );
   return { paginatedText, metrics };
 }
@@ -213,7 +255,11 @@ async function measurePaginationPass(
 export async function checkPagination(
   page: Page,
   packagedDocument: XmlDocument,
-  { name, origin }: { name: string; origin: string },
+  {
+    name,
+    origin,
+    preserveSourceStyles = false,
+  }: { name: string; origin: string; preserveSourceStyles?: boolean },
 ) {
   const diagnostics: Diagnostic[] = [];
   const expectedText = elements(packagedDocument, "body", NS.xhtml)[0]
@@ -224,6 +270,7 @@ export async function checkPagination(
     origin,
     viewport: { width: 768, height: 844 },
     style: "body { column-width: 22em; column-gap: 2em; height: 40em; }",
+    preserveSourceStyles,
   });
   const mobile = await measurePaginationPass(page, {
     name,
@@ -232,6 +279,11 @@ export async function checkPagination(
     style:
       "html, body { margin: 0 !important; } body { box-sizing: border-box !important; column-width: 350px !important; column-gap: 40px !important; column-fill: auto !important; height: 40em !important; padding: 0 20px !important; }",
     explicitColumnWidth: 350,
+    preserveSourceStyles,
+    navigate: false,
+  });
+  await page.evaluate(() => {
+    document.getElementById("__quillbind_qa_pagination")?.remove();
   });
 
   const pagination = {

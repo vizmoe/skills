@@ -61,8 +61,46 @@ const steps = {
     "reproducibility",
   ],
 };
-const clean = (value: string) =>
-  value.replace(/[\r\n]+/g, " ").replace(/[\\`*_{}[\]<>|]/g, String.raw`\$&`);
+
+const cleanCell = (value: string) =>
+  value.replace(/[\r\n]+/g, " ").replace(/\|/g, "\\|");
+
+const codeSpan = (value: string) => `\`${value.replace(/[\r\n`]+/g, " ")}\``;
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KiB", "MiB", "GiB"];
+  let value = bytes;
+  let unitIndex = -1;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  return `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[unitIndex]} (${bytes.toLocaleString("en-US")} B)`;
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
+  const mins = Math.floor(ms / 60_000);
+  const secs = ((ms % 60_000) / 1000).toFixed(0);
+  return `${mins}m ${secs}s`;
+}
+
+function formatStatusBadge(status: "running" | "pass" | "fail"): string {
+  if (status === "pass") return "✅ PASS";
+  if (status === "fail") return "❌ FAIL";
+  return "⏳ RUNNING";
+}
+
+function formatCheckBadge(check: Check): string {
+  if (check.status === "pass") {
+    return check.distribution === "warning" ? "⚠️ Warning" : "✅ Pass";
+  }
+  if (check.status === "fail") return "❌ Fail";
+  if (check.status === "running") return "⏳ Running";
+  return "⏭️ Not run";
+}
 
 function formatToolFailureMessage(item: Record<string, unknown>): string {
   const detail =
@@ -86,31 +124,34 @@ function resolveDiagnosticCode(
 function nextActionsForStatus(
   status: "running" | "pass" | "fail",
   failure?: { code: string; message: string },
+  warningCount = 0,
 ): string[] {
   if (status === "fail") {
     return [
       failure?.code === "ENVIRONMENT_ERROR"
-        ? "Restore the pinned toolchain, then rerun the operation."
-        : "Resolve the reported failure and rerun the operation; remaining checks have not passed.",
+        ? "Restore the pinned toolchain (`pnpm tools:install`), then rerun the operation."
+        : "Resolve the reported blocker(s) and rerun; unexecuted checks have not passed.",
     ];
   }
   if (status === "pass")
-    return ["Review the warnings and distribution status before delivery."];
-  return ["Wait for this run to finish before using a publication artifact."];
+    return warningCount > 0
+      ? ["Review the warnings and platform distribution notes before delivery."]
+      : ["All EPUB 3.4 conformance and QA gates passed; ready for delivery."];
+  return ["Wait for this run to finish before using the artifact."];
 }
 
 function formatCheckDetail(check: Check): string {
   if (check.distribution) return check.distribution;
   if (check.message) return check.message;
-  if (check.cases === undefined) return "";
+  if (check.cases === undefined) return "—";
   const coverageDetail = check.coverage
-    ? `; ${check.coverage.strategy}: full matrix on ${check.coverage.fullMatrixDocuments}/${check.coverage.documents} documents`
+    ? ` (${check.coverage.strategy}: ${check.coverage.fullMatrixDocuments}/${check.coverage.documents} docs)`
     : "";
-  return `${check.cases} browser cases${coverageDetail}`;
+  return `${check.cases} cases${coverageDetail}`;
 }
 
 function formatCheckRow(id: string, check: Check): string {
-  return `| ${id} | ${check.status} | ${clean(formatCheckDetail(check))} |`;
+  return `| \`${id}\` | ${formatCheckBadge(check)} | ${cleanCell(formatCheckDetail(check))} |`;
 }
 
 function formatDiagnosticLine(issue: {
@@ -118,13 +159,14 @@ function formatDiagnosticLine(issue: {
   message: string;
   source?: string;
 }): string {
-  const sourceSuffix = issue.source ? ` (${clean(issue.source)})` : "";
-  return `- ${clean(issue.code)}: ${clean(issue.message)}${sourceSuffix}`;
+  const sourceSuffix = issue.source ? ` — ${codeSpan(issue.source)}` : "";
+  return `- **${cleanCell(issue.code)}**: ${cleanCell(issue.message)}${sourceSuffix}`;
 }
 
 export class ReleaseReporter {
   readonly runId = randomUUID();
   readonly startedAt = new Date().toISOString();
+  private readonly startedMs = Date.now();
   readonly checks: Record<string, Check>;
   readonly warnings: { code: string; message: string; source?: string }[] = [];
   readonly blockers: { code: string; message: string; source?: string }[] = [];
@@ -136,6 +178,7 @@ export class ReleaseReporter {
   private status: "running" | "pass" | "fail" = "running";
   private artifact?: Artifact;
   private failure?: { code: string; message: string };
+  private finishedAt?: string;
 
   constructor(
     directory: string,
@@ -206,7 +249,6 @@ export class ReleaseReporter {
     const check = this.checks[id];
     if (!check) throw new Error(`Unknown release check: ${id}`);
     check.status = "running";
-    await this.save();
     try {
       const value = await operation();
       const result = value as
@@ -229,7 +271,6 @@ export class ReleaseReporter {
         check.coverage = { strategy, documents, fullMatrixDocuments };
       }
       this.collectDiagnostics(value);
-      await this.save();
       return value;
     } catch (error) {
       const e = error as Error & { code?: string };
@@ -242,6 +283,7 @@ export class ReleaseReporter {
     }
   }
   async finish(artifact?: Artifact, error?: unknown) {
+    this.finishedAt = new Date().toISOString();
     if (error) {
       const e = error as Error & {
         code?: string;
@@ -264,11 +306,19 @@ export class ReleaseReporter {
     await this.save();
   }
   async save() {
-    const nextActions = nextActionsForStatus(this.status, this.failure);
+    const durationMs = Date.now() - this.startedMs;
+    const nextActions = nextActionsForStatus(
+      this.status,
+      this.failure,
+      this.warnings.length,
+    );
     const report = {
       schemaVersion: 1,
+      targetStandard: "EPUB 3.4",
       runId: this.runId,
       startedAt: this.startedAt,
+      ...(this.finishedAt ? { finishedAt: this.finishedAt } : {}),
+      durationMs,
       operation: this.operation,
       status: this.status,
       source: this.source,
@@ -286,74 +336,74 @@ export class ReleaseReporter {
       reports: this.paths,
     };
     await json(this.paths.summaryJson, report);
-    const evidence = [
-      ["metadata", "metadata", "metadata.json"],
-      ["preflight", "source preflight", "preflight.json"],
-      ["environment", "environment", "environment.json"],
-      ["packaging", "images", "images.json"],
-      ["conversion", "Chinese conversion", "conversion.json"],
-      ["conformance", "EPUBCheck", "epubcheck.txt"],
+    const evidenceLinks = [
+      ["conformance", "EPUBCheck", "epubcheck.json"],
       ["accessibility", "Ace", "ace/report.html"],
-      ["browser", "browser QA", "qa/report.json"],
-      ["apple-books", "Apple lint", "apple-books-lint.json"],
-      ["kindle", "Kindle lint", "kindle-lint.json"],
-      ["reproducibility", "reproducibility", "reproducibility.json"],
-    ].filter(([id]) => this.checks[id]?.status === "pass");
-    const evidenceLinks = evidence
-      .map(([, title, file]) => `, [${title}](${file})`)
-      .join("");
-    const fallbackBlocker = this.failure
-      ? `${clean(this.failure.code)}: ${clean(this.failure.message)}`
-      : "None recorded.";
+      ["browser", "Browser QA", "qa/report.json"],
+    ]
+      .filter(([id]) => this.checks[id]?.status === "pass")
+      .map(([, title, file]) => `[${title}](${file})`);
     const blockerLines = this.blockers.length
       ? this.blockers.map(formatDiagnosticLine)
-      : [fallbackBlocker];
-    const lines = [
-      `# Quillbind ${this.operation}: ${this.status}`,
-      "",
-      `Run: ${this.runId} · ${this.startedAt}`,
-      "",
-      `Source: ${clean(this.source)}`,
-      "",
+      : this.failure
+        ? [formatDiagnosticLine(this.failure)]
+        : ["None."];
+    const overviewRows = [
+      `| Status | ${formatStatusBadge(this.status)} |`,
+      `| Operation | \`${this.operation}\` |`,
+      `| Standard | EPUB 3.4 |`,
+      `| Source | ${codeSpan(this.source)} |`,
       ...(this.artifact
         ? [
-            `Artifact: ${clean(this.artifact.path)}`,
-            "",
-            `SHA-256: ${this.artifact.sha256}`,
-            "",
-            `Size: ${this.artifact.size} bytes`,
-            "",
+            `| Artifact | ${codeSpan(this.artifact.path)} |`,
+            `| Size | ${formatBytes(this.artifact.size)} |`,
+            `| SHA-256 | \`${this.artifact.sha256}\` |`,
           ]
         : [
-            "No artifact has been released by this run. An existing EPUB may belong to a previous run.",
-            "",
+            `| Artifact | _None released by this run (any existing file may belong to an earlier run)_ |`,
           ]),
+      `| Duration | ${formatDuration(durationMs)} |`,
+      `| Run | \`${this.runId}\` · ${this.startedAt} |`,
+    ];
+    const opLabel =
+      this.operation.charAt(0).toUpperCase() + this.operation.slice(1);
+    const lines = [
+      `# ${formatStatusBadge(this.status)} · Quillbind ${opLabel}`,
+      "",
+      "## Overview",
+      "",
+      "| Field | Value |",
+      "| --- | --- |",
+      ...overviewRows,
+      "",
+      "## Checks",
+      "",
       "| Check | Result | Detail |",
       "| --- | --- | --- |",
       ...Object.entries(this.checks).map(([id, check]) =>
         formatCheckRow(id, check),
       ),
       "",
-      "## Blockers",
-      "",
-      ...blockerLines,
-      "",
-      "## Warnings",
+      ...(this.status === "fail" || this.blockers.length
+        ? ["## Blockers", "", ...blockerLines, ""]
+        : []),
+      `## Warnings (${this.warnings.length})`,
       "",
       ...(this.warnings.length
         ? this.warnings.map(formatDiagnosticLine)
-        : ["None recorded by the checks completed in this run."]),
+        : ["None."]),
       "",
-      "## Next actions",
+      "## Next Steps",
       "",
-      ...(this.failure
-        ? [`- ${clean(this.failure.code)}: ${clean(this.failure.message)}`]
+      ...(this.failure && !this.blockers.length
+        ? [formatDiagnosticLine(this.failure)]
         : []),
       ...nextActions.map((action) => `- ${action}`),
       "",
-      "Conformance, automated accessibility, browser QA, platform guideline lint and distribution policy are separate results. Native Apple Books/Kindle testing and store ingestion were not run. Automated accessibility results are not certification.",
+      "---",
       "",
-      `Detailed evidence: [run result](build.json)${evidenceLinks}. Unlinked reports can belong to an earlier run; use the run result for current failures.`,
+      "> **Scope:** Conformance, automated accessibility, browser QA, platform guideline lint, and distribution policy are reported separately. Native Apple Books/Kindle testing and store ingestion were not run; automated checks are not certification.",
+      `> **Artifacts:** ${["[summary.json](summary.json)", "[build.json](build.json)", ...evidenceLinks].join(" · ")}`,
       "",
     ];
     await atomicWrite(this.paths.summaryMarkdown, lines.join("\n"));

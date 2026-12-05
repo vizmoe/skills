@@ -375,13 +375,7 @@ export async function readDeliveryRules(
       filesWritten: singleCode(row["Files written"], "Files written") === "yes",
     };
   }
-  for (const expected of [
-    "plan-only",
-    "staged-only",
-    "partial",
-    "completed",
-    "blocked",
-  ]) {
+  for (const expected of ["partial", "completed", "blocked"]) {
     checkRule(
       Object.hasOwn(statuses, expected),
       `quality.md must declare maintenance status "${expected}"`,

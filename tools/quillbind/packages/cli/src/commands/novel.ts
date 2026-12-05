@@ -26,7 +26,6 @@ export async function runNovelCommand(ctx: CliContext): Promise<CommandResult> {
       values.from,
       values.config,
       values.summary,
-      values.purpose,
       values.reports,
       values.jobs,
     ].some((value) => value !== undefined)

@@ -83,7 +83,7 @@ function renderPackageOpf(
   const defaultProgression =
     firstDoc.writingMode === "vertical-rl" ? "rtl" : firstDoc.direction;
   const progression = publication.pageProgression ?? defaultProgression;
-  return `<?xml version="1.0" encoding="utf-8"?>\n<package xmlns="${NS.opf}" version="3.0" unique-identifier="publication-id" dir="${firstDoc.direction}" xml:lang="${e(metadata.language)}" prefix="schema: http://schema.org/"><metadata xmlns:dc="${NS.dc}"><dc:identifier id="publication-id">${e(metadata.identifier.value)}</dc:identifier><dc:title>${e(metadata.title)}</dc:title><dc:language>${e(metadata.language)}</dc:language>${creators}<dc:description>${description}</dc:description>${subjects}${bibliography}<meta property="dcterms:modified">${metadata.modified}</meta><meta name="generator" content="Quillbind 0.1.0"/><meta property="schema:accessMode">textual</meta>${visualMode}<meta property="schema:accessModeSufficient">textual</meta><meta property="schema:accessibilityFeature">structuralNavigation</meta><meta property="schema:accessibilityFeature">tableOfContents</meta>${altTextFeature}<meta property="schema:accessibilityHazard">none</meta><meta property="schema:accessibilitySummary">Reflowable text with semantic navigation. Automated accessibility checks are reported separately; no certification is claimed.</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>${coverItem}<item id="${contentsId}" href="contents.xhtml" media-type="application/xhtml+xml"/>${documentItems}${assetItems}</manifest><spine page-progression-direction="${progression}">${coverSpine}<itemref idref="${contentsId}"/>${spineItems}</spine></package>\n`;
+  return `<?xml version="1.0" encoding="utf-8"?>\n<package xmlns="${NS.opf}" version="3.0" unique-identifier="publication-id" dir="${firstDoc.direction}" xml:lang="${e(metadata.language)}" prefix="schema: http://schema.org/"><metadata xmlns:dc="${NS.dc}"><dc:identifier id="publication-id">${e(metadata.identifier.value)}</dc:identifier><dc:title>${e(metadata.title)}</dc:title><dc:language>${e(metadata.language)}</dc:language>${creators}<dc:description>${description}</dc:description>${subjects}${bibliography}<meta property="dcterms:modified">${metadata.modified}</meta><meta property="schema:accessMode">textual</meta>${visualMode}<meta property="schema:accessModeSufficient">textual</meta><meta property="schema:accessibilityFeature">structuralNavigation</meta><meta property="schema:accessibilityFeature">tableOfContents</meta>${altTextFeature}<meta property="schema:accessibilityHazard">none</meta><meta property="schema:accessibilitySummary">Reflowable text with semantic navigation. Automated accessibility checks are reported separately; no certification is claimed.</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>${coverItem}<item id="${contentsId}" href="contents.xhtml" media-type="application/xhtml+xml"/>${documentItems}${assetItems}</manifest><spine page-progression-direction="${progression}">${coverSpine}<itemref idref="${contentsId}"/>${spineItems}</spine></package>\n`;
 }
 
 export function renderPackage(
@@ -164,7 +164,7 @@ export function renderPackage(
       })),
   );
   const pageListNav = pages.length
-    ? `<nav epub:type="page-list" role="doc-pagelist" aria-label="Pages"><h2>Pages</h2>${renderNavList(pages, "EPUB/nav.xhtml")}</nav>`
+    ? `<nav epub:type="page-list" role="doc-pagelist" title="Pages"><h2>Pages</h2>${renderNavList(pages, "EPUB/nav.xhtml")}</nav>`
     : "";
   const startHref = e(
     relative("EPUB/nav.xhtml", publication.documents[0].href),
@@ -174,7 +174,7 @@ export function renderPackage(
     shell(
       contentsLabel,
       metadata.language,
-      `<nav epub:type="toc" role="doc-toc" aria-label="${contentsLabel}"><h1>${contentsLabel}</h1>${renderNavList(navigation, "EPUB/nav.xhtml")}</nav><nav epub:type="landmarks" aria-label="Landmarks"><h2>Landmarks</h2><ol>${coverLandmark}<li><a epub:type="toc" href="contents.xhtml">${contentsLabel}</a></li><li><a epub:type="bodymatter" href="${startHref}">Start of text</a></li></ol></nav>${pageListNav}`,
+      `<nav epub:type="toc" role="doc-toc" title="${e(contentsLabel)}"><h1>${contentsLabel}</h1>${renderNavList(navigation, "EPUB/nav.xhtml")}</nav><nav epub:type="landmarks" title="Landmarks"><h2>Landmarks</h2><ol>${coverLandmark}<li><a epub:type="toc" href="contents.xhtml">${contentsLabel}</a></li><li><a epub:type="bodymatter" href="${startHref}">Start of text</a></li></ol></nav>${pageListNav}`,
       frontmatterStyles,
       pageAttrs,
     ),

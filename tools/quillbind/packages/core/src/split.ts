@@ -5,14 +5,14 @@ import { splitPlanSchema } from "./split-model.js";
 import { splitPackage } from "./split-package.js";
 import { taxonomy } from "./config.js";
 import { attr, elements, NS } from "./xml.js";
-import { sha256 } from "./hash.js";
+import { sha256, sha256File } from "./hash.js";
 import { stable, json } from "./json.js";
 import { checkAbort, fail } from "./errors.js";
-import { readSourceFile } from "./files.js";
+import { atomicWrite, readSourceFile } from "./files.js";
 import { inspectBytes } from "./epub.js";
 import { isKindleBytes, isKindlePath, unpackKindle } from "./kindle.js";
 import { checkEpubConformance } from "./validate.js";
-import { readingQa } from "./reading-qa.js";
+import { runInspectedQa } from "./qa.js";
 import { coverQa } from "./cover-qa.js";
 import { coverImage } from "./cover-image.js";
 import type { z } from "zod";
@@ -337,29 +337,30 @@ async function verifyStagedVolume(
   const volumeReports = path.join(reports, volume.key);
   await fs.mkdir(volumeReports);
   await fs.writeFile(candidate, volume.bytes, { flag: "wx" });
-  const validation = await checkEpubConformance(candidate, {
-    reports: volumeReports,
-    signal,
-  });
+  const volumeInfo = inspectBytes(volume.bytes, true);
+  const [validation, qa] = await Promise.all([
+    checkEpubConformance(candidate, {
+      reports: volumeReports,
+      signal,
+    }),
+    runInspectedQa(candidate, volumeInfo, {
+      coverage: "stratified",
+      screenshots: "failures-only",
+      preserveSourceStyles: true,
+      reports: path.join(volumeReports, "qa"),
+      signal,
+    }),
+  ]);
   if (validation.status !== "pass")
     fail(
       "SPLIT_VALIDATION",
-      `Volume failed EPUBCheck: ${volume.key}`,
+      `Volume failed EPUBCheck (EPUB 3.4) validation: ${volume.key}`,
       validation,
     );
-  const reading = await readingQa(
-    inspectBytes(await readSourceFile(candidate), true),
-    path.join(volumeReports, "reading"),
-    signal,
-  );
-  if (reading.status !== "pass")
-    fail(
-      "SPLIT_READING",
-      `Volume failed actual reading checks: ${volume.key}`,
-      reading,
-    );
-  const actual = await readSourceFile(candidate);
-  if (sha256(actual) !== sha256(volume.bytes))
+  if (qa.status !== "pass")
+    fail("SPLIT_QA", `Volume failed browser QA: ${volume.key}`, qa.diagnostics);
+  const actualSha = await sha256File(candidate);
+  if (actualSha !== volumeInfo.sha256)
     fail("SPLIT_STALE", "Candidate changed during verification");
   const selectedCover = volume.report.metadata.cover;
   const cover = selectedCover
@@ -368,7 +369,7 @@ async function verifyStagedVolume(
         {
           format: "epub",
           image: await coverImage(
-            inspectBytes(actual).entries.get(selectedCover.image)!.bytes,
+            volumeInfo.entries.get(selectedCover.image)!.bytes,
           ),
           imagePath: selectedCover.image,
           documentPath: selectedCover.document,
@@ -380,9 +381,9 @@ async function verifyStagedVolume(
   return {
     key: volume.key,
     output: path.join(output, `${volume.key}.epub`),
-    sha256: sha256(actual),
+    sha256: actualSha,
     validation,
-    reading,
+    qa: { status: qa.status, cases: qa.cases.length },
     cover,
     metadata: volume.report,
   };
@@ -437,13 +438,13 @@ export async function splitEpub(
         ),
       );
     });
-    if (sha256(await readSourceFile(file)) !== sha256(bytes))
+    if ((await sha256File(file)) !== sha256(bytes))
       fail("SPLIT_STALE", "Source changed during verification");
     await runSequential(volumes, async (volume) => {
-      const stagedBytes = await readSourceFile(
+      const stagedSha = await sha256File(
         path.join(staging, `${volume.key}.epub`),
       );
-      if (sha256(stagedBytes) !== volume.sha256)
+      if (stagedSha !== volume.sha256)
         fail(
           "SPLIT_STALE",
           `Candidate changed before batch delivery: ${volume.key}`,
@@ -459,17 +460,33 @@ export async function splitEpub(
     });
     const delivered = {
       status: "pass" as const,
-      purpose: "split-reading-copies",
+      targetStandard: "EPUB 3.4",
       source: path.resolve(file),
       sourceSha256: sha256(bytes),
       output,
       reports,
       volumes,
       coverage: result.report,
-      fullPublicationQa: "not-run",
       nativeReaderVerification: "not-run",
     };
     await json(path.join(reports, "split.json"), delivered);
+    await atomicWrite(
+      path.join(reports, "summary.md"),
+      [
+        `# ✅ Quillbind Split — ${volumes.length} EPUB 3.4 Volume(s)`,
+        "",
+        `- **Source:** \`${delivered.source}\` (\`${delivered.sourceSha256.slice(0, 12)}\`)`,
+        `- **Output:** \`${output}\``,
+        "",
+        "| Volume | Title | EPUB 3.4 | QA Cases | SHA-256 |",
+        "| --- | --- | --- | ---: | --- |",
+        ...volumes.map(
+          (v) =>
+            `| \`${v.key}.epub\` | ${v.metadata.metadata.title.replace(/\|/g, "\\|")} | ✅ Pass | ${v.qa.cases} | \`${v.sha256.slice(0, 12)}\` |`,
+        ),
+        "",
+      ].join("\n"),
+    );
     return delivered;
   } catch (error) {
     await Promise.all(published.map((name) => fs.unlink(name)));

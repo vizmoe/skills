@@ -7,8 +7,8 @@ import { repoRoot } from "../packages/core/src/runtime.js";
 import { sha256 } from "../packages/core/src/hash.js";
 
 const repair = vi.hoisted(() => vi.fn());
-vi.mock("../packages/core/src/reading-copy.js", () => ({
-  repairReadingCopy: repair,
+vi.mock("../packages/core/src/repair.js", () => ({
+  repairEpub: repair,
 }));
 import { repairDirectory } from "../packages/core/src/repair-directory.js";
 const roots: string[] = [];
@@ -24,21 +24,25 @@ beforeEach(() => {
         maximum = Math.max(maximum, active);
         await setTimeout(10);
         const bytes = await fs.readFile(input);
+        if (!bytes.subarray(0, 2).equals(Buffer.from("PK"))) {
+          active--;
+          throw Object.assign(new Error("Invalid EPUB archive"), {
+            code: "EPUB_INVALID",
+          });
+        }
         await fs.writeFile(options.output, bytes, { flag: "wx" });
         const report = {
-          status: "repaired",
-          publicationReady: false,
+          status: "pass" as const,
           inputSha256: sha256(bytes),
-          originalUnchanged: true,
-          contentIntegrity: "pass",
-          idempotent: true,
-          copy: { path: options.output, sha256: sha256(bytes) },
-          changes: 0,
-          brokenReferences: 0,
-          checks: { sampledBrowser: "pass", fullPublicationQa: "not-run" },
+          artifact: {
+            path: options.output,
+            sha256: sha256(bytes),
+            size: bytes.length,
+          },
+          changes: [],
         };
         await fs.writeFile(
-          path.join(options.reports, "summary.json"),
+          path.join(options.reports, "build.json"),
           JSON.stringify(report),
         );
         active--;
@@ -74,11 +78,11 @@ it("snapshots originals, isolates reports, continues failures, bounds concurrenc
   const result = await repairDirectory(source, { output, jobs: 2 });
   expect(result).toMatchObject({
     status: "fail",
+    targetStandard: "EPUB 3.4",
     total: 4,
     completed: 4,
     repaired: 3,
     failed: 1,
-    publicationReady: false,
   });
   expect(maximum).toBe(2);
   expect(new Set(result.results.map((row) => row.reports.directory)).size).toBe(
@@ -86,10 +90,11 @@ it("snapshots originals, isolates reports, continues failures, bounds concurrenc
   );
   expect(await fs.readFile(path.join(source, "a.epub"))).toEqual(bytes);
   expect(await fs.readFile(path.join(output, "nested/a.epub"))).toEqual(bytes);
+  repair.mockClear();
   const again = await repairDirectory(source, { output });
   expect(again.total).toBe(4); // Output subtree is excluded from the next snapshot.
   expect(again.results.filter((row) => row.resumed)).toHaveLength(3);
-  expect(repair).toHaveBeenCalledTimes(3);
+  expect(repair).toHaveBeenCalledTimes(1); // Only the previously failed file is retried.
   expect(JSON.parse(await fs.readFile(again.reports.json, "utf8"))).toEqual(
     again,
   );

@@ -131,4 +131,10 @@ it("separates platform warnings from technical success", async () => {
     { code: "COVER", message: "Cover omitted" },
   ]);
   expect(summary.scope.nativeReaderTesting).toBe("not-run");
+  const markdown = await fs.readFile(reporter.paths.summaryMarkdown, "utf8");
+  expect(markdown).toContain("## Overview");
+  expect(markdown).toContain("EPUB 3.4");
+  expect(markdown).toContain("## Checks");
+  expect(markdown).toContain("✅ PASS");
+  expect(markdown).toContain("## Warnings");
 });

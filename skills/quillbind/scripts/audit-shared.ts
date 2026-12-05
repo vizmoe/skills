@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { digest, object, requireValue } from "./tag-vocabulary.ts";
+import { digest, digestFile, object, requireValue } from "./tag-vocabulary.ts";
 
 export interface CodedError extends Error {
   code?: string;
@@ -39,6 +39,26 @@ export async function writeExclusiveJson(
   await fs.mkdir(path.dirname(resolved), { recursive: true });
   await fs.writeFile(resolved, payload, { flag: "wx" });
   process.stdout.write(payload);
+}
+
+export async function writeExclusiveText(
+  outputPath: string,
+  payload: string,
+): Promise<void> {
+  const resolved = path.resolve(outputPath);
+  await fs
+    .lstat(resolved)
+    .then(() => {
+      throw Object.assign(
+        new Error(`Refusing to overwrite existing output: ${resolved}`),
+        { code: "OUTPUT_EXISTS" },
+      );
+    })
+    .catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    });
+  await fs.mkdir(path.dirname(resolved), { recursive: true });
+  await fs.writeFile(resolved, payload, { flag: "wx" });
 }
 
 export async function lstatIfExists(filePath: string) {
@@ -89,7 +109,7 @@ export async function verifyDiskFileSha256(
   ) {
     return "mismatch";
   }
-  const bytes = await fs.readFile(path.resolve(filePath)).catch(() => null);
-  if (!bytes) return "missing";
-  return digest(bytes) === expectedSha ? "ok" : "mismatch";
+  const actual = await digestFile(path.resolve(filePath)).catch(() => null);
+  if (!actual) return "missing";
+  return actual === expectedSha ? "ok" : "mismatch";
 }

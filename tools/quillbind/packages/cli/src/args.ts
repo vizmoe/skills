@@ -30,7 +30,6 @@ export const CLI_OPTIONS = {
   from: { type: "string" },
   config: { type: "string" },
   summary: { type: "boolean" },
-  purpose: { type: "string" },
   reports: { type: "string" },
   to: { type: "string" },
   jobs: { type: "string" },
@@ -377,7 +376,7 @@ export function validateCrossCommandFlags(
 
 export function buildHelp(commandLines: readonly string[]): string {
   return [
-    `Quillbind ${VERSION} — EPUB 3.3 and manga CBZ`,
+    `Quillbind ${VERSION} — EPUB 3.4 and manga CBZ`,
     "",
     ...commandLines,
     "",

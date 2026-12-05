@@ -103,7 +103,6 @@ function validateSplitCover(
 
 function renderSplitNavFiles(
   navPath: string,
-  ncxPath: string,
   navUnits: ResolvedNavUnit[],
   volume: SplitVolume,
   unitIds: Map<string, string>,
@@ -118,19 +117,10 @@ function renderSplitNavFiles(
     })
     .join("");
   const coverLandmark = cover
-    ? `<nav epub:type="landmarks" hidden="hidden"><ol><li><a epub:type="cover" href="${escapeXml(href(navPath, cover.document))}">Cover</a></li></ol></nav>`
+    ? `<nav epub:type="landmarks" hidden="hidden"><h2>Landmarks</h2><ol><li><a epub:type="cover" href="${escapeXml(href(navPath, cover.document))}">Cover</a></li></ol></nav>`
     : "";
-  const authoredNav = `<?xml version="1.0"?><html xmlns="${NS.xhtml}" xmlns:epub="${NS.epub}" xml:lang="${escapeXml(volume.metadata.language)}"><head><title>${escapeXml(volume.metadata.title)}</title></head><body><nav epub:type="toc"><h1>Contents</h1><ol>${navItems}</ol></nav>${coverLandmark}</body></html>`;
-  const ncxPoints = navUnits
-    .map(({ entry, unit }, index) => {
-      const targetSrc = escapeXml(
-        href(ncxPath, unit.path, unitIds.get(unit.key)),
-      );
-      return `<navPoint id="n${index + 1}" playOrder="${index + 1}"><navLabel><text>${escapeXml(entry.label)}</text></navLabel><content src="${targetSrc}"/></navPoint>`;
-    })
-    .join("");
-  const ncx = `<?xml version="1.0"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="${escapeXml(volume.metadata.identifier)}"/><meta name="dtb:depth" content="1"/><meta name="dtb:totalPageCount" content="0"/><meta name="dtb:maxPageNumber" content="0"/></head><docTitle><text>${escapeXml(volume.metadata.title)}</text></docTitle><navMap>${ncxPoints}</navMap></ncx>`;
-  return { authoredNav, ncx };
+  const authoredNav = `<?xml version="1.0" encoding="utf-8"?><html xmlns="${NS.xhtml}" xmlns:epub="${NS.epub}" lang="${escapeXml(volume.metadata.language)}" xml:lang="${escapeXml(volume.metadata.language)}"><head><title>${escapeXml(volume.metadata.title)}</title><style>nav a{display:inline-block;padding:0.35em 0}</style></head><body><nav epub:type="toc" role="doc-toc"><h1>Contents</h1><ol>${navItems}</ol></nav>${coverLandmark}</body></html>`;
+  return { authoredNav };
 }
 
 function resolveVolumeReference(
@@ -353,8 +343,7 @@ function cloneSelectedManifestItems(
     const properties = item.properties.filter(
       (value) => !["nav", "cover-image"].includes(value),
     );
-    if (cover?.image === item.path && info.version === "3.0")
-      properties.push("cover-image");
+    if (cover?.image === item.path) properties.push("cover-image");
     if (properties.length)
       node.setAttribute("properties", properties.join(" "));
     else node.removeAttribute("properties");
@@ -402,7 +391,6 @@ function populateManifestAndSpine(options: {
   selectedItems: EpubInspection["manifest"];
   cover: SplitVolume["metadata"]["cover"];
   navPath: string;
-  ncxPath: string;
   readingPaths: string[];
   notePaths: string[];
   newId: (stem: string) => string;
@@ -415,7 +403,6 @@ function populateManifestAndSpine(options: {
     selectedItems,
     cover,
     navPath,
-    ncxPath,
     readingPaths,
     notePaths,
     newId,
@@ -434,11 +421,7 @@ function populateManifestAndSpine(options: {
     if (properties) node.setAttribute("properties", properties);
     manifest.appendChild(node);
   };
-  if (info.version === "3.0")
-    addItem(navPath, "application/xhtml+xml", newId("split-nav"), "nav");
-  const ncxId = newId("split-ncx");
-  addItem(ncxPath, "application/x-dtbncx+xml", ncxId);
-  spine.setAttribute("toc", ncxId);
+  addItem(navPath, "application/xhtml+xml", newId("split-nav"), "nav");
   populateSpineItems(
     document,
     spine,
@@ -447,27 +430,6 @@ function populateManifestAndSpine(options: {
     readingPaths,
     notePaths,
   );
-}
-
-function appendCoverOpfMetadata(
-  document: XmlDocument,
-  metadata: Element,
-  opf: string,
-  selectedItems: EpubInspection["manifest"],
-  cover: NonNullable<SplitVolume["metadata"]["cover"]>,
-) {
-  const imageId = selectedItems.find((item) => item.path === cover.image)!.id;
-  const node = document.createElementNS(NS.opf, "meta");
-  node.setAttribute("name", "cover");
-  node.setAttribute("content", imageId);
-  metadata.appendChild(node);
-  const guide = document.createElementNS(NS.opf, "guide");
-  const reference = document.createElementNS(NS.opf, "reference");
-  reference.setAttribute("type", "cover");
-  reference.setAttribute("title", "Cover");
-  reference.setAttribute("href", href(opf, cover.document));
-  guide.appendChild(reference);
-  document.documentElement!.appendChild(guide);
 }
 
 function verifySplitPackageOutput(options: {
@@ -538,19 +500,17 @@ export function splitPackage(
   const opf = info.packagePath;
   const folder = path.posix.dirname(opf);
   const navPath = path.posix.join(folder, "quillbind-split-nav.xhtml");
-  const ncxPath = path.posix.join(folder, "quillbind-split-toc.ncx");
-  if (info.entries.has(navPath) || info.entries.has(ncxPath))
+  if (info.entries.has(navPath))
     fail(
       "SPLIT_COLLISION",
-      "Generated navigation paths already occur in source; rename them in a prepared copy",
+      "Generated navigation path already occurs in source; rename it in a prepared copy",
     );
   const readingPaths = [...new Set(units.map((unit) => unit.path))];
   const navUnits = validateNavigationUnits(units, volume, readingPaths);
   const cover = volume.metadata.cover;
   validateSplitCover(info, content, readingPaths, cover);
-  const { authoredNav, ncx } = renderSplitNavFiles(
+  const { authoredNav } = renderSplitNavFiles(
     navPath,
-    ncxPath,
     navUnits,
     volume,
     content.unitIds,
@@ -558,8 +518,7 @@ export function splitPackage(
   const entries = new Map<string, Buffer>(content.entries);
   const documents = new Map(content.documents);
   const resources = collectVolumeResources(info, documents, entries, cover);
-  if (info.version === "3.0") entries.set(navPath, Buffer.from(authoredNav));
-  entries.set(ncxPath, Buffer.from(ncx));
+  entries.set(navPath, Buffer.from(authoredNav));
   const selectedItems = info.manifest.filter((item) =>
     resources.has(item.path),
   );
@@ -567,19 +526,12 @@ export function splitPackage(
     new Set(selectedItems.map((item) => item.id)),
   );
   const document = xml(
-    `<package xmlns="${NS.opf}" xmlns:opf="${NS.opf}" xmlns:dc="${NS.dc}" version="${info.version}" unique-identifier="uid"><metadata/><manifest/><spine/></package>`,
+    `<package xmlns="${NS.opf}" version="3.0" unique-identifier="uid" xml:lang="${escapeXml(volume.metadata.language)}"><metadata xmlns:dc="${NS.dc}"/><manifest/><spine/></package>`,
   );
   const metadata = elements(document, "metadata", NS.opf)[0];
   const manifest = elements(document, "manifest", NS.opf)[0];
   const spine = elements(document, "spine", NS.opf)[0];
-  populatePackageMetadata(
-    document,
-    metadata,
-    info.version,
-    volume,
-    modified,
-    newId,
-  );
+  populatePackageMetadata(document, metadata, "3.0", volume, modified, newId);
   const notePaths = [...documents.keys()].filter(
     (name) => !readingPaths.includes(name),
   );
@@ -591,13 +543,10 @@ export function splitPackage(
     selectedItems,
     cover,
     navPath,
-    ncxPath,
     readingPaths,
     notePaths,
     newId,
   });
-  if (cover)
-    appendCoverOpfMetadata(document, metadata, opf, selectedItems, cover);
   entries.set(opf, Buffer.from(serialize(document)));
   entries.set("mimetype", Buffer.from("application/epub+zip"));
   entries.set(

@@ -22,9 +22,8 @@ import {
   type PdfSpec,
   type PdfVerificationFile,
 } from "../pdf-model.js";
-import { runQa, type QaReport } from "../qa.js";
+import { runInspectedQa, type QaReport } from "../qa.js";
 import { computeQaScenarioSetHash } from "../qa-plan.js";
-import { readingQa } from "../reading-qa.js";
 import { VERSION } from "../runtime.js";
 import { loadPresetStyles, type BookTheme } from "../styles.js";
 import {
@@ -383,25 +382,13 @@ export async function buildEpubFromPdfSpec(
     await fs.mkdir(path.dirname(output), { recursive: true });
     await fs.writeFile(candidate, firstBuild.bytes, { flag: "wx" });
 
-    const internal = validateInternal(firstBuild.bytes);
-    await json(path.join(reports, "diagnostics.json"), internal);
+    const inspected = inspectBytes(firstBuild.bytes, true);
+    const internal = validateInternal(inspected);
     if (internal.status !== "pass") {
       fail(
         "PDF_EPUB_VALIDATION",
-        "Generated EPUB failed internal EPUB 3.3 policy checks",
+        "Generated EPUB failed internal EPUB 3.4 policy checks",
         internal,
-      );
-    }
-
-    const validation = await checkEpubConformance(candidate, {
-      reports,
-      signal: options.signal,
-    });
-    if (validation.status !== "pass") {
-      fail(
-        "PDF_EPUB_VALIDATION",
-        "Generated EPUB failed EPUBCheck 3.3 conformance",
-        validation,
       );
     }
 
@@ -415,6 +402,17 @@ export async function buildEpubFromPdfSpec(
     );
 
     if (options.to) {
+      const validation = await checkEpubConformance(candidate, {
+        reports,
+        signal: options.signal,
+      });
+      if (validation.status !== "pass") {
+        fail(
+          "PDF_EPUB_VALIDATION",
+          "Generated EPUB failed EPUBCheck 3.4 conformance",
+          validation,
+        );
+      }
       const converted = await convertEpub(candidate, {
         target: options.to,
         output,
@@ -425,7 +423,7 @@ export async function buildEpubFromPdfSpec(
       const convQaMode =
         convQa.coverage.strategy === "full"
           ? ("full" as const)
-          : ("reading" as const);
+          : ("stratified" as const);
       const convChromium =
         typeof convQa.environment.browser === "string" &&
         convQa.environment.browser.trim()
@@ -453,7 +451,7 @@ export async function buildEpubFromPdfSpec(
       const result = {
         status: "pass" as const,
         operation: "pdf-to-epub" as const,
-        purpose: "publication-release" as const,
+        targetStandard: "EPUB 3.4",
         theme: firstBuild.theme,
         classification: spec.source.classification,
         source: spec.source.path,
@@ -468,7 +466,7 @@ export async function buildEpubFromPdfSpec(
         warnings: firstBuild.warnings,
         metadata: spec.metadata,
         validation: converted.gates.validation,
-        reading: converted.gates.qa,
+        qa: converted.gates.qa,
         qaEvidence,
         ace: converted.gates.ace,
         platformLint: {
@@ -479,78 +477,98 @@ export async function buildEpubFromPdfSpec(
         reproducible:
           converted.reproducibility.firstSha256 ===
           converted.reproducibility.secondSha256,
-        publicationReady: true,
-        releaseGates: "pass" as const,
         reports,
       };
       await json(path.join(reports, "pdf-import.json"), result);
       return result;
     }
 
-    let reading: { status: string; browser?: string; reason?: string } = {
+    let qaStatus: { status: string; browser?: string; reason?: string } = {
       status: "not-run",
     };
     let qaReport: QaReport | undefined;
     let qaReportPath: string | undefined;
     let platformLint: unknown;
 
-    if (options.release) {
-      const qaReportsDir = path.join(reports, "qa");
-      qaReport = await runQa(candidate, {
-        reports: qaReportsDir,
+    const qaReportsDir = path.join(reports, "qa");
+    const [validation, qaOutcome] = await Promise.all([
+      checkEpubConformance(candidate, {
+        reports,
         signal: options.signal,
-      });
+      }),
+      options.release
+        ? runInspectedQa(candidate, inspected, {
+            reports: qaReportsDir,
+            signal: options.signal,
+          }).then((report) => ({ ok: true as const, report }))
+        : runInspectedQa(candidate, inspected, {
+            coverage: "stratified",
+            screenshots: "failures-only",
+            preserveSourceStyles: true,
+            reports: qaReportsDir,
+            signal: options.signal,
+          }).then(
+            (report) => ({ ok: true as const, report }),
+            (err: unknown) => {
+              if ((err as { code?: string }).code === "ENVIRONMENT_ERROR") {
+                return { ok: false as const, reason: (err as Error).message };
+              }
+              throw err;
+            },
+          ),
+    ]);
+    if (validation.status !== "pass") {
+      fail(
+        "PDF_EPUB_VALIDATION",
+        "Generated EPUB failed EPUBCheck 3.4 conformance",
+        validation,
+      );
+    }
+    if (options.release) {
+      qaReport = (qaOutcome as { ok: true; report: QaReport }).report;
       qaReportPath = path.join(qaReportsDir, "report.json");
       if (qaReport.status !== "pass") {
         fail("PDF_EPUB_QA", "Generated EPUB failed full browser QA", qaReport);
       }
-      const inspected = inspectBytes(firstBuild.bytes, true);
       platformLint = {
         appleBooks: await compatibilityLint(inspected, "apple-books"),
         kindle: await compatibilityLint(inspected, "kindle"),
       };
-    } else {
-      try {
-        const rq = await readingQa(
-          inspectBytes(firstBuild.bytes, true),
-          path.join(reports, "reading"),
-          options.signal,
+    } else if (qaOutcome.ok) {
+      qaReport = qaOutcome.report;
+      qaReportPath = path.join(qaReportsDir, "report.json");
+      if (qaReport.status !== "pass") {
+        fail(
+          "PDF_EPUB_QA",
+          "Generated EPUB failed browser QA verification",
+          qaReport.diagnostics,
         );
-        if (rq.status !== "pass") {
-          fail(
-            "PDF_EPUB_READING",
-            "Generated EPUB failed browser reading verification",
-            rq,
-          );
-        }
-        reading = rq;
-      } catch (err) {
-        if ((err as { code?: string }).code === "ENVIRONMENT_ERROR") {
-          reading = { status: "not-run", reason: (err as Error).message };
-        } else {
-          throw err;
-        }
       }
+      qaStatus = {
+        status: qaReport.status,
+        browser:
+          typeof qaReport.environment.browser === "string"
+            ? qaReport.environment.browser
+            : undefined,
+      };
+    } else {
+      qaStatus = { status: "not-run", reason: qaOutcome.reason };
     }
 
     checkAbort(options.signal);
     await fs.link(candidate, output);
-    const outputSha256 = sha256(firstBuild.bytes);
+    const outputSha256 = inspected.sha256;
     const qaMode: PdfQaEvidence["qaMode"] = qaReport
       ? qaReport.coverage.strategy === "full"
         ? "full"
-        : "reading"
-      : reading.status === "pass"
-        ? "reading"
-        : "not-run";
+        : "stratified"
+      : "not-run";
     const chromiumVersion = qaReport
       ? typeof qaReport.environment.browser === "string" &&
         qaReport.environment.browser.trim()
         ? qaReport.environment.browser
         : null
-      : typeof reading.browser === "string" && reading.browser.trim()
-        ? reading.browser
-        : null;
+      : null;
     const qaEvidence: PdfQaEvidence = {
       outputSha256,
       qaMode,
@@ -570,7 +588,7 @@ export async function buildEpubFromPdfSpec(
     const result = {
       status: "pass" as const,
       operation: "pdf-to-epub" as const,
-      purpose: options.release ? "publication-release" : "format-conversion",
+      targetStandard: "EPUB 3.4",
       theme: firstBuild.theme,
       classification: spec.source.classification,
       source: spec.source.path,
@@ -585,12 +603,10 @@ export async function buildEpubFromPdfSpec(
       warnings: firstBuild.warnings,
       metadata: spec.metadata,
       validation,
-      reading: options.release ? qaReport : reading,
+      qa: qaReport ?? qaStatus,
       qaEvidence,
       ...(platformLint ? { platformLint } : {}),
       reproducible: true,
-      publicationReady: Boolean(options.release),
-      releaseGates: options.release ? "pass" : "not-run",
       reports,
     };
     await json(path.join(reports, "pdf-import.json"), result);

@@ -1,4 +1,4 @@
-export const EPUB = "https://www.w3.org/TR/epub-33/";
+export const EPUB = "https://www.w3.org/TR/epub-34/";
 export const A11Y = "https://www.w3.org/TR/epub-a11y-11/";
 export const APPLE =
   "https://help.apple.com/itc/booksassetguide/en.lproj/static.html";

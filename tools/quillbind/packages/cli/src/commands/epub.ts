@@ -6,7 +6,6 @@ import {
   convertEpub,
   convertKindleToEpub,
   convertPdfToEpub,
-  createRepairPlan,
   enrichEpub,
   formatInspection,
   inspectEpub,
@@ -16,9 +15,7 @@ import {
   linkEpubNotes,
   repairDirectory,
   repairEpub,
-  repairReadingCopy,
   splitEpub,
-  type RepairPlan,
 } from "@quillbind/core";
 import { fail } from "@quillbind/core/errors";
 import { readJson } from "@quillbind/core/json";
@@ -32,21 +29,17 @@ import { isTranslateSubcommand, runTranslateCommand } from "./translate.js";
 
 export const EPUB_HELP = {
   core: [
-    "quillbind epub inspect|audit|repair-plan <file.epub> [--output plan.json]",
+    "quillbind epub inspect|audit <file.epub>",
     "quillbind epub split-plan <file.epub|file.mobi|file.azw3> --output plan.json",
     "quillbind epub split <file.epub|file.mobi|file.azw3> --plan plan.json --output new-directory",
     "quillbind epub check-notes <file.epub> [--execute-scripts] [--cases CASES.json] [--reports DIRECTORY]",
     "quillbind epub link-notes <file.epub> [--output linked.epub] [--plan plan.json] [--dry-run] [--reports DIRECTORY]",
-    "quillbind epub repair <file.epub> --plan plan.json --output repaired.epub",
+    "quillbind epub repair <file.epub> --output repaired.epub [--reports DIRECTORY]",
+    "quillbind epub repair-directory <directory> --output <directory> [--jobs 2]",
   ],
   transform: [
     "quillbind epub enrich <file.epub> --bookwalker LOCK.json --output enriched.epub",
     "quillbind epub convert <file.epub|file.mobi|file.azw3|file.pdf> [--theme literature|technical] [--spec SPEC.json] [--verification VER.json] [--render-manifest MANIFEST.json] [--to simplified|traditional|china|taiwan|hongkong] --output converted.epub [--online]",
-  ],
-  readingRepair: [
-    "quillbind epub repair-plan <file.epub> --purpose reading --output plan.json",
-    "quillbind epub repair-copy <file.epub> --plan plan.json --output copy.epub [--reports directory]",
-    "quillbind epub repair-directory <directory> --output <directory> [--jobs 2]",
   ],
 } as const;
 
@@ -163,33 +156,11 @@ export async function runEpubCommand(ctx: CliContext): Promise<CommandResult> {
       };
     case "audit":
       return { output: await auditEpub(file) };
-    case "repair-plan": {
-      if (
-        values.purpose &&
-        !["reading", "publication"].includes(values.purpose)
-      )
-        fail("REPAIR_PURPOSE", "Choose reading or publication");
-      return {
-        output: await createRepairPlan(file, {
-          output: values.output,
-          purpose: values.purpose as RepairPlan["purpose"] | undefined,
-        }),
-      };
-    }
-    case "repair-copy":
-      return {
-        output: await repairReadingCopy(file, {
-          plan: await readJson<RepairPlan>(required(values.plan, "--plan")),
-          output: required(values.output, "--output"),
-          reports: values.reports,
-          signal,
-        }),
-      };
     case "repair":
       return {
         output: await repairEpub(file, {
-          plan: await readJson<RepairPlan>(required(values.plan, "--plan")),
           output: required(values.output, "--output"),
+          reports: values.reports,
           signal,
         }),
       };

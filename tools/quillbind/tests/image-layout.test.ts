@@ -17,7 +17,7 @@ import {
 } from "../packages/core/src/qa-pagination.js";
 import { runPageChecks } from "../packages/core/src/qa-page.js";
 import { browserPath, serveEpub } from "../packages/core/src/qa-environment.js";
-import { readingQa } from "../packages/core/src/reading-qa.js";
+import { runInspectedQa } from "../packages/core/src/qa.js";
 import { PDF_LAYOUT_CSS } from "../packages/core/src/pdf/epub-builder.js";
 import { loadPresetStyles } from "../packages/core/src/styles.js";
 import { pack } from "../packages/core/src/zip.js";
@@ -238,7 +238,7 @@ describe("static CSS and script image-layout checks", () => {
     ).toBe("pass");
   });
 
-  it("detects flex/grid, viewport-height, rotation CSS, and platform-sniffing image JS in inspect and audit/repair-plan", async () => {
+  it("detects flex/grid, viewport-height, rotation CSS, and platform-sniffing image JS in inspect and audit", async () => {
     const broken = await buildFixtureEpub({
       css: BROKEN_IMAGE_CSS,
       js: BROKEN_PLATFORM_JS,
@@ -255,32 +255,28 @@ describe("static CSS and script image-layout checks", () => {
       report.summary.imageLayoutHazards,
     );
 
-    for (const purpose of ["publication", "reading"] as const) {
-      const plan = planFromBytes(info, purpose);
-      expect(
-        plan.actions.some(
-          (a) =>
-            a.ruleId === "image-container-layout" &&
-            a.classification === "review-required",
-        ),
-        `Expected image-container-layout in ${purpose} plan`,
-      ).toBe(true);
-      expect(
-        plan.actions.some(
-          (a) =>
-            a.ruleId === "image-rotation-layout" &&
-            a.classification === "review-required",
-        ),
-        `Expected image-rotation-layout in ${purpose} plan`,
-      ).toBe(true);
-    }
+    const plan = planFromBytes(info);
+    expect(
+      plan.actions.some(
+        (a) =>
+          a.ruleId === "image-container-layout" &&
+          a.classification === "review-required",
+      ),
+    ).toBe(true);
+    expect(
+      plan.actions.some(
+        (a) =>
+          a.ruleId === "image-rotation-layout" &&
+          a.classification === "review-required",
+      ),
+    ).toBe(true);
 
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "qb-img-audit-"));
     tempDirs.push(dir);
     const epubFile = path.join(dir, "broken.epub");
     await fs.writeFile(epubFile, broken);
     const audited = await auditEpub(epubFile);
-    expect(audited.plan.actions.map((a) => a.ruleId)).toEqual(
+    expect(audited.actions.map((a) => a.ruleId)).toEqual(
       expect.arrayContaining([
         "image-container-layout",
         "image-rotation-layout",
@@ -319,7 +315,7 @@ describe("static CSS and script image-layout checks", () => {
     );
     expect(imageCodes).toEqual([]);
     expect(report.summary.imageLayoutHazards).toBe(0);
-    const plan = planFromBytes(info, "reading");
+    const plan = planFromBytes(info);
     expect(
       plan.actions.filter((a) =>
         ["image-container-layout", "image-rotation-layout"].includes(a.ruleId),
@@ -345,7 +341,7 @@ describe("browser paginated image-overlap and clipping QA", () => {
     ).toBe(false);
   });
 
-  it("detects multi-column image-text overlap and rotated image clipping in checkPagination and readingQa, and passes after block-flow fix", async () => {
+  it("detects multi-column image-text overlap and rotated image clipping in checkPagination and stratified QA, and passes after block-flow fix", async () => {
     const broken = await buildFixtureEpub({
       css: BROKEN_IMAGE_CSS,
       kuchieBody:
@@ -417,22 +413,35 @@ describe("browser paginated image-overlap and clipping QA", () => {
       ]);
     }
 
-    const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "qb-reading-qa-"));
+    const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "qb-strat-qa-"));
     tempDirs.push(outDir);
-    const brokenReading = await readingQa(
+    const brokenQa = await runInspectedQa(
+      path.join(outDir, "broken.epub"),
       brokenInfo,
-      path.join(outDir, "broken"),
+      {
+        reports: path.join(outDir, "broken"),
+        coverage: "stratified",
+        screenshots: "failures-only",
+        preserveSourceStyles: true,
+      },
     );
-    expect(brokenReading.status).toBe("findings");
-    expect(brokenReading.issues.map((i) => i.code)).toEqual(
-      expect.arrayContaining(["IMAGE_OVERLAP", "IMAGE_CLIP"]),
+    expect(brokenQa.status).toBe("fail");
+    expect(brokenQa.diagnostics.map((d) => d.code)).toEqual(
+      expect.arrayContaining(["QA_IMAGE_OVERLAP", "QA_IMAGE_CLIP"]),
     );
 
-    const fixedReading = await readingQa(fixedInfo, path.join(outDir, "fixed"));
-    expect(fixedReading.status, JSON.stringify(fixedReading.issues)).toBe(
-      "pass",
+    const fixedQa = await runInspectedQa(
+      path.join(outDir, "fixed.epub"),
+      fixedInfo,
+      {
+        reports: path.join(outDir, "fixed"),
+        coverage: "stratified",
+        screenshots: "failures-only",
+        preserveSourceStyles: true,
+      },
     );
-    expect(fixedReading.issues).toEqual([]);
+    expect(fixedQa.status, JSON.stringify(fixedQa.diagnostics)).toBe("pass");
+    expect(fixedQa.diagnostics).toEqual([]);
   }, 60000);
 
   it("detects scroll-mode image overlap and horizontal clipping in qa-page runPageChecks", async () => {
@@ -582,9 +591,18 @@ p { margin: 0; line-height: 1.4; }
       path.join(os.tmpdir(), "qb-single-col-qa-"),
     );
     tempDirs.push(outDir);
-    const reading = await readingQa(passingInfo, path.join(outDir, "pass"));
-    expect(reading.status, JSON.stringify(reading.issues)).toBe("pass");
-    expect(reading.issues).toEqual([]);
+    const qaPass = await runInspectedQa(
+      path.join(outDir, "pass.epub"),
+      passingInfo,
+      {
+        reports: path.join(outDir, "pass"),
+        coverage: "stratified",
+        screenshots: "failures-only",
+        preserveSourceStyles: true,
+      },
+    );
+    expect(qaPass.status, JSON.stringify(qaPass.diagnostics)).toBe("pass");
+    expect(qaPass.diagnostics).toEqual([]);
 
     const browser = await chromium.launch({
       executablePath: await browserPath(),
@@ -619,12 +637,20 @@ p { margin: 0; line-height: 1.4; }
         "QA_IMAGE_CLIP",
       );
 
-      const clippedReading = await readingQa(
+      const clippedQa = await runInspectedQa(
+        path.join(outDir, "clip.epub"),
         clippedInfo,
-        path.join(outDir, "clip"),
+        {
+          reports: path.join(outDir, "clip"),
+          coverage: "stratified",
+          screenshots: "failures-only",
+          preserveSourceStyles: true,
+        },
       );
-      expect(clippedReading.status).toBe("findings");
-      expect(clippedReading.issues.map((i) => i.code)).toContain("IMAGE_CLIP");
+      expect(clippedQa.status).toBe("fail");
+      expect(clippedQa.diagnostics.map((d) => d.code)).toContain(
+        "QA_IMAGE_CLIP",
+      );
     } finally {
       await Promise.allSettled([
         browser.close(),

@@ -149,6 +149,13 @@ class ReportAuditTests(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertEqual(result['counts']['unidentified_audio'], 0)
 
+    def test_markdown_report_generation(self):
+        self.file('known', match='FULL')
+        result = report.audit(self.root, self.request)
+        md = report.format_markdown(result)
+        self.assertIn('# ✅ PASS · Musagetes Library Report Audit', md)
+        self.assertIn('## Category Summary', md)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,23 +1,20 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { repairReadingCopy } from "./reading-copy.js";
-import { planFromBytes } from "./repair-plan.js";
-import { atomicWrite, bookOutput, exists, readSourceFile } from "./files.js";
+import { repairEpub } from "./repair.js";
+import { atomicWrite, bookOutput, exists } from "./files.js";
 import { json, readJson } from "./json.js";
-import { sha256 } from "./hash.js";
+import { sha256, sha256File } from "./hash.js";
 import { checkAbort, fail } from "./errors.js";
 
-const savedCopy = z.object({
-  status: z.literal("repaired"),
+const savedRepair = z.object({
+  status: z.literal("pass"),
   inputSha256: z.string(),
-  originalUnchanged: z.literal(true),
-  contentIntegrity: z.literal("pass"),
-  idempotent: z.literal(true),
-  copy: z.object({ sha256: z.string() }),
-  changes: z.number().int().nonnegative(),
-  brokenReferences: z.number().int().nonnegative(),
-  checks: z.record(z.string(), z.string()),
+  artifact: z.object({
+    sha256: z.string(),
+    size: z.number().int().nonnegative(),
+  }),
+  changes: z.array(z.unknown()),
 });
 export interface DirectoryRepairEntry {
   source: string;
@@ -25,10 +22,8 @@ export interface DirectoryRepairEntry {
   inputSha256: string;
   status: "repaired" | "fail";
   resumed: boolean;
-  copy?: { path: string; sha256: string };
+  artifact?: { path: string; sha256: string; size?: number };
   changes?: number;
-  brokenReferences?: number;
-  checks?: Record<string, string>;
   reports: { directory: string; json: string; markdown: string };
   error?: { code: string; message: string };
 }
@@ -49,25 +44,32 @@ function aggregateRepairStatus(
 }
 
 function escapeMarkdownLabel(value: string): string {
-  return value
-    .replace(/[\r\n]/g, " ")
-    .replace(/[\\`*_{}[\]<>|]/g, String.raw`\$&`);
+  return value.replace(/[\r\n]/g, " ").replace(/\|/g, "\\|");
 }
 
 function formatDirectoryRepairRow(row: DirectoryRepairEntry): string {
   const escaped = escapeMarkdownLabel(row.relativePath);
-  const bookCell = row.copy
-    ? `[${escaped}](<${encodeURI(row.copy.path)}>)`
-    : escaped;
-  const resumedSuffix = row.resumed ? " (resumed)" : "";
+  const bookCell = row.artifact
+    ? `[${escaped}](<${encodeURI(row.artifact.path)}>)`
+    : `\`${escaped}\``;
+  const statusCell =
+    row.status === "repaired"
+      ? row.resumed
+        ? "✅ Repaired (resumed)"
+        : "✅ Repaired"
+      : `❌ Failed (\`${row.error?.code ?? "REPAIR_FAILED"}\`)`;
+  const changesCell = row.changes !== undefined ? String(row.changes) : "—";
+  const hashCell = row.artifact
+    ? `\`${row.artifact.sha256.slice(0, 12)}\``
+    : "—";
   const reportCell =
     row.status === "repaired"
-      ? `[Report](<${encodeURI(row.reports.markdown)}>)`
-      : "See repair-summary.json";
-  return `| ${bookCell} | ${row.status}${resumedSuffix} | ${reportCell} |`;
+      ? `[summary.md](<${encodeURI(row.reports.markdown)}>)`
+      : escapeMarkdownLabel(row.error?.message ?? "See repair-summary.json");
+  return `| ${bookCell} | ${statusCell} | ${changesCell} | ${hashCell} | ${reportCell} |`;
 }
 
-/** Snapshot inputs once, repair independently, and resume only hash-verified copies. */
+/** Snapshot inputs once, upgrade/repair each EPUB to EPUB 3.4, and resume only hash-verified outputs. */
 export async function repairDirectory(
   input: string,
   options: { output: string; jobs?: number; signal?: AbortSignal },
@@ -141,7 +143,7 @@ export async function repairDirectory(
         inputs.push({
           file,
           relative: path.relative(source, file),
-          hash: sha256(await readSourceFile(file)),
+          hash: await sha256File(file),
         });
     };
     const visit = async (directory: string) => {
@@ -167,13 +169,13 @@ export async function repairDirectory(
       return {
         status: aggregateRepairStatus(finished, repaired, inputs.length),
         operation: "repair-directory",
+        targetStandard: "EPUB 3.4",
         source,
         output,
         total: inputs.length,
         completed: rows.length,
         repaired,
         failed: rows.length - repaired,
-        publicationReady: false,
         reports,
         results: rows,
       };
@@ -206,8 +208,7 @@ export async function repairDirectory(
       };
       try {
         checkAbort(options.signal);
-        const bytes = await readSourceFile(item.file);
-        if (sha256(bytes) !== item.hash)
+        if ((await sha256File(item.file)) !== item.hash)
           fail("SOURCE_CHANGED", "Source changed after the directory snapshot");
         const targetStat = await fs
           .lstat(target)
@@ -216,14 +217,16 @@ export async function repairDirectory(
             return undefined;
           });
         if (targetStat) {
-          const parsed = savedCopy.safeParse(
-            await readJson<unknown>(row.reports.json).catch(() => undefined),
+          const parsed = savedRepair.safeParse(
+            await readJson<unknown>(path.join(directory, "build.json")).catch(
+              () => undefined,
+            ),
           );
           if (
             !targetStat.isFile() ||
             !parsed.success ||
             parsed.data.inputSha256 !== item.hash ||
-            parsed.data.copy.sha256 !== sha256(await readSourceFile(target))
+            parsed.data.artifact.sha256 !== (await sha256File(target))
           )
             fail(
               "OUTPUT_EXISTS",
@@ -233,18 +236,18 @@ export async function repairDirectory(
             ...row,
             status: "repaired",
             resumed: true,
-            copy: { path: target, sha256: parsed.data.copy.sha256 },
-            changes: parsed.data.changes,
-            brokenReferences: parsed.data.brokenReferences,
-            checks: parsed.data.checks,
+            artifact: {
+              path: target,
+              sha256: parsed.data.artifact.sha256,
+              size: parsed.data.artifact.size,
+            },
+            changes: parsed.data.changes.length,
           };
         }
         const relativeParent = path.dirname(item.relative);
         if (relativeParent !== ".") await bookOutput(output, relativeParent);
         await bookOutput(output, path.relative(output, directory));
-        const plan = planFromBytes(bytes, "reading");
-        const result = await repairReadingCopy(item.file, {
-          plan,
+        const result = await repairEpub(item.file, {
           output: target,
           reports: directory,
           signal: options.signal,
@@ -252,10 +255,12 @@ export async function repairDirectory(
         return {
           ...row,
           status: "repaired",
-          copy: { path: result.copy.path, sha256: result.copy.sha256 },
-          changes: result.changes,
-          brokenReferences: result.brokenReferences,
-          checks: result.checks,
+          artifact: {
+            path: result.artifact.path,
+            sha256: result.artifact.sha256,
+            size: result.artifact.size,
+          },
+          changes: result.changes.length,
         };
       } catch (error) {
         const e = error as Error & { code?: string };
@@ -287,15 +292,24 @@ export async function repairDirectory(
     if (failure?.status === "rejected") throw failure.reason;
     const result = aggregate(true);
     await json(reports.json, result);
+    const badge = result.failed === 0 ? "✅ PASS" : "❌ FAIL";
     await atomicWrite(
       reports.markdown,
       [
-        "# EPUB reading copies",
+        `# ${badge} · EPUB 3.4 Directory Repair`,
         "",
-        `${result.repaired}/${result.total} repaired. Publication ready: false. Originals are preserved; reports record remaining findings and sampled browser coverage.`,
+        "| Field | Value |",
+        "| --- | --- |",
+        `| Standard | EPUB 3.4 |`,
+        `| Source | \`${source}\` |`,
+        `| Output | \`${output}\` |`,
+        `| Repaired | ${result.repaired} / ${result.total} |`,
+        `| Failed | ${result.failed} |`,
         "",
-        "| Book | Result | Report |",
-        "| --- | --- | --- |",
+        "## Books",
+        "",
+        "| Book | Status | Changes | SHA-256 | Report / Error |",
+        "| --- | --- | ---: | --- | --- |",
         ...result.results.map(formatDirectoryRepairRow),
         "",
       ].join("\n"),

@@ -6,7 +6,7 @@ import { inspectBytes, type EpubInspection } from "./epub.js";
 import { inspectNotes } from "./epub-notes.js";
 import { checkAbort, fail } from "./errors.js";
 import { exists, readSourceFile } from "./files.js";
-import { sha256 } from "./hash.js";
+import { sha256, sha256File } from "./hash.js";
 import { json, readJson } from "./json.js";
 import {
   buildNoteLinkPlan,
@@ -15,7 +15,7 @@ import {
   type ResolvedBinding,
   type UnmatchedCalloutReport,
 } from "./link-notes-plan.js";
-import { readingQa } from "./reading-qa.js";
+import { runInspectedQa } from "./qa.js";
 import { checkEpubConformance, validateInternal } from "./validate.js";
 import { relative } from "./xhtml.js";
 import { attr, elements, NS, serialize, xml } from "./xml.js";
@@ -293,7 +293,7 @@ export interface LinkNotesResult {
     unlinkedWarnings: number;
   };
   validation?: unknown;
-  reading?: unknown;
+  qa?: unknown;
   reports?: string;
 }
 
@@ -381,24 +381,11 @@ export async function linkEpubNotes(
 
     const patchedInfo = inspectBytes(patchedBytes, true);
     const internal = validateInternal(patchedInfo);
-    await json(path.join(reports, "diagnostics.json"), internal);
     if (internal.status !== "pass") {
       fail(
         "LINK_NOTES_VALIDATION",
-        "Linked EPUB failed internal EPUB 3.3 validation",
+        "Linked EPUB failed internal EPUB 3.4 validation",
         internal,
-      );
-    }
-
-    const validation = await checkEpubConformance(candidate, {
-      reports,
-      signal: options.signal,
-    });
-    if (validation.status !== "pass") {
-      fail(
-        "LINK_NOTES_VALIDATION",
-        "Linked EPUB failed EPUBCheck 3.3 conformance",
-        validation,
       );
     }
 
@@ -415,32 +402,58 @@ export async function linkEpubNotes(
       );
     }
 
-    let reading: unknown = { status: "not-run" };
-    try {
-      const rq = await readingQa(
-        patchedInfo,
-        path.join(reports, "reading"),
-        options.signal,
+    const [validation, qaOutcome] = await Promise.all([
+      checkEpubConformance(candidate, {
+        reports,
+        signal: options.signal,
+      }),
+      runInspectedQa(candidate, patchedInfo, {
+        coverage: "stratified",
+        screenshots: "failures-only",
+        preserveSourceStyles: true,
+        reports: path.join(reports, "qa"),
+        signal: options.signal,
+      }).then(
+        (qaReport) => ({ ok: true as const, qaReport }),
+        (err: unknown) => {
+          if ((err as { code?: string }).code === "ENVIRONMENT_ERROR") {
+            return { ok: false as const, reason: (err as Error).message };
+          }
+          throw err;
+        },
+      ),
+    ]);
+    if (validation.status !== "pass") {
+      fail(
+        "LINK_NOTES_VALIDATION",
+        "Linked EPUB failed EPUB 3.4 conformance",
+        validation,
       );
-      if (rq.status !== "pass") {
-        fail("LINK_NOTES_READING", "Linked EPUB failed browser reading QA", rq);
+    }
+    let qa: unknown;
+    if (qaOutcome.ok) {
+      if (qaOutcome.qaReport.status !== "pass") {
+        fail(
+          "LINK_NOTES_QA",
+          "Linked EPUB failed browser QA",
+          qaOutcome.qaReport,
+        );
       }
-      reading = rq;
-    } catch (err) {
-      if ((err as { code?: string }).code === "ENVIRONMENT_ERROR") {
-        reading = { status: "not-run", reason: (err as Error).message };
-      } else {
-        throw err;
-      }
+      qa = {
+        status: qaOutcome.qaReport.status,
+        cases: qaOutcome.qaReport.cases.length,
+      };
+    } else {
+      qa = { status: "not-run", reason: qaOutcome.reason };
     }
 
     checkAbort(options.signal);
-    if (sha256(await readSourceFile(inputPath)) !== inputSha256) {
+    if ((await sha256File(inputPath)) !== inputSha256) {
       fail("SOURCE_CHANGED", "Input EPUB changed during epub link-notes");
     }
 
     await fs.link(candidate, outputPath);
-    const outputSha256 = sha256(patchedBytes);
+    const outputSha256 = patchedInfo.sha256;
     const result: LinkNotesResult = {
       schemaVersion: 1,
       operation: "epub-link-notes",
@@ -461,7 +474,7 @@ export async function linkEpubNotes(
         ).length,
       },
       validation,
-      reading,
+      qa,
       reports,
     };
     await json(path.join(reports, "link-notes.json"), result);

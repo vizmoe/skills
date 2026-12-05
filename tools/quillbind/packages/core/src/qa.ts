@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { chromium, type Browser } from "@playwright/test";
+import { chromium, type Page } from "@playwright/test";
 import { runPageChecks } from "./qa-page.js";
 import {
   planQa,
@@ -18,7 +18,6 @@ export { runAce } from "./ace.js";
 import { EPUB } from "./standards.js";
 import { json } from "./json.js";
 import { fail, diagnostic, result, checkAbort } from "./errors.js";
-import { escapeXml } from "./xml.js";
 import { readSourceFile } from "./files.js";
 import type { Diagnostic } from "./model.js";
 
@@ -93,52 +92,34 @@ interface QaRunState {
 }
 
 async function runDocumentAssignment(
-  browser: Browser,
+  page: Page,
   info: EpubInspection,
   assignment: QaPlan["assignments"][number],
   contextOptions: {
     origin: string;
     output: string;
     plan: QaPlan;
+    preserveSourceStyles: boolean;
     signal?: AbortSignal;
     state: QaRunState;
+    setCurrentDoc: (name: string) => void;
   },
 ) {
-  const { origin, output, plan, signal, state } = contextOptions;
+  const {
+    origin,
+    output,
+    plan,
+    preserveSourceStyles,
+    signal,
+    state,
+    setCurrentDoc,
+  } = contextOptions;
   const name = assignment.path;
   checkAbort(signal);
-  const context = await browser.newContext({
-    viewport: { width: 390, height: 844 },
-    deviceScaleFactor: 1,
-    locale: "en-US",
-    timezoneId: "UTC",
-    serviceWorkers: "block",
-    javaScriptEnabled: true,
-  });
-  await context.route("**/*", async (route) => {
-    const url = new URL(route.request().url());
-    if (url.origin !== origin) {
-      state.diagnostics.push(
-        diagnostic("QA_NETWORK", "Blocked unexpected browser request", name),
-      );
-      await route.abort();
-    } else await route.continue();
-  });
-  const page = await context.newPage();
-  page.on("pageerror", (error) =>
-    state.diagnostics.push(diagnostic("QA_SCRIPT", error.message, name)),
-  );
-  page.on("response", (response) => {
-    if (response.status() >= 400)
-      state.diagnostics.push(
-        diagnostic(
-          "QA_RESOURCE",
-          `HTTP ${response.status()}: ${new URL(response.url()).pathname}`,
-          name,
-        ),
-      );
-  });
+  setCurrentDoc(name);
   try {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.emulateMedia({ colorScheme: "light" });
     const evidence = await runPageChecks(page, info.documents.get(name)!, {
       name,
       origin,
@@ -146,6 +127,7 @@ async function runDocumentAssignment(
       signal,
       assignment,
       screenshotPolicy: plan.screenshots.policy,
+      preserveSourceStyles,
       observedErrors: () =>
         state.diagnostics.filter((item) => item.source === name).length,
     });
@@ -162,12 +144,6 @@ async function runDocumentAssignment(
   } catch (error) {
     checkAbort(signal);
     state.diagnostics.push(diagnostic("QA_EXECUTION", String(error), name));
-  } finally {
-    await context.close().catch((error: unknown) => {
-      state.diagnostics.push(
-        diagnostic("QA_CONTEXT_CLOSE", String(error), name),
-      );
-    });
   }
 }
 
@@ -184,7 +160,6 @@ export async function runInspectedQa(
     recursive: true,
     force: true,
   });
-  await fs.mkdir(path.join(output, "screenshots"), { recursive: true });
   const executablePath = await browserPath();
   checkAbort(options.signal);
   const browser = await chromium
@@ -217,18 +192,69 @@ export async function runInspectedQa(
     server = await serveEpub(info);
     const origin = server.origin;
     browserVersion = browser.version();
-    let chain = Promise.resolve();
-    for (const assignment of plan.assignments)
-      chain = chain.then(() =>
-        runDocumentAssignment(browser, info, assignment, {
-          origin,
-          output,
-          plan,
-          signal: options.signal,
-          state,
-        }),
+    // Reuse a single BrowserContext and Page across documents to avoid per-chapter context churn.
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: 1,
+      locale: "en-US",
+      timezoneId: "UTC",
+      serviceWorkers: "block",
+      javaScriptEnabled: true,
+    });
+    let currentDoc = "";
+    try {
+      await context.route("**/*", async (route) => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) {
+          state.diagnostics.push(
+            diagnostic(
+              "QA_NETWORK",
+              "Blocked unexpected browser request",
+              currentDoc,
+            ),
+          );
+          await route.abort();
+        } else await route.continue();
+      });
+      const page = await context.newPage();
+      page.on("pageerror", (error) =>
+        state.diagnostics.push(
+          diagnostic("QA_SCRIPT", error.message, currentDoc),
+        ),
       );
-    await chain;
+      page.on("response", (response) => {
+        if (response.status() >= 400)
+          state.diagnostics.push(
+            diagnostic(
+              "QA_RESOURCE",
+              `HTTP ${response.status()}: ${new URL(response.url()).pathname}`,
+              currentDoc,
+            ),
+          );
+      });
+      let chain = Promise.resolve();
+      for (const assignment of plan.assignments)
+        chain = chain.then(() =>
+          runDocumentAssignment(page, info, assignment, {
+            origin,
+            output,
+            plan,
+            preserveSourceStyles: Boolean(options.preserveSourceStyles),
+            signal: options.signal,
+            state,
+            setCurrentDoc: (doc) => {
+              currentDoc = doc;
+            },
+          }),
+        );
+      await chain;
+    } finally {
+      await context.close().catch((error: unknown) => {
+        state.diagnostics.push(
+          diagnostic("QA_CONTEXT_CLOSE", String(error), currentDoc),
+        );
+      });
+    }
   } catch (error) {
     checkAbort(options.signal);
     throw error;
@@ -314,10 +340,5 @@ export async function runInspectedQa(
     coverage,
   };
   await json(path.join(output, "report.json"), report);
-  await json(path.join(output, "coverage.json"), coverage);
-  await fs.writeFile(
-    path.join(output, "report.html"),
-    `<!doctype html><html lang="en"><meta charset="utf-8"><title>Quillbind QA</title><h1>Browser QA: ${report.status}</h1><pre>${escapeXml(JSON.stringify(report, null, 2))}</pre></html>`,
-  );
   return report;
 }

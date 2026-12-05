@@ -177,7 +177,7 @@ export async function runBilingualTranslationScenario(
     status: string;
     reproducible: boolean;
     validation: { status: string };
-    reading: { status: string };
+    qa: { status: string };
   }>([
     "epub",
     "translate-build",
@@ -194,7 +194,7 @@ export async function runBilingualTranslationScenario(
   assert.equal(built.status, "pass");
   assert.equal(built.reproducible, true);
   assert.equal(built.validation.status, "pass");
-  assert.equal(built.reading.status, "pass");
+  assert.equal(built.qa.status, "pass");
   assert.equal(sha256(await fs.readFile(srcEpub)), srcBefore);
 
   ctx.evidence.push(

@@ -6,7 +6,9 @@ import { sha256 } from "./hash.js";
 
 export interface QaOptions {
   coverage?: "full" | "stratified";
-  screenshots?: "failures-and-samples" | "all";
+  screenshots?: "failures-only" | "failures-and-samples" | "all";
+  /** True when verifying third-party/preserved XHTML+CSS verbatim (skips authoring CSS-override & display:none rules). */
+  preserveSourceStyles?: boolean;
 }
 export const widths = [320, 390, 768, 1280];
 export const modes = [
@@ -60,10 +62,10 @@ const evenly = <T>(items: T[], count: number): T[] =>
 /** Deterministic coverage policy shared by estimates and browser execution. */
 export function planQa(documents: QaDocument[], options: QaOptions = {}) {
   const strategy = options.coverage ?? "full";
-  const screenshots = options.screenshots ?? "failures-and-samples";
+  const screenshots = options.screenshots ?? "failures-only";
   if (
     !["full", "stratified"].includes(strategy) ||
-    !["failures-and-samples", "all"].includes(screenshots)
+    !["failures-only", "failures-and-samples", "all"].includes(screenshots)
   )
     fail("QA_OPTIONS", "Unknown browser coverage or screenshot policy");
   const selected = new Map<string, string[]>();
@@ -94,11 +96,12 @@ export function planQa(documents: QaDocument[], options: QaOptions = {}) {
       3,
     ).map((document) => document.path),
   );
+  const fullModes = options.preserveSourceStyles
+    ? ["default", "large"]
+    : modes.map((mode) => mode.id);
   const assignments = documents.map((document) => ({
     ...document,
-    modes: selected.has(document.path)
-      ? modes.map((mode) => mode.id)
-      : ["default"],
+    modes: selected.has(document.path) ? fullModes : ["default"],
     reasons: selected.get(document.path) ?? ["default mode on every document"],
     screenshotSample: samples.has(document.path),
   }));
@@ -107,7 +110,11 @@ export function planQa(documents: QaDocument[], options: QaOptions = {}) {
     0,
   );
   const passingScreenshots =
-    screenshots === "all" ? matrixCases : samples.size * modes.length;
+    screenshots === "all"
+      ? matrixCases
+      : screenshots === "failures-and-samples"
+        ? samples.size * fullModes.length
+        : 0;
   const estimateBytes = (count: number) => ({
     low: count * 32 * 1024,
     high: count * 256 * 1024,

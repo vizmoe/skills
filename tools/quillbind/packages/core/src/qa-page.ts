@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import { sha256 } from "./hash.js";
 import { modes, widths, type QaPlan } from "./qa-plan.js";
@@ -36,6 +37,7 @@ function browserCheckTypography(expected: {
   font: boolean;
   spacing: boolean;
   scale: number;
+  preserveSourceStyles: boolean;
 }): PageIssue[] {
   const issues: PageIssue[] = [];
   if (document.body.textContent !== expected.text)
@@ -43,6 +45,7 @@ function browserCheckTypography(expected: {
       code: "TEXT_INTEGRITY",
       message: "Rendered body text differs from packaged XHTML",
     });
+  if (expected.preserveSourceStyles) return issues;
   for (const paragraph of Array.from(document.querySelectorAll("p, li"))) {
     const style = getComputedStyle(paragraph);
     if (expected.font && !style.fontFamily.includes("monospace"))
@@ -266,13 +269,21 @@ function browserCheckTables(): PageIssue[] {
 
 async function evaluatePageMetrics(
   page: Page,
-  expected: { text: string; font: boolean; spacing: boolean; scale: number },
+  expected: {
+    text: string;
+    font: boolean;
+    spacing: boolean;
+    scale: number;
+    preserveSourceStyles: boolean;
+  },
 ) {
   const box = await page.evaluate(browserCheckDocumentBox);
   const [typography, headings, visibility, images, tables] = await Promise.all([
     page.evaluate(browserCheckTypography, expected),
     page.evaluate(browserCheckHeadingOverlaps, box.vertical),
-    page.evaluate(browserCheckElementVisibility),
+    expected.preserveSourceStyles
+      ? Promise.resolve<PageIssue[]>([])
+      : page.evaluate(browserCheckElementVisibility),
     page.evaluate(browserCheckImages, box.vertical),
     page.evaluate(browserCheckTables),
   ]);
@@ -292,20 +303,28 @@ async function evaluatePageMetrics(
   };
 }
 
-function modeStyleSheet(mode: QaMode): string {
+function modeStyleSheet(mode: QaMode, preserveSourceStyles = false): string {
   const scheme = mode.dark ? "dark" : "light";
   const color = mode.dark ? "#eee" : "#111";
   const background = mode.dark ? "#111" : "#fff";
-  const font = mode.font ? "font-family: monospace !important;" : "";
+  const font =
+    mode.font && !preserveSourceStyles
+      ? "font-family: monospace !important;"
+      : "";
   const spacing = mode.spacing ? "line-height: 2 !important;" : "";
   const grayscale = mode.grayscale ? "filter: grayscale(1) !important;" : "";
-  const blockFont = mode.font
-    ? "p, li, blockquote {font-family: monospace !important;}"
-    : "";
+  const blockFont =
+    mode.font && !preserveSourceStyles
+      ? "p, li, blockquote {font-family: monospace !important;}"
+      : "";
   const blockSpacing = mode.spacing
     ? "p, li, blockquote {line-height: 2 !important;}"
     : "";
-  return `html {color-scheme:${scheme};font-size: ${16 * mode.scale}px !important;} body {color:${color} !important;background:${background} !important;${font}${spacing}${grayscale}} ${blockFont} ${blockSpacing}`;
+  const wrap =
+    preserveSourceStyles && mode.scale > 1
+      ? "body, p, li, a {overflow-wrap: anywhere; word-wrap: break-word;}"
+      : "";
+  return `html {color-scheme:${scheme};font-size: ${16 * mode.scale}px !important;} body {color:${color} !important;background:${background} !important;${font}${spacing}${grayscale}} ${blockFont} ${blockSpacing} ${wrap}`;
 }
 
 function screenshotReason(
@@ -325,6 +344,7 @@ interface PageCheckContext {
   signal?: AbortSignal;
   assignment: QaPlan["assignments"][number];
   screenshotPolicy: QaPlan["screenshots"]["policy"];
+  preserveSourceStyles: boolean;
   diagnostics: Diagnostic[];
   cases: unknown[];
   errorCount: () => number;
@@ -333,22 +353,34 @@ interface PageCheckContext {
 }
 
 async function runInitialPageChecks(ctx: PageCheckContext): Promise<string[]> {
-  const { page, packagedDocument, name, origin, signal, diagnostics } = ctx;
+  const {
+    page,
+    packagedDocument,
+    name,
+    origin,
+    signal,
+    diagnostics,
+    preserveSourceStyles,
+  } = ctx;
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: "light" });
   await page.goto(`${origin}/${name}`, { waitUntil: "load" });
   await ready(page);
-  const axe = await new AxeBuilder({ page })
-    .withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"])
-    .analyze();
-  for (const violation of axe.violations) {
-    ctx.addAxeFailure();
-    diagnostics.push(
-      diagnostic(
-        `AXE_${violation.id}`,
-        `${violation.help}: ${violation.nodes.map((n) => n.target.join(" ")).join("; ")}`,
-        name,
-        violation.helpUrl,
-      ),
-    );
+  if (!preserveSourceStyles) {
+    const axe = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"])
+      .analyze();
+    for (const violation of axe.violations) {
+      ctx.addAxeFailure();
+      diagnostics.push(
+        diagnostic(
+          `AXE_${violation.id}`,
+          `${violation.help}: ${violation.nodes.map((n) => n.target.join(" ")).join("; ")}`,
+          name,
+          violation.helpUrl,
+        ),
+      );
+    }
   }
   const fontSet = await page.evaluate(browserReadFonts);
   const expectedCode = elements(packagedDocument, "pre", NS.xhtml).map(
@@ -363,7 +395,14 @@ async function runInitialPageChecks(ctx: PageCheckContext): Promise<string[]> {
         name,
       ),
     );
-  diagnostics.push(...(await checkPageLinks(page, { name, origin, signal })));
+  diagnostics.push(
+    ...(await checkPageLinks(page, {
+      name,
+      origin,
+      signal,
+      preserveSourceStyles,
+    })),
+  );
   if (ctx.errorCount()) await ctx.capture("initial", "failure");
   return fontSet;
 }
@@ -374,15 +413,34 @@ async function runModeCheck(
   mode: QaMode,
   expectedBodyText: string,
 ) {
-  const { page, name, origin, signal, assignment, screenshotPolicy } = ctx;
+  const {
+    page,
+    name,
+    signal,
+    assignment,
+    screenshotPolicy,
+    preserveSourceStyles,
+  } = ctx;
   const before = ctx.errorCount();
   checkAbort(signal);
   await page.setViewportSize({ width, height: 844 });
   await page.emulateMedia({ colorScheme: mode.dark ? "dark" : "light" });
-  await page.goto(`${origin}/${name}`, { waitUntil: "load" });
-  await page.addStyleTag({ content: modeStyleSheet(mode) });
-  await ready(page);
-  if (width === 390 && (mode.dark || mode.grayscale)) {
+  // Swap a single <style> node in place instead of reloading the page 16x per document (CSP blocks scripts so DOM is static).
+  await page.evaluate(
+    (css) => {
+      let style = document.getElementById("__quillbind_qa_mode");
+      if (!style) {
+        style = document.createElement("style");
+        style.id = "__quillbind_qa_mode";
+        (document.head ?? document.documentElement).appendChild(style);
+      }
+      style.textContent = css;
+      window.scrollTo(0, 0);
+    },
+    modeStyleSheet(mode, preserveSourceStyles),
+  );
+  await ready(page, { settledFrames: 1, skipMediaDecode: true });
+  if (!preserveSourceStyles && width === 390 && (mode.dark || mode.grayscale)) {
     const contrast = await new AxeBuilder({ page })
       .withRules(["color-contrast"])
       .analyze();
@@ -403,6 +461,7 @@ async function runModeCheck(
     font: mode.font,
     spacing: mode.spacing,
     scale: mode.scale,
+    preserveSourceStyles,
   });
   for (const issue of metrics.issues)
     ctx.diagnostics.push(
@@ -416,7 +475,9 @@ async function runModeCheck(
   const retain =
     failed ||
     screenshotPolicy === "all" ||
-    (assignment.screenshotSample && width === 390);
+    (screenshotPolicy === "failures-and-samples" &&
+      assignment.screenshotSample &&
+      width === 390);
   const screenshot = retain
     ? await ctx.capture(
         `${width}-${mode.id}`,
@@ -443,6 +504,7 @@ export async function runPageChecks(
     signal,
     assignment,
     screenshotPolicy,
+    preserveSourceStyles = false,
     observedErrors,
   }: {
     name: string;
@@ -451,6 +513,7 @@ export async function runPageChecks(
     signal?: AbortSignal;
     assignment: QaPlan["assignments"][number];
     screenshotPolicy: QaPlan["screenshots"]["policy"];
+    preserveSourceStyles?: boolean;
     observedErrors?: () => number;
   },
 ) {
@@ -462,8 +525,10 @@ export async function runPageChecks(
   const screenshots: PageScreenshot[] = [];
   const capture = async (id: string, reason: string) => {
     const file = `${sha256(name).slice(0, 16)}-${path.posix.basename(name)}-${id}.png`;
+    const screenshotDir = path.join(output, "screenshots");
+    await fs.mkdir(screenshotDir, { recursive: true });
     const bytes = await page.screenshot({
-      path: path.join(output, "screenshots", file),
+      path: path.join(screenshotDir, file),
       fullPage: true,
       animations: "disabled",
     });
@@ -478,6 +543,7 @@ export async function runPageChecks(
     signal,
     assignment,
     screenshotPolicy,
+    preserveSourceStyles,
     diagnostics,
     cases,
     errorCount,
@@ -488,6 +554,11 @@ export async function runPageChecks(
   };
   try {
     fontSet = await runInitialPageChecks(ctx);
+    const expectedPath = new URL(`${origin}/${name}`).pathname;
+    if (new URL(page.url()).pathname !== expectedPath) {
+      await page.goto(`${origin}/${name}`, { waitUntil: "load" });
+      await ready(page);
+    }
     const expectedBodyText =
       elements(packagedDocument, "body", NS.xhtml)[0]?.textContent ?? "";
     const activeModes = modes.filter((mode) =>
@@ -502,9 +573,14 @@ export async function runPageChecks(
         runModeCheck(ctx, width, mode, expectedBodyText),
       );
     await chain;
+    await page.evaluate(() => {
+      document.getElementById("__quillbind_qa_mode")?.remove();
+    });
+    await page.emulateMedia({ colorScheme: "light" });
     const pagination = await checkPagination(page, packagedDocument, {
       name,
       origin,
+      preserveSourceStyles,
     });
     diagnostics.push(...pagination.diagnostics);
     cases.push(pagination.case);

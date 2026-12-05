@@ -252,7 +252,7 @@ async function azw3AnthologyFixture() {
   };
 }
 
-it("converts MOBI 6 and AZW3 (KF8) to valid EPUB 3.3 and passes EPUBCheck and reading QA", async () => {
+it("converts MOBI 6 and AZW3 (KF8) to valid EPUB 3.4 and passes EPUBCheck and browser QA", async () => {
   const dir = await tempDir();
   const mobi = await mobiAnthologyFixture();
   const azw3 = await azw3AnthologyFixture();
@@ -267,7 +267,7 @@ it("converts MOBI 6 and AZW3 (KF8) to valid EPUB 3.3 and passes EPUBCheck and re
   expect(mobiResult.status).toBe("pass");
   expect(mobiResult.format).toBe("mobi6");
   expect(mobiResult.validation.status).toBe("pass");
-  expect(mobiResult.reading.status).toBe("pass");
+  expect(mobiResult.qa.status).toBe("pass");
   expect(await fs.readFile(mobiPath)).toEqual(mobi.bytes);
   const mobiEpub = await fs.readFile(mobiOut);
   expect(validateInternal(mobiEpub).status).toBe("pass");
@@ -284,7 +284,7 @@ it("converts MOBI 6 and AZW3 (KF8) to valid EPUB 3.3 and passes EPUBCheck and re
   expect(azw3Result.status).toBe("pass");
   expect(azw3Result.format).toBe("kf8");
   expect(azw3Result.validation.status).toBe("pass");
-  expect(azw3Result.reading.status).toBe("pass");
+  expect(azw3Result.qa.status).toBe("pass");
   expect(await fs.readFile(azw3Path)).toEqual(azw3.bytes);
   const azw3Epub = await fs.readFile(azw3Out);
   expect(validateInternal(azw3Epub).status).toBe("pass");
@@ -431,7 +431,7 @@ it("splits MOBI and AZW3 anthologies into independent verified single-volume EPU
     expect(splitResult.volumes).toHaveLength(2);
     for (const vol of splitResult.volumes) {
       expect(vol.validation.status).toBe("pass");
-      expect(vol.reading.status).toBe("pass");
+      expect(vol.qa.status).toBe("pass");
     }
     expect(await fs.readFile(src)).toEqual(fixture.bytes);
   }
@@ -577,7 +577,7 @@ it("applies shared preset themes and opening-paragraph classes to CSS-less MOBI 
   expect(techResult.status).toBe("pass");
   expect(techResult.theme).toBe("technical");
   expect(techResult.validation.status).toBe("pass");
-  expect(techResult.reading.status).toBe("pass");
+  expect(techResult.qa.status).toBe("pass");
   expect(
     inspectBytes(await fs.readFile(techOut), true).entries.get(
       "OEBPS/styles/theme.css",

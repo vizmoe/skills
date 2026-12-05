@@ -224,6 +224,78 @@ class ToolchainPerfAndParallelTests(unittest.TestCase):
         self.assertIn("Trap", units_by_root)
         self.assertFalse(units_by_root["Trap"]["parallel_safe"])
         self.assertIn("CUE_PATH_ESCAPE", {b["code"] for b in units_by_root["Trap"]["blockers"]})
+        self.assertGreaterEqual(part["recommended_concurrency"], 1)
+        self.assertLessEqual(part["recommended_concurrency"], part["parallel_safe_count"])
+        self.assertEqual(part["resource_budget"]["per_worker_memory_mib"], 256)
+        self.assertEqual(part["resource_budget"]["max_workers"], 4)
+
+    def test_partition_concurrency_budget_and_max_workers_cli(self):
+        rec, budget = guard.compute_recommended_concurrency(
+            10, cpu_count=16, usable_memory_bytes=16 * 1024 * 1024 * 1024
+        )
+        self.assertEqual(rec, 4)
+        self.assertEqual(
+            budget,
+            {
+                "per_worker_memory_mib": 256,
+                "cpu_count": 16,
+                "usable_memory_mib": 16384,
+                "max_workers": 4,
+            },
+        )
+        # Low memory clamps to 1 worker.
+        low_mem, _ = guard.compute_recommended_concurrency(
+            10, cpu_count=16, usable_memory_bytes=300 * 1024 * 1024
+        )
+        self.assertEqual(low_mem, 1)
+        # Low CPU clamps to floor(cpu_count / 2).
+        low_cpu, _ = guard.compute_recommended_concurrency(
+            10, cpu_count=4, usable_memory_bytes=8 * 1024 * 1024 * 1024
+        )
+        self.assertEqual(low_cpu, 2)
+        # Explicit max_workers raises the cap up to resource/unit limits.
+        custom, custom_budget = guard.compute_recommended_concurrency(
+            8, max_workers=6, cpu_count=16, usable_memory_bytes=8 * 1024 * 1024 * 1024
+        )
+        self.assertEqual(custom, 6)
+        self.assertEqual(custom_budget["max_workers"], 6)
+        # Zero parallel-safe units yields 0 recommended workers.
+        zero_rec, _ = guard.compute_recommended_concurrency(
+            0, cpu_count=8, usable_memory_bytes=8 * 1024 * 1024 * 1024
+        )
+        self.assertEqual(zero_rec, 0)
+        for bad in (0, -2, True):
+            with self.assertRaises(guard.GuardError):
+                guard.compute_recommended_concurrency(2, max_workers=bad)
+
+        # CLI --max-workers works and rejects invalid values; blocked-only library recommends 0.
+        for rel, content in (("A/01.flac", b"a"), ("B/01.flac", b"b")):
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(content)
+        capped = subprocess.run(
+            [sys.executable, str(SCRIPTS / "library_guard.py"), "partition",
+             "--root", str(self.root), "--max-workers", "1", "--compact"],
+            text=True, capture_output=True, check=True,
+        )
+        capped_data = json.loads(capped.stdout)
+        self.assertEqual(capped_data["recommended_concurrency"], 1)
+        self.assertEqual(capped_data["resource_budget"]["max_workers"], 1)
+
+        invalid = subprocess.run(
+            [sys.executable, str(SCRIPTS / "library_guard.py"), "partition",
+             "--root", str(self.root), "--max-workers", "0", "--compact"],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(invalid.returncode, 2)
+        self.assertEqual(json.loads(invalid.stdout)["issues"][0]["code"], "INVALID_MAX_WORKERS")
+
+        blocked_root = self.root / "blocked_lib"
+        (blocked_root / "Trap").mkdir(parents=True)
+        (blocked_root / "Trap/escape.cue").write_bytes(b'FILE "../../outside.wav" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n')
+        blocked_part = guard.partition(blocked_root)
+        self.assertEqual(blocked_part["parallel_safe_count"], 0)
+        self.assertEqual(blocked_part["recommended_concurrency"], 0)
 
     def test_source_throttle_locked_reserve_concurrent_multi_process(self):
         state_file = self.root / "shared-throttle.json"

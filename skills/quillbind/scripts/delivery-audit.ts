@@ -505,6 +505,7 @@ async function run(): Promise<void> {
       "input-dir": { type: "string" },
       "work-dir": { type: "string" },
       "run-id": { type: "string" },
+      "max-workers": { type: "string" },
       snapshot: { type: "string" },
       plan: { type: "string" },
       before: { type: "string" },
@@ -530,7 +531,7 @@ async function run(): Promise<void> {
     process.stdout.write(
       [
         "delivery-audit.ts snapshot --path FILE_OR_DIR [--path ...] [--output SNAPSHOT.json] [--compact] [--quiet]",
-        "delivery-audit.ts partition --input-dir INBOX_DIR --work-dir WORK_DIR [--run-id ID] [--snapshot SNAPSHOT.json] [--output PLAN.json] [--compact] [--quiet]",
+        "delivery-audit.ts partition --input-dir INBOX_DIR --work-dir WORK_DIR [--run-id ID] [--max-workers N] [--snapshot SNAPSHOT.json] [--output PLAN.json] [--compact] [--quiet]",
         "delivery-audit.ts merge --input WORKER_1.json --input WORKER_2.json [...] [--output MERGED.json] [--compact] [--quiet]",
         "delivery-audit.ts verify-naming --plan NAMING_PLAN.json [--directory TARGET_DIR] [--output AUDIT.json] [--compact] [--quiet]",
         "delivery-audit.ts audit --input REPORT.json [--before SNAPSHOT.json] [--output AUDIT.json] [--report-md REPORT.md] [--compact] [--quiet]",
@@ -560,11 +561,20 @@ async function run(): Promise<void> {
   } else if (positionals[0] === "partition") {
     check(Boolean(values["input-dir"]), "Supply --input-dir INBOX_DIR");
     check(Boolean(values["work-dir"]), "Supply --work-dir WORK_DIR");
+    let maxWorkers: number | undefined;
+    if (values["max-workers"] !== undefined) {
+      check(
+        /^[1-9]\d*$/u.test(values["max-workers"]),
+        "Expected --max-workers to be a positive integer",
+      );
+      maxWorkers = Number.parseInt(values["max-workers"], 10);
+    }
     const plan = await partitionBooks({
       inputDir: values["input-dir"]!,
       workDir: values["work-dir"]!,
       runId: values["run-id"],
       snapshotPath: values.snapshot,
+      maxWorkers,
       compact: writeOpts.compact,
     });
     await writeExclusiveJson(values.output, plan, writeOpts);

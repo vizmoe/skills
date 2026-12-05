@@ -6,7 +6,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from validate_skills import (discover_skills, validate_catalog_docs, validate_dependencies,
                              validate_distribution, validate_documentation, validate_filenames,
-                             validate_frontmatter_order, validate_license, validate_resources, walk)
+                             validate_frontmatter_order, validate_license,
+                             validate_python_requirements, validate_resources, walk)
 
 
 class ProjectLicenseTests(unittest.TestCase):
@@ -233,6 +234,58 @@ class ConventionTests(unittest.TestCase):
                 validate_catalog_docs(root, [skill])
             (root / "README.md").write_text("# Catalog\n- [Demo](docs/skills/demo/README.md)\n")
             validate_catalog_docs(root, [skill])
+
+    def test_python_requirements_alignment_is_enforced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            skill = root / "skills/demo"
+            (skill / "scripts").mkdir(parents=True)
+            (root / "requirements-skill.txt").write_text(
+                "mutagen==1.48.1\npillow==13.0.0\nPyYAML==6.0.3\n"
+            )
+            (skill / "requirements.txt").write_text(
+                "mutagen>=1.47.0\npillow>=11.0.0\nPyYAML>=6.0.0\n"
+            )
+            (skill / "scripts/tool.py").write_text(
+                "#!/usr/bin/env python3\n"
+                "# /// script\n"
+                '# requires-python = ">=3.10"\n'
+                "# dependencies = [\n"
+                '#   "mutagen>=1.47.0",\n'
+                '#   "pillow>=11.0.0",\n'
+                '#   "PyYAML>=6.0.0",\n'
+                "# ]\n"
+                "# ///\n"
+            )
+            validate_python_requirements(root, [skill])
+
+            # Root pin below skill lower bound fails.
+            (root / "requirements-skill.txt").write_text(
+                "mutagen==1.46.0\npillow==13.0.0\nPyYAML==6.0.3\n"
+            )
+            with self.assertRaisesRegex(ValueError, "does not satisfy"):
+                validate_python_requirements(root, [skill])
+
+            # Missing root pin fails.
+            (root / "requirements-skill.txt").write_text("mutagen==1.48.1\npillow==13.0.0\n")
+            with self.assertRaisesRegex(ValueError, "missing from requirements-skill.txt"):
+                validate_python_requirements(root, [skill])
+
+            # PEP 723 inline dependency drifted from skill requirements.txt fails.
+            (root / "requirements-skill.txt").write_text(
+                "mutagen==1.48.1\npillow==13.0.0\nPyYAML==6.0.3\n"
+            )
+            (skill / "scripts/tool.py").write_text(
+                "# /// script\n"
+                '# dependencies = ["mutagen>=1.48.0"]\n'
+                "# ///\n"
+            )
+            with self.assertRaisesRegex(ValueError, "PEP 723"):
+                validate_python_requirements(root, [skill])
+
+    def test_repository_python_requirements_are_aligned(self):
+        root = Path(__file__).resolve().parents[2]
+        validate_python_requirements(root, discover_skills(root))
 
 
 class DistributionBoundaryTests(unittest.TestCase):

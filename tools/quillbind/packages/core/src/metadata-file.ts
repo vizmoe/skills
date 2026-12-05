@@ -1,13 +1,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Document, Element } from "@xmldom/xmldom";
-import { inspectBytes } from "./epub.js";
+import { inspectEntries } from "./epub.js";
 import { unpack, type ZipEntry } from "./zip.js";
 import { maintenanceLimits, patchZip } from "./zip-patch.js";
 import { xml, elements, attr, NS, serialize } from "./xml.js";
 import { checkAbort, fail } from "./errors.js";
 import { readSourceFile } from "./files.js";
-import { sha256 } from "./hash.js";
+import { sha256, sha256File } from "./hash.js";
 import { checkEpubConformance } from "./validate.js";
 import { run } from "./process.js";
 import { repoRoot } from "./runtime.js";
@@ -38,7 +38,9 @@ export function openMetadata(
     strictOcf: format === "epub",
   });
   if (format === "epub") {
-    const info = inspectBytes(bytes, true);
+    const info = inspectEntries(bytes, entries, {
+      skipDocuments: Boolean(options.preserveContent),
+    });
     // Only OPF-only callers can retain scripting without changing its dependencies.
     const unsupported = info.unsupported.filter(
       (reason) =>
@@ -166,7 +168,7 @@ export async function deliverMetadata<Verification = undefined>(
       "OUTPUT_EXISTS",
       "Output already exists or is the original; choose a new path",
     );
-  if (sha256(await readSourceFile(source)) !== options.sourceSha256)
+  if ((await sha256File(source)) !== options.sourceSha256)
     fail("METADATA_STALE", "Source hash changed after planning");
   await fs.mkdir(path.dirname(output), { recursive: true });
   const reports = output + ".reports";
@@ -176,9 +178,11 @@ export async function deliverMetadata<Verification = undefined>(
     path.join(path.dirname(output), ".quillbind-metadata-"),
   );
   const candidate = path.join(staging, `candidate.${options.format}`);
+  const plannedSha256 = sha256(options.bytes);
   try {
     await fs.writeFile(candidate, options.bytes, { flag: "wx" });
     const actual = await readSourceFile(candidate);
+    const actualSha256 = sha256(actual);
     const opened = openMetadata(actual, options.format, options);
     let validation;
     if (options.format === "epub")
@@ -214,9 +218,9 @@ export async function deliverMetadata<Verification = undefined>(
       );
     const verification = await options.verify?.(candidate, reports);
     checkAbort(options.signal);
-    if (sha256(await readSourceFile(source)) !== options.sourceSha256)
+    if ((await sha256File(source)) !== options.sourceSha256)
       fail("METADATA_STALE", "Source hash changed during validation");
-    if (sha256(await readSourceFile(candidate)) !== sha256(options.bytes))
+    if ((await sha256File(candidate)) !== plannedSha256)
       fail("METADATA_STALE", "Candidate changed during validation");
     await fs.link(candidate, output);
     const result = {
@@ -225,7 +229,7 @@ export async function deliverMetadata<Verification = undefined>(
       source: path.resolve(source),
       sourceSha256: options.sourceSha256,
       output,
-      outputSha256: sha256(actual),
+      outputSha256: actualSha256,
       validation,
       ...(verification === undefined ? {} : { verification }),
       metadata: options.report,

@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { repairEpub } from "./repair.js";
+import { createSharedBrowser } from "./qa.js";
 import { atomicWrite, bookOutput, exists } from "./files.js";
 import { json, readJson } from "./json.js";
 import { sha256, sha256File } from "./hash.js";
@@ -117,8 +118,9 @@ export async function repairDirectory(
         fail("REPAIR_BUSY", "Another directory repair owns this output");
       throw error;
     });
+  const sharedBrowser = createSharedBrowser();
   try {
-    const inputs: { file: string; relative: string; hash: string }[] = [];
+    const rawFiles: { file: string; relative: string }[] = [];
     const visitEntry = async (
       directory: string,
       entry: import("node:fs").Dirent,
@@ -140,10 +142,9 @@ export async function repairDirectory(
         /\.epub$/i.test(entry.name) &&
         !/\.candidate\.epub$/i.test(entry.name)
       )
-        inputs.push({
+        rawFiles.push({
           file,
           relative: path.relative(source, file),
-          hash: await sha256File(file),
         });
     };
     const visit = async (directory: string) => {
@@ -157,7 +158,21 @@ export async function repairDirectory(
       await visitChain;
     };
     await visit(source);
-    if (!inputs.length) fail("INPUT_EMPTY", "No original EPUB files found");
+    if (!rawFiles.length) fail("INPUT_EMPTY", "No original EPUB files found");
+    const inputs: { file: string; relative: string; hash: string }[] =
+      new Array(rawFiles.length);
+    let hashNext = 0;
+    const hashWorker = async () => {
+      while (hashNext < rawFiles.length) {
+        checkAbort(options.signal);
+        const idx = hashNext++;
+        const item = rawFiles[idx]!;
+        inputs[idx] = { ...item, hash: await sha256File(item.file) };
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(4, rawFiles.length) }, hashWorker),
+    );
     const results: (DirectoryRepairEntry | undefined)[] = new Array(
       inputs.length,
     );
@@ -250,6 +265,7 @@ export async function repairDirectory(
         const result = await repairEpub(item.file, {
           output: target,
           reports: directory,
+          sharedBrowser,
           signal: options.signal,
         });
         return {
@@ -317,6 +333,7 @@ export async function repairDirectory(
     checkAbort(options.signal);
     return result;
   } finally {
+    await sharedBrowser.close().catch(() => {});
     await lock.close();
     await fs.unlink(lockfile);
   }

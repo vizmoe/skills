@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -202,6 +203,45 @@ function sameFigureHashes(
   return stable(a ?? {}) === stable(b ?? {});
 }
 
+async function withLedgerLock<T>(
+  ledgerPath: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const lockPath = `${ledgerPath}.lock`;
+  await fs.mkdir(path.dirname(ledgerPath), { recursive: true });
+  let handle: fs.FileHandle | undefined;
+  const maxAttempts = 60;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      handle = await fs.open(lockPath, "wx");
+      await handle.writeFile(
+        JSON.stringify({ pid: process.pid, startedAt: Date.now() }) + "\n",
+      );
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      // Clear stale lockfiles left by crashed workers older than 5 minutes.
+      const st = await fs.stat(lockPath).catch(() => null);
+      if (st && Date.now() - st.mtimeMs > 5 * 60 * 1000) {
+        await fs.unlink(lockPath).catch(() => {});
+        continue;
+      }
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(250, 15 * (attempt + 1))),
+      );
+    }
+  }
+  if (!handle) {
+    fail("LEDGER_BUSY", `Timed out waiting for PDF ledger lock: ${lockPath}`);
+  }
+  try {
+    return await fn();
+  } finally {
+    await handle.close().catch(() => {});
+    await fs.unlink(lockPath).catch(() => {});
+  }
+}
+
 async function writeLedgerAtomic(
   targetPath: string,
   ledger: PdfLedgerFile,
@@ -214,7 +254,7 @@ async function writeLedgerAtomic(
     await fs.writeFile(targetPath, payload, { flag: "wx" });
     return;
   }
-  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
   await fs.writeFile(tmpPath, payload, "utf8");
   await fs.rename(tmpPath, targetPath);
 }
@@ -297,6 +337,22 @@ export async function syncPdfLedger(
   } = {},
 ): Promise<PdfLedgerSummary> {
   const resolvedLedger = path.resolve(ledgerFile);
+  return withLedgerLock(resolvedLedger, async () =>
+    syncPdfLedgerLocked(resolvedLedger, options),
+  );
+}
+
+async function syncPdfLedgerLocked(
+  resolvedLedger: string,
+  options: {
+    shards?: string;
+    spec?: string;
+    verification?: string;
+    renderManifest?: string;
+    blockedPages?: string;
+    output?: string;
+  },
+): Promise<PdfLedgerSummary> {
   const parsed = pdfLedgerFileSchema.safeParse(
     await readJson<unknown>(resolvedLedger),
   );

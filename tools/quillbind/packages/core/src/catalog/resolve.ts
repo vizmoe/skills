@@ -387,19 +387,26 @@ export async function collectCatalog(
       "No selected catalog provider supports the supplied query",
     );
 
-  const state: CatalogCollectState = {
+  const slots: CatalogCollectState[] = providers.map(() => ({
     requests: [],
     records: [],
     providerDiagnostics: [],
     succeeded: 0,
-  };
-  let chain = Promise.resolve();
-  for (const provider of providers) {
-    chain = chain.then(() =>
-      collectSingleProvider(provider, query, options, state),
-    );
+  }));
+  const settled = await Promise.allSettled(
+    providers.map((provider, index) =>
+      collectSingleProvider(provider, query, options, slots[index]!),
+    ),
+  );
+  for (const outcome of settled) {
+    if (outcome.status === "rejected") throw outcome.reason;
   }
-  await chain;
+  const state: CatalogCollectState = {
+    requests: slots.flatMap((slot) => slot.requests),
+    records: slots.flatMap((slot) => slot.records),
+    providerDiagnostics: slots.flatMap((slot) => slot.providerDiagnostics),
+    succeeded: slots.reduce((total, slot) => total + slot.succeeded, 0),
+  };
 
   if (state.succeeded === 0)
     fail(

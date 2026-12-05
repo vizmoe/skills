@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { inspectBytes } from "../epub.js";
@@ -85,7 +86,7 @@ export async function buildBilingualEpub(
   await fs.mkdir(path.dirname(resolvedOutput), { recursive: true });
   await fs.mkdir(reportsDir, { recursive: true });
 
-  const candidate = `${resolvedOutput}.${Date.now()}.candidate.epub`;
+  const candidate = `${resolvedOutput}.${randomUUID()}.candidate.epub`;
   try {
     if (options.release) {
       const env = await doctor();

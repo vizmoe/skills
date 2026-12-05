@@ -3,6 +3,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { checkAbort, fail } from "./errors.js";
 import { sha256 } from "./hash.js";
 import { stable } from "./json.js";
+import { zhconvertNotice } from "./runtime.js";
+export { zhconvertNotice } from "./runtime.js";
 import {
   normalizeZhconvertGlossary,
   type NormalizedZhconvertGlossary,
@@ -42,8 +44,6 @@ export const conversionLanguages: Record<ConversionTarget, string> = {
   taiwan: "zh-Hant-TW",
   hongkong: "zh-Hant-HK",
 };
-export const zhconvertNotice =
-  "本程式使用了繁化姬的 API 服務；繁化姬商用必須付費。https://zhconvert.org/";
 export function conversionTarget(value: string): ConversionTarget {
   if (!conversionTargets.includes(value as ConversionTarget))
     fail("CONVERSION_TARGET", `Choose ${conversionTargets.join(", ")}`);
@@ -163,27 +163,37 @@ interface ConversionBatch {
   text: string;
 }
 
+function formEncodedLength(value: string): number {
+  return new URLSearchParams({ text: value }).toString().length - 5;
+}
+
 function buildConversionBatches(
   pieces: ConversionPiece[],
   nonce: string,
   limit: number,
-  encodeForm: (text: string) => string,
+  baseFormLength: number,
 ): ConversionBatch[] {
   const marker = (index: number) => `\n<<<quillbind:${nonce}:${index}>>>\n`;
   const batches: ConversionBatch[] = [];
   let start = 0;
   while (start < pieces.length) {
-    let text = marker(0);
+    const firstMarker = marker(0);
+    const parts: string[] = [firstMarker];
+    let encodedLen = baseFormLength + formEncodedLength(firstMarker);
     let end = start;
     while (end < pieces.length) {
-      const next = text + pieces[end].text + marker(end - start + 1);
-      if (encodeForm(next).length > limit) break;
-      text = next;
+      const pieceText = pieces[end]!.text;
+      const nextMarker = marker(end - start + 1);
+      const delta =
+        formEncodedLength(pieceText) + formEncodedLength(nextMarker);
+      if (encodedLen + delta > limit) break;
+      parts.push(pieceText, nextMarker);
+      encodedLen += delta;
       end++;
     }
     if (end === start)
       fail("ZHCONVERT_LIMIT", "Service request limit cannot fit a text chunk");
-    batches.push({ start, end, text });
+    batches.push({ start, end, text: parts.join("") });
     start = end;
   }
   return batches;
@@ -193,7 +203,7 @@ function unpackFramedBatch(
   convertedText: string,
   batch: ConversionBatch,
   pieces: ConversionPiece[],
-  outputs: string[],
+  pieceOutputs: string[],
   nonce: string,
 ) {
   const pattern = new RegExp(
@@ -217,7 +227,7 @@ function unpackFramedBatch(
     const value = convertedText.slice(left.index + left[0].length, right.index);
     if (!value && pieces[i].text)
       fail("ZHCONVERT_RESPONSE", "API removed a nonempty text chunk");
-    outputs[pieces[i].index] += value;
+    pieceOutputs[i] = value;
   }
 }
 
@@ -451,17 +461,42 @@ export class ZhconvertSession {
       const pieces = missing.flatMap((text, index) =>
         chunks(text, chunkBytes).map((part) => ({ text: part, index })),
       );
-      const outputs = missing.map(() => "");
+      const pieceOutputs: string[] = new Array(pieces.length).fill("");
       const nonce = createFramingNonce(missing);
-      const batches = buildConversionBatches(pieces, nonce, limit, (text) =>
-        this.form(text),
+      const batches = buildConversionBatches(
+        pieces,
+        nonce,
+        limit,
+        this.form("").length,
       );
-      let chain = Promise.resolve();
-      for (const batch of batches)
-        chain = chain.then(() =>
-          this.translateBatch(batch, pieces, outputs, nonce),
-        );
-      await chain;
+      let nextBatch = 0;
+      const concurrency = Math.min(2, batches.length);
+      let firstError: Error | undefined;
+      const runBatchWorker = async () => {
+        while (nextBatch < batches.length && firstError === undefined) {
+          checkAbort(this.options.signal);
+          const batch = batches[nextBatch++]!;
+          await this.translateBatch(batch, pieces, pieceOutputs, nonce);
+        }
+      };
+      const settledBatches = await Promise.allSettled(
+        Array.from({ length: concurrency }, () =>
+          runBatchWorker().catch((error: unknown) => {
+            const err =
+              error instanceof Error ? error : new Error(String(error));
+            firstError ??= err;
+            throw err;
+          }),
+        ),
+      );
+      if (firstError !== undefined) throw firstError;
+      for (const outcome of settledBatches) {
+        if (outcome.status === "rejected") throw outcome.reason;
+      }
+      const outputs = missing.map(() => "");
+      for (let i = 0; i < pieces.length; i++) {
+        outputs[pieces[i]!.index] += pieceOutputs[i]!;
+      }
       missing.forEach((text, index) => this.cache.set(text, outputs[index]));
     }
     return values.map((value) => this.cache.get(value) ?? value);

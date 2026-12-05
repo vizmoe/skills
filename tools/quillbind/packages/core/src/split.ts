@@ -12,7 +12,11 @@ import { atomicWrite, readSourceFile } from "./files.js";
 import { inspectBytes } from "./epub.js";
 import { isKindleBytes, isKindlePath, unpackKindle } from "./kindle.js";
 import { checkEpubConformance } from "./validate.js";
-import { runInspectedQa } from "./qa.js";
+import {
+  createSharedBrowser,
+  runInspectedQa,
+  type SharedBrowserHandle,
+} from "./qa.js";
 import { coverQa } from "./cover-qa.js";
 import { coverImage } from "./cover-image.js";
 import type { z } from "zod";
@@ -330,6 +334,7 @@ async function verifyStagedVolume(
   staging: string,
   reports: string,
   output: string,
+  sharedBrowser: SharedBrowserHandle,
   signal?: AbortSignal,
 ) {
   checkAbort(signal);
@@ -348,6 +353,7 @@ async function verifyStagedVolume(
       screenshots: "failures-only",
       preserveSourceStyles: true,
       reports: path.join(volumeReports, "qa"),
+      sharedBrowser,
       signal,
     }),
   ]);
@@ -376,6 +382,7 @@ async function verifyStagedVolume(
         },
         path.join(volumeReports, "cover"),
         signal,
+        { sharedBrowser, info: volumeInfo },
       )
     : null;
   return {
@@ -423,33 +430,66 @@ export async function splitEpub(
   );
   const published: string[] = [];
   let claimed = false;
+  const sharedBrowser = createSharedBrowser();
   try {
     await json(path.join(reports, "plan.json"), options.plan);
     await json(path.join(reports, "coverage.json"), result.report);
-    const volumes: Awaited<ReturnType<typeof verifyStagedVolume>>[] = [];
-    await runSequential(result.volumes, async (volume) => {
-      volumes.push(
-        await verifyStagedVolume(
-          volume,
+    const volumeSlots: (
+      Awaited<ReturnType<typeof verifyStagedVolume>> | undefined
+    )[] = new Array(result.volumes.length);
+    let nextVolume = 0;
+    const concurrency = Math.min(2, result.volumes.length);
+    const batchAbort = new AbortController();
+    const volumeSignal = options.signal
+      ? AbortSignal.any([options.signal, batchAbort.signal])
+      : batchAbort.signal;
+    let firstError: Error | undefined;
+    const volumeWorker = async () => {
+      while (nextVolume < result.volumes.length) {
+        checkAbort(volumeSignal);
+        const index = nextVolume++;
+        volumeSlots[index] = await verifyStagedVolume(
+          result.volumes[index]!,
           staging,
           reports,
           output,
-          options.signal,
-        ),
-      );
-    });
+          sharedBrowser,
+          volumeSignal,
+        );
+      }
+    };
+    const settledVolumes = await Promise.allSettled(
+      Array.from({ length: concurrency }, () =>
+        volumeWorker().catch((error: unknown) => {
+          const err = error instanceof Error ? error : new Error(String(error));
+          firstError ??= err;
+          batchAbort.abort();
+          throw err;
+        }),
+      ),
+    );
+    if (firstError !== undefined) throw firstError;
+    for (const outcome of settledVolumes) {
+      if (outcome.status === "rejected") throw outcome.reason;
+    }
+    const volumes = volumeSlots.filter(
+      (item): item is Awaited<ReturnType<typeof verifyStagedVolume>> =>
+        item !== undefined,
+    );
     if ((await sha256File(file)) !== sha256(bytes))
       fail("SPLIT_STALE", "Source changed during verification");
-    await runSequential(volumes, async (volume) => {
-      const stagedSha = await sha256File(
-        path.join(staging, `${volume.key}.epub`),
-      );
-      if (stagedSha !== volume.sha256)
+    const stagedHashes = await Promise.all(
+      volumes.map((volume) =>
+        sha256File(path.join(staging, `${volume.key}.epub`)),
+      ),
+    );
+    for (const [index, volume] of volumes.entries()) {
+      if (stagedHashes[index] !== volume.sha256)
         fail(
           "SPLIT_STALE",
           `Candidate changed before batch delivery: ${volume.key}`,
         );
-    });
+    }
     checkAbort(options.signal);
     await fs.mkdir(output);
     claimed = true;
@@ -497,6 +537,7 @@ export async function splitEpub(
     });
     throw error;
   } finally {
+    await sharedBrowser.close().catch(() => {});
     await fs.rm(staging, { recursive: true, force: true });
   }
 }

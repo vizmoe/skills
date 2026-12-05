@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { chromium, type Page } from "@playwright/test";
+import { chromium, type Browser, type Page } from "@playwright/test";
 import { runPageChecks } from "./qa-page.js";
 import {
   planQa,
@@ -51,9 +51,63 @@ export interface QaReport {
     notClaimed: string[];
   };
 }
+export interface SharedBrowserHandle {
+  acquire: (signal?: AbortSignal) => Promise<Browser>;
+  close: () => Promise<void>;
+}
+
+/** Lazily launches one Chromium instance shared across books/volumes and closes it once. */
+export function createSharedBrowser(): SharedBrowserHandle {
+  let launching: Promise<Browser> | undefined;
+  let closing: Promise<void> | undefined;
+  const launch = async (signal?: AbortSignal): Promise<Browser> => {
+    checkAbort(signal);
+    const executablePath = await browserPath();
+    checkAbort(signal);
+    return chromium
+      .launch({ executablePath, headless: true, timeout: 30000 })
+      .catch((error: unknown) => {
+        checkAbort(signal);
+        fail(
+          "ENVIRONMENT_ERROR",
+          `Chromium could not start: ${String(error)}`,
+          {
+            tool: "chromium",
+            reason: "launch-failed",
+          },
+        );
+      });
+  };
+  return {
+    acquire: (signal?: AbortSignal) => {
+      checkAbort(signal);
+      if (!launching) {
+        launching = launch(signal).catch((error) => {
+          launching = undefined;
+          throw error;
+        });
+      }
+      return launching;
+    },
+    close: () => {
+      if (!launching) return Promise.resolve();
+      const pending = launching;
+      return (closing ??= pending.then(
+        (browser) => browser.close(),
+        () => undefined,
+      ));
+    },
+  };
+}
+
 export async function runQa(
   file: string,
-  options: QaOptions & { reports?: string; signal?: AbortSignal } = {},
+  options: QaOptions & {
+    reports?: string;
+    signal?: AbortSignal;
+    browser?: Browser;
+    sharedBrowser?: SharedBrowserHandle;
+  } = {},
 ): Promise<QaReport> {
   checkAbort(options.signal);
   const bytes = await readSourceFile(file);
@@ -91,8 +145,27 @@ interface QaRunState {
   fontSet: string[];
 }
 
+interface AssignmentOutcome {
+  diagnostics: Diagnostic[];
+  cases: unknown[];
+  screenshots: QaScreenshot[];
+  execution?: {
+    document: string;
+    plannedCases: number;
+    executedCases: number;
+  };
+  axeFailures: number;
+  fontSet: string[];
+}
+
+interface ActivePageState {
+  doc: string;
+  errors: Diagnostic[];
+}
+
 async function runDocumentAssignment(
   page: Page,
+  pageState: ActivePageState,
   info: EpubInspection,
   assignment: QaPlan["assignments"][number],
   contextOptions: {
@@ -101,22 +174,20 @@ async function runDocumentAssignment(
     plan: QaPlan;
     preserveSourceStyles: boolean;
     signal?: AbortSignal;
-    state: QaRunState;
-    setCurrentDoc: (name: string) => void;
   },
-) {
-  const {
-    origin,
-    output,
-    plan,
-    preserveSourceStyles,
-    signal,
-    state,
-    setCurrentDoc,
-  } = contextOptions;
+): Promise<AssignmentOutcome> {
+  const { origin, output, plan, preserveSourceStyles, signal } = contextOptions;
   const name = assignment.path;
   checkAbort(signal);
-  setCurrentDoc(name);
+  pageState.doc = name;
+  pageState.errors = [];
+  const outcome: AssignmentOutcome = {
+    diagnostics: [],
+    cases: [],
+    screenshots: [],
+    axeFailures: 0,
+    fontSet: [],
+  };
   try {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.emulateMedia({ colorScheme: "light" });
@@ -128,54 +199,78 @@ async function runDocumentAssignment(
       assignment,
       screenshotPolicy: plan.screenshots.policy,
       preserveSourceStyles,
-      observedErrors: () =>
-        state.diagnostics.filter((item) => item.source === name).length,
+      observedErrors: () => pageState.errors.length,
     });
-    state.diagnostics.push(...evidence.diagnostics);
-    state.cases.push(...evidence.cases);
-    state.axeFailures += evidence.axeFailures;
-    state.fontSet = evidence.fontSet;
-    state.screenshots.push(...evidence.screenshots);
-    state.execution.push({
+    outcome.diagnostics.push(...pageState.errors, ...evidence.diagnostics);
+    outcome.cases.push(...evidence.cases);
+    outcome.axeFailures += evidence.axeFailures;
+    outcome.fontSet = evidence.fontSet;
+    outcome.screenshots.push(...evidence.screenshots);
+    outcome.execution = {
       document: name,
       plannedCases: assignment.modes.length * plan.viewports.length + 1,
       executedCases: evidence.cases.length,
-    });
+    };
   } catch (error) {
     checkAbort(signal);
-    state.diagnostics.push(diagnostic("QA_EXECUTION", String(error), name));
+    outcome.diagnostics.push(
+      ...pageState.errors,
+      diagnostic("QA_EXECUTION", String(error), name),
+    );
   }
+  return outcome;
 }
 
 /** Internal gate entry: validateInternal(info) must pass before opening a browser. */
 export async function runInspectedQa(
   file: string,
   info: EpubInspection,
-  options: QaOptions & { reports?: string; signal?: AbortSignal } = {},
+  options: QaOptions & {
+    reports?: string;
+    signal?: AbortSignal;
+    browser?: Browser;
+    sharedBrowser?: SharedBrowserHandle;
+  } = {},
 ): Promise<QaReport> {
   checkAbort(options.signal);
   const plan = planQa(inspectedQaDocuments(info), options);
-  const output = options.reports ?? path.join(path.dirname(file), "reports/qa");
+  const output =
+    options.reports ?? path.join(`${path.resolve(file)}.reports`, "qa");
   await fs.rm(path.join(output, "screenshots"), {
     recursive: true,
     force: true,
   });
-  const executablePath = await browserPath();
-  checkAbort(options.signal);
-  const browser = await chromium
-    .launch({ executablePath, headless: true, timeout: 30000 })
-    .catch((error: unknown) => {
-      checkAbort(options.signal);
-      fail("ENVIRONMENT_ERROR", `Chromium could not start: ${String(error)}`, {
-        tool: "chromium",
-        reason: "launch-failed",
+  const ownedBrowser = !options.browser && !options.sharedBrowser;
+  let browser: Browser;
+  if (options.browser) {
+    browser = options.browser;
+  } else if (options.sharedBrowser) {
+    browser = await options.sharedBrowser.acquire(options.signal);
+  } else {
+    const executablePath = await browserPath();
+    checkAbort(options.signal);
+    browser = await chromium
+      .launch({ executablePath, headless: true, timeout: 30000 })
+      .catch((error: unknown) => {
+        checkAbort(options.signal);
+        fail(
+          "ENVIRONMENT_ERROR",
+          `Chromium could not start: ${String(error)}`,
+          {
+            tool: "chromium",
+            reason: "launch-failed",
+          },
+        );
       });
-    });
+  }
   let server: Awaited<ReturnType<typeof serveEpub>> | undefined;
+  let activeContext: Awaited<ReturnType<Browser["newContext"]>> | undefined;
   let browserClosing: Promise<void> | undefined;
-  const closeBrowser = () => (browserClosing ??= browser.close());
+  const closeBrowser = () =>
+    ownedBrowser ? (browserClosing ??= browser.close()) : Promise.resolve();
   const onAbort = () => {
-    void closeBrowser().catch(() => {});
+    if (ownedBrowser) void closeBrowser().catch(() => {});
+    else void activeContext?.close().catch(() => {});
   };
   options.signal?.addEventListener("abort", onAbort, { once: true });
   const state: QaRunState = {
@@ -192,7 +287,7 @@ export async function runInspectedQa(
     server = await serveEpub(info);
     const origin = server.origin;
     browserVersion = browser.version();
-    // Reuse a single BrowserContext and Page across documents to avoid per-chapter context churn.
+    // Reuse one BrowserContext with up to 2 Pages so multi-chapter QA runs concurrently while preserving deterministic report order.
     const context = await browser.newContext({
       viewport: { width: 390, height: 844 },
       deviceScaleFactor: 1,
@@ -201,57 +296,78 @@ export async function runInspectedQa(
       serviceWorkers: "block",
       javaScriptEnabled: true,
     });
-    let currentDoc = "";
+    activeContext = context;
+    const pageStates = new Map<Page, ActivePageState>();
+    const unmappedDiagnostics: Diagnostic[] = [];
     try {
       await context.route("**/*", async (route) => {
         const url = new URL(route.request().url());
         if (url.origin !== origin) {
-          state.diagnostics.push(
-            diagnostic(
-              "QA_NETWORK",
-              "Blocked unexpected browser request",
-              currentDoc,
-            ),
+          let active: ActivePageState | undefined;
+          try {
+            active = pageStates.get(route.request().frame().page());
+          } catch {
+            active = undefined;
+          }
+          const issue = diagnostic(
+            "QA_NETWORK",
+            "Blocked unexpected browser request",
+            active?.doc ?? "",
           );
+          if (active) active.errors.push(issue);
+          else unmappedDiagnostics.push(issue);
           await route.abort();
         } else await route.continue();
       });
-      const page = await context.newPage();
-      page.on("pageerror", (error) =>
-        state.diagnostics.push(
-          diagnostic("QA_SCRIPT", error.message, currentDoc),
-        ),
-      );
-      page.on("response", (response) => {
-        if (response.status() >= 400)
-          state.diagnostics.push(
-            diagnostic(
-              "QA_RESOURCE",
-              `HTTP ${response.status()}: ${new URL(response.url()).pathname}`,
-              currentDoc,
-            ),
-          );
-      });
-      let chain = Promise.resolve();
-      for (const assignment of plan.assignments)
-        chain = chain.then(() =>
-          runDocumentAssignment(page, info, assignment, {
-            origin,
-            output,
-            plan,
-            preserveSourceStyles: Boolean(options.preserveSourceStyles),
-            signal: options.signal,
-            state,
-            setCurrentDoc: (doc) => {
-              currentDoc = doc;
-            },
-          }),
+      const slots: AssignmentOutcome[] = [];
+      if (plan.assignments.length > 0) {
+        // Keep one Page per BrowserContext to avoid renderer-process contention and /dev/shm pressure under parallel workers.
+        const page = await context.newPage();
+        const pageState: ActivePageState = { doc: "", errors: [] };
+        pageStates.set(page, pageState);
+        page.on("pageerror", (error) =>
+          pageState.errors.push(
+            diagnostic("QA_SCRIPT", error.message, pageState.doc),
+          ),
         );
-      await chain;
+        page.on("response", (response) => {
+          if (response.status() >= 400)
+            pageState.errors.push(
+              diagnostic(
+                "QA_RESOURCE",
+                `HTTP ${response.status()}: ${new URL(response.url()).pathname}`,
+                pageState.doc,
+              ),
+            );
+        });
+        for (const assignment of plan.assignments) {
+          checkAbort(options.signal);
+          slots.push(
+            await runDocumentAssignment(page, pageState, info, assignment, {
+              origin,
+              output,
+              plan,
+              preserveSourceStyles: Boolean(options.preserveSourceStyles),
+              signal: options.signal,
+            }),
+          );
+        }
+      }
+      state.diagnostics.push(...unmappedDiagnostics);
+      for (const slot of slots) {
+        if (!slot) continue;
+        state.diagnostics.push(...slot.diagnostics);
+        state.cases.push(...slot.cases);
+        state.screenshots.push(...slot.screenshots);
+        if (slot.execution) state.execution.push(slot.execution);
+        state.axeFailures += slot.axeFailures;
+        if (slot.fontSet.length) state.fontSet = slot.fontSet;
+      }
     } finally {
+      activeContext = undefined;
       await context.close().catch((error: unknown) => {
         state.diagnostics.push(
-          diagnostic("QA_CONTEXT_CLOSE", String(error), currentDoc),
+          diagnostic("QA_CONTEXT_CLOSE", String(error), ""),
         );
       });
     }

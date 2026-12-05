@@ -24,7 +24,8 @@ import {
   checkEpubConformance,
   compatibilityLint,
 } from "./validate.js";
-import { runInspectedQa } from "./qa.js";
+import type { Browser } from "@playwright/test";
+import { runInspectedQa, type SharedBrowserHandle } from "./qa.js";
 import {
   ncxXml,
   serialize,
@@ -565,7 +566,13 @@ export function applyRepair(
 }
 export async function repairEpub(
   file: string,
-  options: { output: string; reports?: string; signal?: AbortSignal },
+  options: {
+    output: string;
+    reports?: string;
+    signal?: AbortSignal;
+    browser?: Browser;
+    sharedBrowser?: SharedBrowserHandle;
+  },
 ) {
   const output = path.resolve(options.output);
   if (path.resolve(file) === output || (await exists(output)))
@@ -575,9 +582,7 @@ export async function repairEpub(
     );
   const bytes = await readSourceFile(file);
   const inputSha256 = sha256(bytes);
-  const reports = path.resolve(
-    options.reports ?? path.join(path.dirname(output), "reports"),
-  );
+  const reports = path.resolve(options.reports ?? `${output}.reports`);
   await fs.mkdir(reports, { recursive: true });
   const summary = new ReleaseReporter(reports, "repair", path.resolve(file));
   const candidate = output + `.${summary.runId}.candidate.epub`;
@@ -613,13 +618,36 @@ export async function repairEpub(
     await fs.writeFile(candidate, applied.bytes, { flag: "wx" });
     let gates: unknown;
     if (hasScriptedPreserve) {
+      const [confOut, appleOut, kindleOut, browserOut] =
+        await Promise.allSettled([
+          checkEpubConformance(candidate, { reports, signal: options.signal }),
+          compatibilityLint(applied.inspected, "apple-books"),
+          compatibilityLint(applied.inspected, "kindle"),
+          runInspectedQa(candidate, applied.inspected, {
+            coverage: "stratified",
+            screenshots: "failures-only",
+            preserveSourceStyles: true,
+            reports: path.join(reports, "qa"),
+            signal: options.signal,
+            browser: options.browser,
+            sharedBrowser: options.sharedBrowser,
+          }),
+        ]);
+      const unwrap = async <T>(res: PromiseSettledResult<T>): Promise<T> => {
+        if (res.status === "rejected") throw res.reason;
+        return res.value;
+      };
       const conformance = await summary.check("conformance", () =>
-        checkEpubConformance(candidate, { reports, signal: options.signal }),
+        unwrap(confOut),
       );
       if (conformance.status === "fail")
         fail("VALIDATION_FAILED", "EPUB 3.4 validation failed", conformance);
-      const apple = await summary.check("apple-books", async () => {
-        const lint = await compatibilityLint(applied.inspected, "apple-books");
+      const advisory = async (
+        res: PromiseSettledResult<
+          Awaited<ReturnType<typeof compatibilityLint>>
+        >,
+      ) => {
+        const lint = await unwrap(res);
         return {
           ...lint,
           status: "pass" as const,
@@ -631,34 +659,16 @@ export async function repairEpub(
             severity: "warning" as const,
           })),
         };
-      });
-      const kindle = await summary.check("kindle", async () => {
-        const lint = await compatibilityLint(applied.inspected, "kindle");
-        return {
-          ...lint,
-          status: "pass" as const,
-          distribution: lint.diagnostics.length
-            ? ("warning" as const)
-            : lint.distribution,
-          diagnostics: lint.diagnostics.map((d) => ({
-            ...d,
-            severity: "warning" as const,
-          })),
-        };
-      });
+      };
+      const apple = await summary.check("apple-books", () =>
+        advisory(appleOut),
+      );
+      const kindle = await summary.check("kindle", () => advisory(kindleOut));
       await summary.check("accessibility", async () => ({
         status: "pass" as const,
         message: "Scripted note dependencies preserved; run epub check-notes",
       }));
-      const browser = await summary.check("browser", () =>
-        runInspectedQa(candidate, applied.inspected, {
-          coverage: "stratified",
-          screenshots: "failures-only",
-          preserveSourceStyles: true,
-          reports: path.join(reports, "qa"),
-          signal: options.signal,
-        }),
-      );
+      const browser = await summary.check("browser", () => unwrap(browserOut));
       if (browser.status === "fail")
         fail("QA_FAILED", "Scripted-note EPUB failed browser QA", browser);
       gates = {
@@ -674,6 +684,8 @@ export async function repairEpub(
         reporter: summary,
         inspection: applied.inspected,
         byteLength: applied.bytes.length,
+        browser: options.browser,
+        sharedBrowser: options.sharedBrowser,
       });
     }
     const equal = await summary.check("reproducibility", async () => {

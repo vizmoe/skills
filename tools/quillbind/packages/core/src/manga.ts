@@ -1,10 +1,12 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { readBookWalkerLock } from "./bookwalker.js";
 import { comicInfo } from "./comicinfo.js";
 import {
   readScans,
+  verifyScanSourceUnchanged,
   boundedRead,
   mangaLimits,
   type Scan,
@@ -79,25 +81,10 @@ interface EncodeState {
   encodedBytes: number;
 }
 
-async function encodeSingleMangaPage(
-  state: EncodeState,
-  scan: Scan,
-  index: number,
-  temporary: string,
-  codec: Awaited<ReturnType<typeof jxlTools>>,
-  signal?: AbortSignal,
-) {
-  checkAbort(signal);
-  const directory = path.join(temporary, String(index));
-  await fs.mkdir(directory);
-  const result = await encodePage(scan, directory, codec, signal);
-  state.encodedBytes += result.bytes.length;
-  if (state.encodedBytes > mangaLimits.totalBytes)
-    fail("MANGA_LIMIT", "Encoded pages exceed the CBZ byte limit");
-  const page = `${String(index + 1).padStart(5, "0")}.jxl`;
-  state.entries.set(page, result.bytes);
-  state.pages.push({ ...result.evidence, page });
-  await fs.rm(directory, { recursive: true });
+interface EncodedPageSlot {
+  page: string;
+  bytes: Uint8Array;
+  evidence: EncodedPageEvidence;
 }
 
 async function encodeMangaPages(
@@ -105,19 +92,64 @@ async function encodeMangaPages(
   temporary: string,
   codec: Awaited<ReturnType<typeof jxlTools>>,
   signal?: AbortSignal,
-) {
-  const state: EncodeState = {
-    entries: new Map<string, Uint8Array>(),
-    pages: [],
-    encodedBytes: 0,
+): Promise<EncodeState> {
+  const slots: (EncodedPageSlot | undefined)[] = new Array(scanPages.length);
+  let encodedBytes = 0;
+  let nextIndex = 0;
+  const concurrency = Math.min(
+    4,
+    Math.max(1, os.availableParallelism()),
+    scanPages.length,
+  );
+  const batchAbort = new AbortController();
+  const workerSignal = signal
+    ? AbortSignal.any([signal, batchAbort.signal])
+    : batchAbort.signal;
+  let firstError: Error | undefined;
+  const worker = async () => {
+    while (nextIndex < scanPages.length) {
+      checkAbort(workerSignal);
+      const index = nextIndex++;
+      const scan = scanPages[index]!;
+      const directory = path.join(temporary, String(index));
+      await fs.mkdir(directory);
+      const result = await encodePage(scan, directory, codec, workerSignal);
+      // Release raw scan bytes once encoded to keep peak memory bounded on large volumes.
+      scanPages[index] = { name: scan.name, bytes: Buffer.alloc(0) };
+      encodedBytes += result.bytes.length;
+      if (encodedBytes > mangaLimits.totalBytes)
+        fail("MANGA_LIMIT", "Encoded pages exceed the CBZ byte limit");
+      const page = `${String(index + 1).padStart(5, "0")}.jxl`;
+      slots[index] = {
+        page,
+        bytes: result.bytes,
+        evidence: { ...result.evidence, page },
+      };
+      await fs.rm(directory, { recursive: true });
+    }
   };
-  let chain = Promise.resolve();
-  for (const [index, scan] of scanPages.entries())
-    chain = chain.then(() =>
-      encodeSingleMangaPage(state, scan, index, temporary, codec, signal),
-    );
-  await chain;
-  return state;
+  const settled = await Promise.allSettled(
+    Array.from({ length: concurrency }, () =>
+      worker().catch((error: unknown) => {
+        const err = error instanceof Error ? error : new Error(String(error));
+        firstError ??= err;
+        batchAbort.abort();
+        throw err;
+      }),
+    ),
+  );
+  if (firstError !== undefined) throw firstError;
+  for (const outcome of settled) {
+    if (outcome.status === "rejected") throw outcome.reason;
+  }
+  const entries = new Map<string, Uint8Array>();
+  const pages: EncodedPageEvidence[] = [];
+  for (const slot of slots) {
+    if (!slot) continue;
+    entries.set(slot.page, slot.bytes);
+    pages.push(slot.evidence);
+  }
+  return { entries, pages, encodedBytes };
 }
 
 function verifyMangaArchive(entries: Map<string, Uint8Array>, bytes: Buffer) {
@@ -205,11 +237,15 @@ export async function packageManga(
     entries.set("quillbind.json", Buffer.from(stable(provenance) + "\n"));
     const bytes = packArchive(entries, 946684800, { store: true });
     verifyMangaArchive(entries, bytes);
-    const current = await readScans(input, options);
-    if (
-      current.sourceDigest !== scans.sourceDigest ||
-      current.archiveSha256 !== scans.archiveSha256
-    )
+    const unchanged = await verifyScanSourceUnchanged(
+      input,
+      {
+        sourceDigest: scans.sourceDigest,
+        archiveSha256: scans.archiveSha256,
+      },
+      { signal: options.signal },
+    );
+    if (!unchanged)
       fail(
         "MANGA_SOURCE_CHANGED",
         "Scan inputs changed while packaging; no output was published",
@@ -269,8 +305,11 @@ export async function packageManga(
       });
     throw error;
   } finally {
-    if (temporary) await fs.rm(temporary, { recursive: true, force: true });
-    await handle.close();
-    await fs.unlink(lockfile);
+    try {
+      if (temporary) await fs.rm(temporary, { recursive: true, force: true });
+    } finally {
+      await handle.close().catch(() => {});
+      await fs.unlink(lockfile).catch(() => {});
+    }
   }
 }

@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { checkAbort, fail } from "../errors.js";
 import { exists, readSourceFile } from "../files.js";
-import { sha256 } from "../hash.js";
+import { sha256, sha256File } from "../hash.js";
 import { json, readJson } from "../json.js";
 import {
   PDF_SPEC_SCHEMA_VERSION,
@@ -82,13 +82,38 @@ async function extractPageTextViaPdftotext(
   }
 }
 
-async function extractPageTextFallback(
-  pdfBytes: Uint8Array,
-  pageNumber: number,
-): Promise<string> {
-  const parser = new PdfDocumentParser(pdfBytes);
-  const pages = collectPages(parser);
-  const rec = pages.find((p) => p.page === pageNumber);
+async function extractPageRangeViaPdftotext(
+  pdfPath: string,
+  firstPage: number,
+  lastPage: number,
+  signal?: AbortSignal,
+): Promise<Map<number, string> | null> {
+  try {
+    const res = await run(
+      "pdftotext",
+      ["-f", String(firstPage), "-l", String(lastPage), pdfPath, "-"],
+      { signal, timeout: 60000 },
+    );
+    if (res.exitCode !== 0) return null;
+    const rawPages = res.stdout.endsWith("\f")
+      ? res.stdout.slice(0, -1).split("\f")
+      : res.stdout.split("\f");
+    const expectedCount = lastPage - firstPage + 1;
+    if (rawPages.length !== expectedCount) return null;
+    const byPage = new Map<number, string>();
+    for (let i = 0; i < expectedCount; i++) {
+      byPage.set(firstPage + i, rawPages[i] ?? "");
+    }
+    return byPage;
+  } catch {
+    return null;
+  }
+}
+
+function extractPageTextFromParsed(
+  parser: PdfDocumentParser,
+  rec: PageRecord | undefined,
+): string {
   if (!rec) return "";
   const buf = decodePageContentBuffer(parser, rec.dict);
   const fontsDict = asDict(parser.resolve(dictGet(rec.resources, "Font")));
@@ -155,14 +180,35 @@ export async function verifyPdfOcrLayerReadback(
   options: { signal?: AbortSignal } = {},
 ): Promise<{ readbackTool: "pdftotext" | "internal-parser" }> {
   const resolved = path.resolve(pdfPath);
-  const bytes = await readSourceFile(resolved);
-  const probe = await extractPageTextViaPdftotext(
-    resolved,
-    repairedPages[0] ?? 1,
-    options.signal,
-  );
-  const usePoppler = probe !== null;
   const specByPage = new Map(spec.pages.map((p) => [p.page, p]));
+  const minPage = repairedPages.length ? Math.min(...repairedPages) : 1;
+  const maxPage = repairedPages.length ? Math.max(...repairedPages) : 1;
+  const batchPoppler = repairedPages.length
+    ? await extractPageRangeViaPdftotext(
+        resolved,
+        minPage,
+        maxPage,
+        options.signal,
+      )
+    : null;
+  const probe =
+    batchPoppler !== null
+      ? (batchPoppler.get(repairedPages[0] ?? 1) ?? "")
+      : await extractPageTextViaPdftotext(
+          resolved,
+          repairedPages[0] ?? 1,
+          options.signal,
+        );
+  const usePoppler = probe !== null;
+  let fallbackParser: PdfDocumentParser | undefined;
+  let fallbackPagesByNum: Map<number, PageRecord> | undefined;
+  if (!usePoppler && repairedPages.length) {
+    const bytes = await readSourceFile(resolved);
+    fallbackParser = new PdfDocumentParser(bytes);
+    fallbackPagesByNum = new Map(
+      collectPages(fallbackParser).map((p) => [p.page, p]),
+    );
+  }
 
   for (const pageNum of repairedPages) {
     checkAbort(options.signal);
@@ -172,14 +218,19 @@ export async function verifyPdfOcrLayerReadback(
       collectPageTranscribedLines(sp).join(""),
     );
     const actualRaw = usePoppler
-      ? ((pageNum === (repairedPages[0] ?? 1)
-          ? probe
-          : await extractPageTextViaPdftotext(
-              resolved,
-              pageNum,
-              options.signal,
-            )) ?? "")
-      : await extractPageTextFallback(bytes, pageNum);
+      ? batchPoppler !== null
+        ? (batchPoppler.get(pageNum) ?? "")
+        : ((pageNum === (repairedPages[0] ?? 1)
+            ? probe
+            : await extractPageTextViaPdftotext(
+                resolved,
+                pageNum,
+                options.signal,
+              )) ?? "")
+      : extractPageTextFromParsed(
+          fallbackParser!,
+          fallbackPagesByNum?.get(pageNum),
+        );
     const actual = normalizeForReadback(actualRaw);
 
     const mismatch =
@@ -625,7 +676,7 @@ export async function repairScannedPdf(
     checkAbort(options.signal);
     await fs.link(candidate, resolvedOutput);
 
-    if (sha256(await readSourceFile(resolvedSource)) !== sourceSha256) {
+    if ((await sha256File(resolvedSource)) !== sourceSha256) {
       fail("SOURCE_CHANGED", "Source PDF changed during OCR repair");
     }
 

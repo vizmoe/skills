@@ -1,4 +1,4 @@
-import { unpack } from "./zip.js";
+import { unpack, type ZipEntry } from "./zip.js";
 import type { Document as XmlDocument } from "@xmldom/xmldom";
 import { xml, contentXml, elements, attr, NS } from "./xml.js";
 import { fail } from "./errors.js";
@@ -8,11 +8,12 @@ import { scriptingDocuments } from "./epub-notes.js";
 import type { EpubInspection } from "./epub-types.js";
 
 export type { ManifestItem, EpubInspection } from "./epub-types.js";
-export function inspectBytes(
+
+export function inspectEntries(
   bytes: Uint8Array,
-  strict = false,
+  entries: Map<string, ZipEntry>,
+  options: { skipDocuments?: boolean } = {},
 ): EpubInspection {
-  const entries = unpack(bytes, { strictOcf: strict });
   const container = entries.get("META-INF/container.xml");
   if (!container) fail("OCF_CONTAINER", "Missing container.xml");
   const rootfiles = elements(
@@ -36,17 +37,19 @@ export function inspectBytes(
     attr(el, "idref"),
   );
   const documents = new Map<string, XmlDocument>();
-  for (const item of manifest)
-    if (
-      (item.mediaType === "application/xhtml+xml" ||
-        item.href.endsWith(".xhtml") ||
-        item.href.endsWith(".html")) &&
-      entries.has(item.path)
-    )
-      documents.set(
-        item.path,
-        contentXml(entries.get(item.path)!.bytes.toString(), item.path),
-      );
+  if (!options.skipDocuments) {
+    for (const item of manifest)
+      if (
+        (item.mediaType === "application/xhtml+xml" ||
+          item.href.endsWith(".xhtml") ||
+          item.href.endsWith(".html")) &&
+        entries.has(item.path)
+      )
+        documents.set(
+          item.path,
+          contentXml(entries.get(item.path)!.bytes.toString(), item.path),
+        );
+  }
   const unsupported: string[] = [];
   if (rootfiles.length > 1) unsupported.push("multiple-renditions");
   if (
@@ -60,7 +63,10 @@ export function inspectBytes(
     )
   )
     unsupported.push("fixed-layout");
-  if (scriptingDocuments({ manifest, documents }).length)
+  if (
+    !options.skipDocuments &&
+    scriptingDocuments({ manifest, documents }).length
+  )
     unsupported.push("interactive-content");
   if (entries.has("META-INF/encryption.xml")) {
     const encryption = xml(
@@ -90,4 +96,12 @@ export function inspectBytes(
     title: elements(packageDocument, "title", NS.dc)[0]?.textContent ?? "",
     unsupported,
   };
+}
+
+export function inspectBytes(
+  bytes: Uint8Array,
+  strict = false,
+): EpubInspection {
+  const entries = unpack(bytes, { strictOcf: strict });
+  return inspectEntries(bytes, entries);
 }

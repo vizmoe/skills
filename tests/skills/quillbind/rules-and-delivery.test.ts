@@ -1855,4 +1855,177 @@ describe("installed standalone delivery-audit helper", () => {
     );
     expect(rerun.exitCode).toBe(2);
   });
+
+  it("partitions an inbox strictly at book granularity with one Calibre snapshot and merges parallel worker reports", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-partition-merge-"),
+    );
+    tempDirs.push(root);
+    const inbox = path.join(root, "inbox");
+    const work = path.join(root, "work");
+    const nested = path.join(inbox, "series");
+    await fs.mkdir(nested, { recursive: true });
+    await fs.mkdir(path.join(inbox, "ignored.epub.reports"), {
+      recursive: true,
+    });
+    const bookA = path.join(inbox, "alpha.epub");
+    const bookB = path.join(nested, "beta.pdf");
+    await fs.writeFile(bookA, "alpha-epub-bytes");
+    await fs.writeFile(bookB, "beta-pdf-bytes");
+    await fs.writeFile(path.join(inbox, "metadata.db"), "sqlite-header");
+    await fs.writeFile(path.join(inbox, "temp.candidate.epub"), "ignore");
+    await fs.writeFile(
+      path.join(inbox, "ignored.epub.reports", "extra.epub"),
+      "ignore",
+    );
+    await fs.symlink(bookA, path.join(inbox, "link.epub"));
+
+    const planPath = path.join(work, "partition.json");
+    const snapPath = path.join(work, "sidecars.json");
+    const partitioned = await runDeliveryCli([
+      "partition",
+      "--input-dir",
+      inbox,
+      "--work-dir",
+      work,
+      "--run-id",
+      "batch-01",
+      "--snapshot",
+      snapPath,
+      "--output",
+      planPath,
+      "--compact",
+    ]);
+    expect(partitioned.rc).toBe(0);
+    expect(partitioned.payload.operation).toBe("book-partition");
+    expect(partitioned.payload.granularity).toBe("book");
+    expect(partitioned.payload.bookCount).toBe(2);
+    expect(partitioned.payload.sidecarSnapshot.path).toBe(
+      path.resolve(snapPath),
+    );
+    const units = partitioned.payload.units as Array<Record<string, any>>;
+    expect(units.map((u) => u.relativePath)).toEqual([
+      "alpha.epub",
+      "series/beta.pdf",
+    ]);
+    expect(units[0].reportsDir).not.toBe(units[1].reportsDir);
+    expect(units[0].lockPath).not.toBe(units[1].lockPath);
+
+    const outA = path.join(root, "out", "alpha.clean.epub");
+    const outB = path.join(root, "out", "beta.clean.epub");
+    await fs.mkdir(path.join(root, "out"), { recursive: true });
+    await fs.writeFile(outA, "alpha-clean");
+    await fs.writeFile(outB, "beta-clean");
+
+    const workerReportA = units[0].workerReportPath as string;
+    const workerReportB = units[1].workerReportPath as string;
+    await fs.mkdir(path.dirname(workerReportA), { recursive: true });
+    await fs.mkdir(path.dirname(workerReportB), { recursive: true });
+    await fs.writeFile(
+      workerReportA,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "general-organization",
+        actionsExecuted: ["clean-ratings", "snapshot-and-triage"],
+        items: [
+          {
+            id: "alpha",
+            format: "epub",
+            source: units[0].source,
+            final: { path: outA, sha256: sha256("alpha-clean") },
+          },
+        ],
+      }),
+    );
+    await fs.writeFile(
+      workerReportB,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "partial",
+        workflow: "general-organization",
+        actionsExecuted: ["standardize-naming", "align-tags"],
+        items: [
+          {
+            id: "beta",
+            format: "pdf",
+            source: units[1].source,
+            final: { path: outB, sha256: sha256("beta-clean") },
+          },
+        ],
+      }),
+    );
+
+    const mergedPath = path.join(work, "merged.json");
+    const merged = await runDeliveryCli([
+      "merge",
+      "--input",
+      workerReportB,
+      "--input",
+      workerReportA,
+      "--output",
+      mergedPath,
+      "--quiet",
+    ]);
+    expect(merged.rc).toBe(0);
+    expect(merged.payload).toMatchObject({
+      ok: true,
+      status: "partial",
+      output: path.resolve(mergedPath),
+    });
+    const mergedReport = JSON.parse(
+      await fs.readFile(mergedPath, "utf8"),
+    ) as Record<string, any>;
+    expect(mergedReport.status).toBe("partial");
+    expect(mergedReport.actionsExecuted).toEqual([
+      "snapshot-and-triage",
+      "clean-ratings",
+      "align-tags",
+      "standardize-naming",
+    ]);
+    expect(mergedReport.items.map((i: { id: string }) => i.id)).toEqual([
+      "alpha",
+      "beta",
+    ]);
+
+    // Reject duplicate source, case-colliding final outputs, and workflow mismatch across workers.
+    const conflictReport = path.join(work, "conflict.json");
+    await fs.writeFile(
+      conflictReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "narrow-request",
+        items: [
+          {
+            id: "dup",
+            format: "epub",
+            source: units[0].source,
+            final: {
+              path: path.join(root, "out", "ALPHA.CLEAN.EPUB"),
+              sha256: sha256("alpha-clean"),
+            },
+          },
+        ],
+      }),
+    );
+    const badOut = path.join(work, "should-not-exist.json");
+    const conflict = await runDeliveryCli([
+      "merge",
+      "--input",
+      workerReportA,
+      "--input",
+      conflictReport,
+      "--output",
+      badOut,
+    ]);
+    expect(conflict.rc).toBe(1);
+    const codes = new Set(
+      (conflict.payload.issues as Array<{ code: string }>).map((i) => i.code),
+    );
+    expect(codes.has("DUPLICATE_SOURCE_ITEM")).toBe(true);
+    expect(codes.has("FINAL_OUTPUT_COLLISION")).toBe(true);
+    expect(codes.has("WORKFLOW_MISMATCH")).toBe(true);
+    await expect(fs.stat(badOut)).rejects.toThrow();
+  });
 });

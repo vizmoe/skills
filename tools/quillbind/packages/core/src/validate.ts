@@ -492,7 +492,7 @@ export async function validateInspectedEpub(
   options: { reports?: string; signal?: AbortSignal } = {},
 ) {
   const internal = validateInternal(input);
-  const reports = options.reports ?? path.join(path.dirname(file), "reports");
+  const reports = options.reports ?? `${path.resolve(file)}.reports`;
   if (internal.status === "fail") return { status: "fail" as const, internal };
   const external = await checkEpubConformance(file, { ...options, reports });
   return { ...external, internal };

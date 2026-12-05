@@ -4,7 +4,7 @@ import { constants, type Dirent, type Stats } from "node:fs";
 import { safeName } from "./paths.js";
 import { unpack } from "./zip.js";
 import { checkAbort, fail } from "./errors.js";
-import { sha256 } from "./hash.js";
+import { sha256, sha256File } from "./hash.js";
 import { stable } from "./json.js";
 
 export const mangaLimits = {
@@ -225,4 +225,87 @@ export async function readScans(
     sourceDigest,
     ...(archiveSha256 ? { archiveSha256 } : {}),
   };
+}
+
+interface DigestDirState {
+  root: string;
+  signal?: AbortSignal;
+  entries: { name: string; sha256: string }[];
+  total: number;
+  count: number;
+}
+
+async function digestDirectoryEntry(
+  state: DigestDirState,
+  relative: string,
+  depth: number,
+  entry: Dirent,
+): Promise<void> {
+  checkAbort(state.signal);
+  if (++state.count > mangaLimits.entries)
+    fail("MANGA_LIMIT", "Too many scan entries");
+  const name = relative ? `${relative}/${entry.name}` : entry.name;
+  safeName(name);
+  if (entry.isSymbolicLink())
+    fail("MANGA_SYMLINK", `Symbolic link in scans: ${name}`);
+  if (entry.isDirectory()) {
+    await digestScanDirectory(state, name, depth + 1);
+    return;
+  }
+  if (!entry.isFile())
+    fail("MANGA_RESOURCE", `Scan is not a regular file: ${name}`);
+  const fullPath = path.join(state.root, name);
+  const st = await fs.lstat(fullPath);
+  if (!st.isFile()) fail("MANGA_RESOURCE", "Scans must be regular files");
+  if (st.size > mangaLimits.pageBytes)
+    fail("MANGA_LIMIT", "Input exceeds the size limit");
+  state.total += st.size;
+  if (state.total > mangaLimits.totalBytes)
+    fail("MANGA_LIMIT", "Scan directory exceeds the byte limit");
+  state.entries.push({ name, sha256: await sha256File(fullPath) });
+}
+
+async function digestScanDirectory(
+  state: DigestDirState,
+  relative: string,
+  depth: number,
+): Promise<void> {
+  if (depth > 32) fail("MANGA_LIMIT", "Scan directories are nested too deeply");
+  const entries = await fs.readdir(path.join(state.root, relative), {
+    withFileTypes: true,
+  });
+  let chain = Promise.resolve();
+  for (const entry of entries)
+    chain = chain.then(() =>
+      digestDirectoryEntry(state, relative, depth, entry),
+    );
+  await chain;
+}
+
+/** Stream-verifies that scan inputs did not mutate without buffering every raw page in RAM again. */
+export async function verifyScanSourceUnchanged(
+  input: string,
+  expected: { sourceDigest: string; archiveSha256?: string },
+  options: { signal?: AbortSignal } = {},
+): Promise<boolean> {
+  checkAbort(options.signal);
+  const stat = await fs.lstat(input);
+  if (stat.isSymbolicLink()) return false;
+  if (expected.archiveSha256) {
+    if (!stat.isFile()) return false;
+    return (await sha256File(input)) === expected.archiveSha256;
+  }
+  if (!stat.isDirectory()) return false;
+  const state: DigestDirState = {
+    root: await fs.realpath(input),
+    signal: options.signal,
+    entries: [],
+    total: 0,
+    count: 0,
+  };
+  await digestScanDirectory(state, "", 0);
+  const digest = sha256(
+    stable(state.entries.toSorted((a, b) => compareCodeUnits(a.name, b.name))),
+  );
+  return digest === expected.sourceDigest;
 }

@@ -1,5 +1,11 @@
 import { deflateRawSync } from "node:zlib";
-import { crc32, packArchive, unpack } from "./zip.js";
+import {
+  crc32,
+  inflateZipEntry,
+  inspectZipIndex,
+  packArchive,
+  type ZipIndexEntry,
+} from "./zip.js";
 import { fail } from "./errors.js";
 
 export const maintenanceLimits = {
@@ -15,7 +21,7 @@ interface CentralRecord {
 }
 
 function validatePatchTargets(
-  entries: Map<string, { bytes: Buffer; method: number }>,
+  entries: Map<string, ZipIndexEntry>,
   replacements: Map<string, Buffer>,
   additions: Map<string, Buffer>,
 ) {
@@ -30,19 +36,6 @@ function validatePatchTargets(
   }
   if (names.size >= 0xffff)
     fail("ZIP64_UNSUPPORTED", "Too many archive members");
-}
-
-function findEocdOffset(input: Buffer): number {
-  let end = input.length - 22;
-  while (
-    end >= 0 &&
-    !(
-      input.readUInt32LE(end) === 0x06054b50 &&
-      end + 22 + input.readUInt16LE(end + 20) === input.length
-    )
-  )
-    end--;
-  return end;
 }
 
 function readCentralDirectoryRecords(
@@ -123,23 +116,35 @@ function appendAddedEntries(
 }
 
 function verifyPatchedZip(
+  input: Buffer,
   result: Buffer,
-  entries: Map<string, { bytes: Buffer; method: number }>,
+  entries: Map<string, ZipIndexEntry>,
   replacements: Map<string, Buffer>,
   additions: Map<string, Buffer>,
 ) {
-  const verified = unpack(result, maintenanceLimits);
-  for (const [name, entry] of entries) {
+  const verified = inspectZipIndex(result, maintenanceLimits).entries;
+  for (const [name, before] of entries) {
     const after = verified.get(name);
-    if (
-      !after ||
-      !after.bytes.equals(replacements.get(name) ?? entry.bytes) ||
-      after.method !== entry.method
-    )
+    if (!after || after.method !== before.method)
       fail("PATCH_READBACK", `Archive preservation failed: ${name}`);
+    const replacement = replacements.get(name);
+    if (replacement !== undefined) {
+      if (!inflateZipEntry(result, after).equals(replacement))
+        fail("PATCH_READBACK", `Archive preservation failed: ${name}`);
+    } else if (
+      after.crc !== before.crc ||
+      after.size !== before.size ||
+      after.compressed !== before.compressed ||
+      !result
+        .subarray(after.offset, after.recordEnd)
+        .equals(input.subarray(before.offset, before.recordEnd))
+    ) {
+      fail("PATCH_READBACK", `Archive preservation failed: ${name}`);
+    }
   }
   for (const [name, bytes] of additions) {
-    if (!verified.get(name)?.bytes.equals(bytes))
+    const added = verified.get(name);
+    if (!added || !inflateZipEntry(result, added).equals(bytes))
       fail("PATCH_READBACK", `Added member readback failed: ${name}`);
   }
 }
@@ -150,20 +155,21 @@ export function patchZip(
   replacements: Map<string, Buffer>,
   additions = new Map<string, Buffer>(),
 ) {
-  const entries = unpack(input, maintenanceLimits);
+  const index = inspectZipIndex(input, maintenanceLimits);
+  const entries = index.entries;
   validatePatchTargets(entries, replacements, additions);
-  const end = findEocdOffset(input);
-  const directoryOffset = input.readUInt32LE(end + 16);
+  const end = index.end;
+  const directoryOffset = index.cdOffset;
   const records = readCentralDirectoryRecords(
     input,
     directoryOffset,
-    input.readUInt16LE(end + 10),
+    index.count,
   );
   const physical = [...records].sort((a, b) => a.offset - b.offset);
   const chunks: Buffer[] = [];
   let offset = 0;
-  for (const [index, record] of physical.entries()) {
-    const limit = physical[index + 1]?.offset ?? directoryOffset;
+  for (const [recordIndex, record] of physical.entries()) {
+    const limit = physical[recordIndex + 1]?.offset ?? directoryOffset;
     const replacement = replacements.get(record.name);
     record.directory.writeUInt32LE(offset, 42);
     const data = replacement
@@ -183,6 +189,6 @@ export function patchZip(
   ending.writeUInt16LE(records.length, 8);
   ending.writeUInt16LE(records.length, 10);
   const result = Buffer.concat([...chunks, directory, ending]);
-  verifyPatchedZip(result, entries, replacements, additions);
+  verifyPatchedZip(input, result, entries, replacements, additions);
   return result;
 }

@@ -15,13 +15,22 @@ export function check(condition: unknown, message: string): asserts condition {
   requireValue(condition, "DELIVERY_INPUT", message);
 }
 
+export interface WriteJsonOptions {
+  compact?: boolean;
+  quiet?: boolean;
+  suppressStdout?: boolean;
+}
+
 export async function writeExclusiveJson(
   outputPath: string | undefined,
   value: unknown,
+  options: WriteJsonOptions = {},
 ): Promise<void> {
-  const payload = JSON.stringify(value, null, 2) + "\n";
+  const payload =
+    (options.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2)) +
+    "\n";
   if (!outputPath) {
-    process.stdout.write(payload);
+    if (!options.suppressStdout) process.stdout.write(payload);
     return;
   }
   const resolved = path.resolve(outputPath);
@@ -38,6 +47,21 @@ export async function writeExclusiveJson(
     });
   await fs.mkdir(path.dirname(resolved), { recursive: true });
   await fs.writeFile(resolved, payload, { flag: "wx" });
+  if (options.suppressStdout) return;
+  if (options.quiet) {
+    const rec = object(value) ? value : {};
+    process.stdout.write(
+      JSON.stringify({
+        ok: typeof rec.ok === "boolean" ? rec.ok : true,
+        ...(typeof rec.operation === "string"
+          ? { operation: rec.operation }
+          : {}),
+        ...(typeof rec.status === "string" ? { status: rec.status } : {}),
+        output: resolved,
+      }) + "\n",
+    );
+    return;
+  }
   process.stdout.write(payload);
 }
 

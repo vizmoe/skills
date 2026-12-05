@@ -6,7 +6,11 @@
   "exports": {
     ".": "./src/index.ts",
     "./json": "./src/json.ts",
-    "./errors": "./src/errors.ts"
+    "./errors": "./src/errors.ts",
+    "./runtime": "./src/runtime.ts",
+    "./styles": "./src/styles.ts",
+    "./validate": "./src/validate.ts",
+    "./inspection": "./src/inspection.ts"
   },
   "dependencies": {
     "@axe-core/playwright": "4.13.0",

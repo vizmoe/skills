@@ -137,7 +137,7 @@ PDF-to-EPUB output uses Quillbind's shared preset theme templates (`--theme lite
 
 ### Canonical PDF frontmatter order
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts):
 
 | Order | Role | Path | Spine position | TOC inclusion |
 | --- | --- | --- | --- | --- |
@@ -167,7 +167,7 @@ node <skill-directory>/scripts/quillbind.ts pdf enhance-image /tmp/work/raw-fig-
 
 ### Image restoration policy
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and aligned with the canonical operation prefixes emitted by `pdf enhance-image` (`IMAGE_FIDELITY_VIOLATION`):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts) and aligned with the canonical operation prefixes emitted by `pdf enhance-image` (`IMAGE_FIDELITY_VIOLATION`):
 
 | Operation | Allowed | Fidelity rule |
 | --- | --- | --- |

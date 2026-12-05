@@ -13,7 +13,8 @@ export interface ArchitectureFinding {
     | "ARCH_SKIPPED_TEST"
     | "ARCH_FILE_TOO_LARGE"
     | "ARCH_STALE_FILE_BASELINE"
-    | "ARCH_CLI_FORMATS_DRIFT";
+    | "ARCH_CLI_FORMATS_DRIFT"
+    | "ARCH_TRACKED_ARTIFACT";
   file: string;
   message: string;
 }
@@ -21,6 +22,7 @@ export interface ArchitectureFinding {
 export interface ArchitecturePolicy {
   maxFileLines: number;
   foundationCoreModules: ReadonlySet<string>;
+  orchestrationCoreModules?: ReadonlySet<string>;
   legacyLargeFileCeilings: Readonly<Record<string, number>>;
   legacyEslintDisableBaseline: Readonly<Record<string, number>>;
 }
@@ -53,6 +55,26 @@ export const FOUNDATION_CORE_MODULES: ReadonlySet<string> = new Set([
   "shard-common.ts",
 ]);
 
+export const ORCHESTRATION_CORE_MODULES: ReadonlySet<string> = new Set([
+  "index.ts",
+  "pipeline.ts",
+  "preview.ts",
+  "repair.ts",
+  "repair-directory.ts",
+  "enrich-epub.ts",
+  "convert-epub.ts",
+  "horizontalize.ts",
+  "split.ts",
+  "link-notes.ts",
+  "novel.ts",
+  "bilingual-build.ts",
+  "bilingual/build.ts",
+  "pdf-epub.ts",
+  "pdf-shard.ts",
+  "pdf/chapter-check.ts",
+  "pdf/epub-builder.ts",
+]);
+
 /**
  * Shrink-only baseline for legacy files above DEFAULT_MAX_FILE_LINES.
  * Entries must be removed once refactored <= DEFAULT_MAX_FILE_LINES (parent #178).
@@ -76,6 +98,7 @@ export const LEGACY_ESLINT_DISABLE_BASELINE: Readonly<Record<string, number>> =
 export const DEFAULT_ARCHITECTURE_POLICY: ArchitecturePolicy = {
   maxFileLines: DEFAULT_MAX_FILE_LINES,
   foundationCoreModules: FOUNDATION_CORE_MODULES,
+  orchestrationCoreModules: ORCHESTRATION_CORE_MODULES,
   legacyLargeFileCeilings: LEGACY_LARGE_FILE_CEILINGS,
   legacyEslintDisableBaseline: LEGACY_ESLINT_DISABLE_BASELINE,
 };
@@ -255,6 +278,19 @@ function checkCyclesAndLayers(
               message: `Foundation module "${coreRel}" cannot import non-foundation module "${targetCoreRel}"`,
             });
           }
+        } else if (
+          policy.orchestrationCoreModules &&
+          !policy.orchestrationCoreModules.has(coreRel) &&
+          target?.startsWith(corePrefix)
+        ) {
+          const targetCoreRel = target.slice(corePrefix.length);
+          if (policy.orchestrationCoreModules.has(targetCoreRel)) {
+            findings.push({
+              code: "ARCH_LAYER_VIOLATION",
+              file: relFile,
+              message: `Domain module "${coreRel}" cannot import orchestration module "${targetCoreRel}"`,
+            });
+          }
         }
       }
     }
@@ -392,6 +428,33 @@ function checkCliFormatsParity(
   }
 }
 
+async function checkIgnoredArtifacts(
+  repoRoot: string,
+  findings: ArchitectureFinding[],
+): Promise<void> {
+  const gitignorePath = path.join(repoRoot, "tools/quillbind/.gitignore");
+  try {
+    const content = await fs.readFile(gitignorePath, "utf8");
+    const lines = new Set(content.split(/\r?\n/u).map((line) => line.trim()));
+    for (const required of [
+      ".cache/",
+      "dist/",
+      "*.candidate.epub",
+      "*.reports/",
+    ]) {
+      if (!lines.has(required)) {
+        findings.push({
+          code: "ARCH_TRACKED_ARTIFACT",
+          file: "tools/quillbind/.gitignore",
+          message: `Missing required ignore pattern "${required}"`,
+        });
+      }
+    }
+  } catch {
+    // Fixture repos without tools/quillbind/.gitignore skip the ignore-pattern check.
+  }
+}
+
 export async function auditArchitecture(
   repoRoot: string = path.resolve(import.meta.dirname, "../../.."),
   policy: ArchitecturePolicy = DEFAULT_ARCHITECTURE_POLICY,
@@ -440,6 +503,7 @@ export async function auditArchitecture(
     cliFiles,
     findings,
   );
+  await checkIgnoredArtifacts(repoRoot, findings);
 
   return {
     ok: findings.length === 0,

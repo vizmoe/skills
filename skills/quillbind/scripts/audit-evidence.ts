@@ -1,5 +1,5 @@
 import { object, strings } from "./tag-vocabulary.ts";
-import type { BilingualTranslationRules, PdfRules } from "./skill-rules.ts";
+import type { BilingualTranslationRules, PdfRules } from "./rules.ts";
 import {
   formatUnknownValue,
   readEvidenceJson,

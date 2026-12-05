@@ -1,0 +1,182 @@
+import {
+  BIBLIOGRAPHY_RULES,
+  DELIVERY_RULES,
+  NAMING_RULES,
+  ORGANIZATION_RULES,
+} from "./rules.ts";
+import { DEFAULT_WORK_KINDS } from "./tag-vocabulary.ts";
+
+export function namingSchema() {
+  return {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    title: "Quillbind naming.ts plan input",
+    type: "object",
+    additionalProperties: false,
+    required: ["schemaVersion", "series", "coverage", "chronology", "books"],
+    properties: {
+      schemaVersion: { const: 1 },
+      series: {
+        type: "object",
+        required: ["name", "edition", "evidence"],
+        properties: {
+          name: { type: "string" },
+          edition: { type: "string" },
+          evidence: { type: "array", items: { type: "string" } },
+        },
+      },
+      coverage: {
+        type: "object",
+        required: ["mainComplete", "extrasComplete", "evidence"],
+        properties: {
+          mainComplete: { type: "boolean" },
+          extrasComplete: { type: "boolean" },
+          evidence: { type: "array", items: { type: "string" } },
+        },
+      },
+      chronology: {
+        type: ["object", "null"],
+        description:
+          "Optional {order: string[], evidence: string[]} or null when dates suffice.",
+      },
+      books: {
+        type: "array",
+        items: {
+          type: "object",
+          required: [
+            "id",
+            "edition",
+            "kind",
+            "originalTitle",
+            "volumeTitle",
+            "firstPublished",
+            "source",
+            "evidence",
+            "official",
+          ],
+          properties: {
+            id: { type: "string" },
+            edition: { type: "string" },
+            kind: { enum: NAMING_RULES.kinds },
+            originalTitle: { type: "string" },
+            volumeTitle: { type: ["string", "null"] },
+            firstPublished: { type: ["string", "null"] },
+            source: {
+              type: ["object", "null"],
+              properties: {
+                path: { type: "string" },
+                sha256: { type: "string" },
+              },
+            },
+            evidence: { type: "array", items: { type: "string" } },
+            official: {
+              type: "object",
+              required: ["unified", "subseries", "unavailableEvidence"],
+            },
+          },
+        },
+      },
+    },
+  };
+}
+
+export function tagsSchema(
+  workKinds: Record<string, unknown> = DEFAULT_WORK_KINDS,
+) {
+  return {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    title: "Quillbind tags.ts audit inputs",
+    type: "object",
+    properties: {
+      inventory: {
+        type: "array",
+        items: {
+          type: "object",
+          required: ["id", "title", "tags"],
+          properties: {
+            id: { type: "string" },
+            title: { type: "string" },
+            tags: { type: "array", items: { type: "string" } },
+          },
+        },
+      },
+      decisions: {
+        type: "array",
+        items: {
+          type: "object",
+          required: ["id", "evidence"],
+          properties: {
+            id: { type: "string" },
+            kind: { enum: Object.keys(workKinds) },
+            add: { type: "array", items: { type: "string" } },
+            remove: { type: "array", items: { type: "string" } },
+            evidence: { type: "array", items: { type: "string" } },
+          },
+        },
+      },
+    },
+  };
+}
+
+export function deliveryAuditSchema() {
+  return {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    title: "Quillbind delivery-audit.ts audit report input",
+    type: "object",
+    required: ["schemaVersion", "status", "items"],
+    properties: {
+      schemaVersion: { const: 1 },
+      status: { enum: Object.keys(DELIVERY_RULES.statuses) },
+      workflow: { type: "string" },
+      actionsExecuted: {
+        type: "array",
+        items: {
+          enum: [
+            ...ORGANIZATION_RULES.actions.map((a) => a.action),
+            ...Object.keys(ORGANIZATION_RULES.optInActions),
+          ],
+        },
+      },
+      explicitlyRequestedActions: {
+        type: "array",
+        items: { enum: Object.keys(ORGANIZATION_RULES.optInActions) },
+      },
+      items: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            format: { type: "string" },
+            original: { type: "object" },
+            final: { type: "object" },
+            originalDisposition: {
+              enum: Object.keys(DELIVERY_RULES.originalDispositions),
+            },
+            isbn: {
+              type: "object",
+              properties: {
+                disposition: {
+                  enum: Object.keys(BIBLIOGRAPHY_RULES.isbnDispositions),
+                },
+              },
+            },
+            editionClass: {
+              enum: Object.keys(BIBLIOGRAPHY_RULES.editionClasses),
+            },
+            anthologyScreening: {
+              type: "object",
+              properties: {
+                disposition: {
+                  enum: Object.keys(ORGANIZATION_RULES.anthologyDispositions),
+                },
+              },
+            },
+            scriptConversion: { type: "object" },
+            layoutConversion: { type: "object" },
+            zhconvertLock: { type: "string" },
+          },
+        },
+      },
+    },
+  };
+}

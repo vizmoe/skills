@@ -12,7 +12,7 @@ Use this workflow whenever the user asks to organize books, an inbox, or a folde
 
 ## Organization actions
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) (via [scripts/organization-rules.ts](../scripts/organization-rules.ts)) and enforced by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts) (via [scripts/audit-organization.ts](../scripts/audit-organization.ts)):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts) (via [scripts/rules.ts](../scripts/rules.ts)) and enforced by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts) (via [scripts/audit-organization.ts](../scripts/audit-organization.ts)):
 
 | Order | Action | Default policy | Trigger & required behavior |
 | --- | --- | --- | --- |
@@ -32,20 +32,20 @@ Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) (via [scr
 
 ## Opt-in actions excluded from default organization
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and enforced by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts) and enforced by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
 
 | Action | Default policy | Required trigger |
 | --- | --- | --- |
 | `non-china-zhconvert` | `opt-in-only` | Non-Mainland Chinese script/regional conversion (`traditional`, `taiwan`, `hongkong`) runs only when explicitly requested; Traditional Chinese → Mainland Simplified Chinese (`china`) is handled by stage 5. |
 | `bilingual-translation` | `opt-in-only` | Bilingual or target-only EPUB translation (`epub translate-*`) runs only when translation is explicitly requested. |
 | `execute-note-scripts` | `opt-in-only` | Chromium interactive popup-script execution (`epub check-notes --execute-scripts`) runs only when popup interaction verification is explicitly requested; default organization uses static `check-notes` and preserves scripts byte-for-byte. |
-| `markdown-or-novel-authoring` | `opt-in-only` | Markdown manuscript building (`init`/`preview`/`build`) and novel-site collection (`novel collect`/`build`) are new-publication workflows outside existing-book organization. |
+| `markdown-or-novel-authoring` | `opt-in-only` | Markdown manuscript building (`init`/`preview`/`build`) and novel-site collection (`novel inspect`/`fetch`) are new-publication workflows outside existing-book organization. |
 | `pdf-ocr-inplace-repair` | `opt-in-only` | Incremental scanned-PDF OCR/bookmark repair (`pdf repair-ocr`) runs only when the user explicitly requests repairing a PDF in place rather than converting it to EPUB. |
 | `preserve-originals` | `opt-in-only` | Keeping replaced originals or temporary backups on disk (`originalDisposition: "preserved-by-user"`) applies only when the user explicitly requests keeping originals (or automatically on read-only / non-`completed` runs). |
 
 ## Anthology screening dispositions
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and enforced by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts) and enforced by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
 
 | Disposition | Requires evidence | Blocks completed | Rule |
 | --- | --- | --- | --- |

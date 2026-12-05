@@ -357,6 +357,198 @@
       "status": "Group Note",
       "publishedAt": null,
       "checkedAt": "2026-11-27"
+    },
+    {
+      "id": "zhconvert",
+      "title": "ZhConvert (繁化姬)",
+      "url": "https://zhconvert.org/",
+      "status": "External conversion service (commercial use requires paid license)",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "zhconvert-api-convert",
+      "title": "ZhConvert API /convert",
+      "url": "https://docs.zhconvert.org/api/convert/",
+      "status": "Official API documentation",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "zhconvert-api-service-info",
+      "title": "ZhConvert API /service-info",
+      "url": "https://docs.zhconvert.org/api/service-info/",
+      "status": "Official API documentation",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "comicinfo-v2",
+      "title": "ComicInfo v2.0 Specification",
+      "url": "https://anansi-project.github.io/docs/comicinfo/documentation",
+      "status": "Community specification",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "libjxl",
+      "title": "libjxl (JPEG XL reference implementation)",
+      "url": "https://github.com/libjxl/libjxl",
+      "status": "Official reference implementation",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "webp-cwebp",
+      "title": "WebP cwebp documentation",
+      "url": "https://developers.google.com/speed/webp/docs/cwebp",
+      "status": "Official tooling documentation",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "epubcheck-releases",
+      "title": "W3C EPUBCheck Releases",
+      "url": "https://github.com/w3c/epubcheck/releases",
+      "status": "Official validator releases",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "daisy-ace-releases",
+      "title": "DAISY Ace Releases",
+      "url": "https://github.com/daisy/ace/releases",
+      "status": "Official accessibility checker releases",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "temurin-releases",
+      "title": "Eclipse Temurin Releases",
+      "url": "https://github.com/adoptium/temurin26-binaries/releases",
+      "status": "Official JRE binaries",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "openbd-api",
+      "title": "openBD API",
+      "url": "https://openbd.jp/",
+      "status": "Official bibliographic API",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "ndl-search-api",
+      "title": "NDL Search OpenSearch API",
+      "url": "https://ndlsearch.ndl.go.jp/en/help/api",
+      "status": "Official bibliographic API",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "cinii-api",
+      "title": "CiNii Books OpenSearch API",
+      "url": "https://support.nii.ac.jp/en/cinii/api/api_outline",
+      "status": "Official bibliographic API",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "openlibrary-api",
+      "title": "Open Library APIs",
+      "url": "https://openlibrary.org/developers/api",
+      "status": "Official bibliographic API",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "google-books-api",
+      "title": "Google Books Volumes API",
+      "url": "https://developers.google.com/books/docs/v1/reference/volumes",
+      "status": "Official bibliographic API",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "opf-201",
+      "title": "OPF 2.0.1 Specification (legacy repair compatibility)",
+      "url": "https://idpf.org/epub/20/spec/OPF_2.0.1_draft.htm",
+      "status": "Superseded specification",
+      "publishedAt": "2010-09-04",
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "daisy-ncx-2005",
+      "title": "DAISY Z39.86-2005 NCX (legacy repair compatibility)",
+      "url": "https://daisy.org/z3986/2005/Z3986-2005.html",
+      "status": "Superseded specification",
+      "publishedAt": "2005-06-27",
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "svg-2-styling",
+      "title": "SVG 2 Styling",
+      "url": "https://www.w3.org/TR/SVG2/styling.html",
+      "status": "Candidate Recommendation",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "xhtml1-entities",
+      "title": "XHTML 1.0 Named Character Entities (legacy repair)",
+      "url": "https://www.w3.org/TR/xhtml1/DTD/xhtml-lat1.ent",
+      "status": "Superseded specification",
+      "publishedAt": "2002-08-01",
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "chromium-headless-mac",
+      "title": "Chromium Headless macOS Seatbelt Notes",
+      "url": "https://chromium.googlesource.com/chromium/src/+/HEAD/chrome/browser/headless/headless_mode_platform_mac.mm",
+      "status": "Upstream source reference",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "typescript-7-side-by-side",
+      "title": "TypeScript 7.0 Side-by-Side Migration",
+      "url": "https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-6.0",
+      "status": "Official announcement",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "node-child-process-detached",
+      "title": "Node.js child_process detached option",
+      "url": "https://nodejs.org/api/child_process.html#optionsdetached",
+      "status": "Official runtime documentation",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "dns-google-doh",
+      "title": "Google Public DNS JSON API",
+      "url": "https://developers.google.com/speed/public-dns/docs/doh/json",
+      "status": "Official API documentation",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "svelte-devalue",
+      "title": "Svelte devalue Serialization",
+      "url": "https://github.com/sveltejs/devalue",
+      "status": "Official library documentation",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "aspnet-signalr",
+      "title": "ASP.NET Core SignalR Configuration",
+      "url": "https://learn.microsoft.com/en-us/aspnet/core/signalr/configuration?view=aspnetcore-10.0",
+      "status": "Official framework documentation",
+      "publishedAt": null,
+      "checkedAt": "2026-12-05"
     }
   ]
 }

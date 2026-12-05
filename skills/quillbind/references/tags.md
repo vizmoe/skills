@@ -20,7 +20,7 @@
 
 ## Work-type tag rules
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts), [scripts/tags.ts](../scripts/tags.ts) and `metadata tags-audit` / `tags-apply`:
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts), [scripts/tags.ts](../scripts/tags.ts) and `metadata tags-audit` / `tags-apply`:
 
 | Work kind | Required tag | Forbidden tags | Required prefix | Evidence rule |
 | --- | --- | --- | --- | --- |

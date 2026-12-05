@@ -87,7 +87,7 @@ When a Chinese light novel or manga has no matching BOOK☆WALKER Taiwan volume 
 
 ## Author name conventions
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and verified by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts) and verified by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
 
 | Author origin | Target script / language | Exception | Rule |
 | --- | --- | --- | --- |
@@ -99,7 +99,7 @@ Resolve native Japanese (`ja`) or English (`en`) author names from authoritative
 
 ## Chinese metadata normalization
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and verified by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts) and verified by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
 
 | Field scope | Target script / language | Converter | Rule |
 | --- | --- | --- | --- |
@@ -127,7 +127,7 @@ Use `metadata zhconvert` (`https://zhconvert.org/`, `converter: China`, `languag
 
 ## Self-made and non-retail editions
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and verified by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts) and verified by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
 
 | Edition class | Identification evidence | Metadata rule |
 | --- | --- | --- |
@@ -139,7 +139,7 @@ Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and verif
 
 ## Complete ISBNs where supported
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and verified by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts) and verified by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
 
 | Disposition | Requires ISBN | Requires attemptedSources | Rule |
 | --- | --- | --- | --- |

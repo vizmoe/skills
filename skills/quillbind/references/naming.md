@@ -17,7 +17,7 @@ Apply this naming policy to any selected book series family across all book type
 
 ### Naming scope
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts), [scripts/naming.ts](../scripts/naming.ts) and [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts), [scripts/naming.ts](../scripts/naming.ts) and [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
 
 | Scope | Policy | Rule |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts), [scripts
 
 ### Supported work kinds
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts), [scripts/naming.ts](../scripts/naming.ts) and [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts), [scripts/naming.ts](../scripts/naming.ts) and [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
 
 | Work kind | Official numbering requirement | Role in local `.5` insertion |
 | --- | --- | --- |
@@ -37,7 +37,7 @@ Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts), [scripts
 
 ## Choose numbers in this order
 
-Parsed in priority order by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and [scripts/naming.ts](../scripts/naming.ts):
+Parsed in priority order by [scripts/rules.ts](../scripts/rules.ts) and [scripts/naming.ts](../scripts/naming.ts):
 
 | Priority | Basis | Condition | Filename label | Embedded `officialMetadata` proposal |
 | --- | --- | --- | --- | --- |

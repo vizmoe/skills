@@ -4,8 +4,9 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from validate_skills import (discover_skills, validate_dependencies, validate_distribution,
-                             validate_documentation, validate_license, validate_resources, walk)
+from validate_skills import (discover_skills, validate_catalog_docs, validate_dependencies,
+                             validate_distribution, validate_documentation, validate_filenames,
+                             validate_frontmatter_order, validate_license, validate_resources, walk)
 
 
 class ProjectLicenseTests(unittest.TestCase):
@@ -164,6 +165,74 @@ class ResourceTests(unittest.TestCase):
         (self.root / "guides/orphan.md").write_text("# Orphan\n")
         with self.assertRaisesRegex(ValueError, "Unreachable reference"):
             validate_resources(self.root)
+
+    def test_transitively_imported_scripts_and_script_data_are_reachable(self):
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts/entry.ts").write_text('import { helper } from "./helper.ts";\nconsole.log(helper);\n')
+        (self.root / "scripts/helper.ts").write_text('export const helper = "policies.json";\n')
+        (self.root / "scripts/policies.json").write_text("{}\n")
+        (self.root / "scripts/py-entry.py").write_text("import py_helper\n")
+        (self.root / "scripts/py_helper.py").write_text("VALUE = 1\n")
+        with (self.root / "SKILL.md").open("a") as source:
+            source.write("\n```sh\nnode scripts/entry.ts\npython3 scripts/py-entry.py\n```\n")
+        validate_resources(self.root)
+        (self.root / "scripts/orphan.ts").write_text("export const dead = 1;\n")
+        with self.assertRaisesRegex(ValueError, "Unreachable resource.*orphan.ts"):
+            validate_resources(self.root)
+
+
+class ConventionTests(unittest.TestCase):
+    def test_frontmatter_order_is_enforced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            skill = Path(directory) / "example"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text(
+                "---\nname: example\ndescription: Valid.\nlicense: MIT\ncompatibility: None\nmetadata:\n  version: \"1.0.0\"\n---\n"
+            )
+            validate_frontmatter_order(skill)
+            (skill / "SKILL.md").write_text(
+                "---\nlicense: MIT\nname: example\ndescription: Out of order.\n---\n"
+            )
+            with self.assertRaisesRegex(ValueError, "Frontmatter field order"):
+                validate_frontmatter_order(skill)
+
+    def test_bundled_filenames_are_enforced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            skill = Path(directory) / "example"
+            (skill / "scripts").mkdir(parents=True)
+            (skill / "references").mkdir(parents=True)
+            (skill / "SKILL.md").write_text("---\nname: example\ndescription: Valid.\n---\n")
+            (skill / "LICENSE").write_text("MIT\n")
+            (skill / "package.json").write_text('{"type":"module"}\n')
+            (skill / "scripts/music_rules.py").write_text("VALUE = 1\n")
+            (skill / "scripts/run-audit.ts").write_text("export const ok = true;\n")
+            (skill / "references/guide-part.md").write_text("# Guide\n")
+            validate_filenames(skill)
+            bad = skill / "references/BadName.md"
+            bad.write_text("# Bad\n")
+            with self.assertRaisesRegex(ValueError, "Non-hyphenated"):
+                validate_filenames(skill)
+            bad.unlink()
+            bad_py = skill / "scripts/BadModule.py"
+            bad_py.write_text("VALUE = 1\n")
+            with self.assertRaisesRegex(ValueError, "Invalid Python filename"):
+                validate_filenames(skill)
+
+    def test_catalog_docs_require_human_guide_and_readme_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            skill = root / "skills/demo"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("---\nname: demo\ndescription: Demo.\n---\n")
+            (root / "README.md").write_text("# Catalog\n")
+            with self.assertRaisesRegex(ValueError, "Missing human skill guide"):
+                validate_catalog_docs(root, [skill])
+            (root / "docs/skills/demo").mkdir(parents=True)
+            (root / "docs/skills/demo/README.md").write_text("# Demo\n")
+            with self.assertRaisesRegex(ValueError, "Root README.md must link"):
+                validate_catalog_docs(root, [skill])
+            (root / "README.md").write_text("# Catalog\n- [Demo](docs/skills/demo/README.md)\n")
+            validate_catalog_docs(root, [skill])
 
 
 class DistributionBoundaryTests(unittest.TestCase):

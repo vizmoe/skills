@@ -8,7 +8,7 @@
 npx skills add vizmoe/skills --skill quillbind
 ```
 
-标签审计、命名计划、规则表解析与交付核验工具（`scripts/tags.ts`、`scripts/naming.ts`、`scripts/skill-rules.ts`、`scripts/delivery-audit.ts`）全面采用原生 TypeScript 编写，只依赖 Node.js 即可直接从安装目录运行，并直接从技能参考文档表格解析规范而非重复硬编码常量。文件级元数据写回与出版、修复、漫画打包命令依赖本仓库的独立 [Quillbind 运行时](../../../tools/quillbind/README.md)。按[环境配置](../../../skills/quillbind/references/environment.md)准备工具链，并将 `QUILLBIND_ROOT` 指向本地 `tools/quillbind` 的绝对路径。更新时使运行时与技能保持同一 Git 修订，并保留仓库中的 `skills/quillbind` 共享词表、规则解析器及加载器。技能安装本身不会安装出版工具。
+标签审计、命名计划、规则表解析与交付核验工具（`scripts/tags.ts`、`scripts/naming.ts`、`scripts/rules.ts`、`scripts/delivery-audit.ts`）全面采用原生 TypeScript 编写，只依赖 Node.js 即可直接从安装目录运行，并直接从技能参考文档表格解析规范而非重复硬编码常量。文件级元数据写回与出版、修复、漫画打包命令依赖本仓库的独立 [Quillbind 运行时](../../../tools/quillbind/README.md)。按[环境配置](../../../skills/quillbind/references/environment.md)准备工具链，并将 `QUILLBIND_ROOT` 指向本地 `tools/quillbind` 的绝对路径。更新时使运行时与技能保持同一 Git 修订，并保留仓库中的 `skills/quillbind` 共享词表、规则解析器及加载器。技能安装本身不会安装出版工具。
 
 ## 调用
 

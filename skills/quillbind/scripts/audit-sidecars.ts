@@ -2,10 +2,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { digestFile, object, readInput } from "./tag-vocabulary.ts";
 import {
-  readNamingRules,
+  NAMING_RULES,
   type NamingRules,
   type ProtectedSidecarRule,
-} from "./skill-rules.ts";
+} from "./rules.ts";
+import { isIllegalFilenameStem } from "./naming.ts";
 import {
   check,
   formatUnknownValue,
@@ -34,22 +35,6 @@ function sidecarType(
   if (stat.isFile()) return "file";
   if (stat.isSymbolicLink()) return "symlink";
   return "other";
-}
-
-function hasControlChar(value: string): boolean {
-  return [...value].some((ch) => {
-    const code = ch.codePointAt(0);
-    return code !== undefined && code <= 0x1f;
-  });
-}
-
-function isIllegalFilenameStem(stem: string): boolean {
-  return (
-    !stem ||
-    /[/\\:*?"<>|]/u.test(stem) ||
-    hasControlChar(stem) ||
-    stem.endsWith(".")
-  );
 }
 
 async function inspectSidecar(
@@ -293,7 +278,7 @@ async function inspectNamingBookDisk(
 }
 
 export async function verifyNamingPlan(planPath: string, targetDir?: string) {
-  const namingRules = await readNamingRules();
+  const namingRules = NAMING_RULES;
   const planInput = await readInput(planPath);
   const plan = planInput.value;
   check(

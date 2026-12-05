@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { object, readInput, requireValue, strings } from "./tag-vocabulary.ts";
-import { readNamingRules, type NamingRules } from "./skill-rules.ts";
+import { NAMING_RULES, type NamingRules } from "./rules.ts";
+import { namingSchema } from "./schemas.ts";
 
 interface DeclaredSource {
   path: string;
@@ -85,15 +88,28 @@ function evidence(
   );
 }
 
+function hasControlChar(value: string): boolean {
+  return [...value].some((ch) => {
+    const code = ch.codePointAt(0);
+    return code !== undefined && (code <= 0x1f || code === 0x7f);
+  });
+}
+
+export function isIllegalFilenameStem(stem: string): boolean {
+  return (
+    !stem ||
+    /[/\\:*?"<>|]/u.test(stem) ||
+    hasControlChar(stem) ||
+    stem.endsWith(".")
+  );
+}
+
 function text(value: unknown, labelName: string): string {
   check(
     typeof value === "string" &&
       value.length > 0 &&
       value === value.trim() &&
-      ![...value].some((ch) => {
-        const code = ch.codePointAt(0);
-        return code !== undefined && (code <= 0x1f || code === 0x7f);
-      }),
+      !hasControlChar(value),
     `Invalid ${labelName} text or component whitespace`,
   );
   return value;
@@ -508,8 +524,8 @@ function assignAndValidateFilenames(rows: NamingRow[]): void {
       `${row.prefix} (${row.label})` +
       (row.book.volumeTitle !== null ? ` ${row.book.volumeTitle}` : "");
     check(
-      !/[/\\]/u.test(row.filenameStem) && !row.filenameStem.includes("\0"),
-      `Filename cannot preserve a path separator for ${row.book.id}; resolve the naming constraint explicitly`,
+      !isIllegalFilenameStem(row.filenameStem),
+      `Illegal filename stem (path separator, forbidden character, control char, or trailing dot) for ${row.book.id}; resolve the naming constraint explicitly`,
     );
     const fnKey = nameKey(row.filenameStem);
     check(!filenames.has(fnKey), `Filename collision: ${row.filenameStem}`);
@@ -632,12 +648,17 @@ async function run(): Promise<void> {
     options: {
       input: { type: "string" },
       output: { type: "string" },
+      schema: { type: "boolean" },
       help: { type: "boolean" },
     },
   });
+  if (values.schema) {
+    process.stdout.write(JSON.stringify(namingSchema(), null, 2) + "\n");
+    return;
+  }
   if (values.help) {
     console.log(
-      "naming.ts plan --input INVENTORY.json [--output NEW_PLAN.json]\nRead-only whole-series naming proposals for all book types. Declared ebook sources are not opened or modified.",
+      "naming.ts plan --input INVENTORY.json [--output NEW_PLAN.json]\nnaming.ts --schema\nRead-only whole-series naming proposals for all book types. Declared ebook sources are not opened or modified.",
     );
     return;
   }
@@ -645,10 +666,7 @@ async function run(): Promise<void> {
     positionals.length === 1 && positionals[0] === "plan" && values.input,
     "Use plan --input INVENTORY.json; see --help",
   );
-  const [input, namingRules] = await Promise.all([
-    readInput(values.input),
-    readNamingRules(),
-  ]);
+  const input = await readInput(values.input);
   const report = {
     schemaVersion: 1,
     operation: "series-naming-plan",
@@ -656,7 +674,7 @@ async function run(): Promise<void> {
     libraryWritten: false,
     sourceVerification: "declared-only",
     inputs: { inventory: input.source },
-    ...buildPlan(input.value, namingRules),
+    ...buildPlan(input.value, NAMING_RULES),
   };
   const output = JSON.stringify(report, null, 2) + "\n";
   if (values.output) {
@@ -665,17 +683,33 @@ async function run(): Promise<void> {
   process.stdout.write(output);
 }
 
-try {
-  await run();
-} catch (error) {
-  const err = error as CodedError;
-  console.log(
-    JSON.stringify({
-      status: "error",
-      code:
-        err.code === "EEXIST" ? "OUTPUT_EXISTS" : (err.code ?? "NAMING_INPUT"),
-      message: err.message ?? String(error),
-    }),
-  );
-  process.exitCode = 1;
+function isMainModule(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      realpathSync(process.argv[1]) ===
+      realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isMainModule()) {
+  try {
+    await run();
+  } catch (error) {
+    const err = error as CodedError;
+    console.log(
+      JSON.stringify({
+        status: "error",
+        code:
+          err.code === "EEXIST"
+            ? "OUTPUT_EXISTS"
+            : (err.code ?? "NAMING_INPUT"),
+        message: err.message ?? String(error),
+      }),
+    );
+    process.exitCode = 1;
+  }
 }

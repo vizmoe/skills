@@ -32,7 +32,11 @@ class DistributionTests(SkillInstallationTestCase):
                 "license: MIT\n---\n\nUse [the template](templates/example.txt).\n"
             )
             (skill / "templates/example.txt").write_text("A future skill's task resource.\n")
-            (catalog / "README.md").write_text("Human-facing catalog overview.\n")
+            (catalog / "docs/skills/future-workflow").mkdir(parents=True)
+            (catalog / "docs/skills/future-workflow/README.md").write_text("# Future Workflow\n")
+            (catalog / "README.md").write_text(
+                "Human-facing catalog overview: [Future Workflow](docs/skills/future-workflow/README.md).\n"
+            )
             (catalog / "tests").mkdir()
             (catalog / "tests/development-only.txt").write_text("Keep outside installations.\n")
             self.assertEqual([item.name for item in discover_skills(catalog)], ["future-workflow"])

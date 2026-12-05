@@ -28,9 +28,9 @@ Recognized XHTML 1.x chapters support all 253 standard named character entities 
 
 ## Paginated image-layout checks
 
-Desktop and scroll-mode viewers can appear normal while CSS multi-column paginated readers (such as Android Readest/`foliate-js`, Chromium WebView, Thorium/Readium and Apple Books) overlap text with illustrations or rotate and clip landscape spreads. `inspect` checks packaged XHTML, stylesheets, inline styles and scripts statically (without executing scripts or modifying files), reports findings under `diagnostics` with severity `warning`, and summarizes their count in `summary.imageLayoutHazards`. `validate`, `epub audit`, `epub repair-plan`, `qa` and sampled `readingQa` enforce the matching CSS lint (`CSS_VIEWPORT`, `CSS_IMAGE_TRANSFORM`), `review-required` plan actions (`image-container-layout`, `image-rotation-layout`) and rendered multi-column overlap/clipping checks.
+Desktop and scroll-mode viewers can appear normal while CSS multi-column paginated readers (such as Android Readest/`foliate-js`, Chromium WebView, Thorium/Readium and Apple Books) overlap text with illustrations or rotate and clip landscape spreads. `inspect` checks packaged XHTML, stylesheets, inline styles and scripts statically (without executing scripts or modifying files), reports findings under `diagnostics` with severity `warning`, and summarizes their count in `summary.imageLayoutHazards`. `validate`, `epub audit`, `epub repair`, `qa` and sampled `readingQa` enforce the matching CSS lint (`CSS_VIEWPORT`, `CSS_IMAGE_TRANSFORM`), `review-required` plan actions (`image-container-layout`, `image-rotation-layout`) and rendered multi-column overlap/clipping checks.
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and verified for optional `imageLayoutCheck` delivery evidence by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts) ([scripts/audit-layout.ts](../scripts/audit-layout.ts)):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts) and verified for optional `imageLayoutCheck` delivery evidence by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts) ([scripts/audit-layout.ts](../scripts/audit-layout.ts)):
 
 | Code | Scope | Rule |
 | --- | --- | --- |

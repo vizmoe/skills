@@ -6,7 +6,7 @@ This workflow is **agent-agnostic**: it does not depend on any vendor, IDE, CLI 
 
 ## Subagent role contracts
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts):
 
 | Role | Write scope | Self-approval | Responsibility |
 | --- | --- | --- | --- |
@@ -33,7 +33,7 @@ Use subagent parallelism whenever a task has clear isolation boundaries across a
 | [Batch embedded metadata, tags, ratings, series & covers](embedded-metadata.md) | One ebook (`.epub` or `.cbz`) and its private staging path per worker (`bibliography-audit/clean`, `tags-audit/apply`, `ratings-clean`, `series-normalize`, `cover-audit/adopt`) | Snapshot Calibre sidecars once (`delivery-audit.ts snapshot`), freeze `--vocabulary` (`tag-vocabulary.json`), partition books, and consolidate final `delivery-report.json` | Independent metadata readback, `EPUBCheck` or `xmllint --nonet` ComicInfo XSD check, and `scripts/delivery-audit.ts audit` confirming untouched `metadata.db`, `metadata.opf` and `cover.jpg` |
 | [Whole-series book naming](naming.md) | Per-volume or per-subseries bibliographic/BookWalker evidence gathering (`metadata bookwalker`, `edition`, `catalog`) | Combine verified volume evidence into one series inventory and run `scripts/naming.ts plan` | Run `scripts/delivery-audit.ts verify-naming` to verify all source SHA-256 digests, official vs `.5` numbering evidence, and zero destination collisions |
 | [Markdown / blog authoring, novel collection & Chinese conversion](authoring.md) | Disjoint chapter `.md` files (formatting tables, `:ruby`, TeX math, footnotes) or independent volumes via `novel fetch --prepare-only` | Assemble `book.yaml` navigation order, resolve project metadata/conversion locks, and run `preflight` + `build` | Inspect `dist/reports/summary.json`, `epubcheck.json`, `ace/report.json`, `qa/report.json` and `conversion.json` (`runId` match and byte reproducibility) |
-| [Batch EPUB repair & anthology splitting](local-splitting.md) | Disjoint subdirectories/books for `epub repair` / `repair-copy`, or per-volume inspection after `epub split-plan` / `epub split` | Approve split boundaries or per-book repair plans and aggregate batch outcomes (`partial` vs `completed`) | Verify chapter/asset/footnote closure (`epub check-notes`), `remaining-findings.json`, `validate` and unchanged source anthology hashes |
+| [Batch EPUB repair & anthology splitting](local-splitting.md) | Disjoint subdirectories/books for `epub repair` / `epub repair-directory`, or per-volume inspection after `epub split-plan` / `epub split` | Approve split boundaries or per-book repair plans and aggregate batch outcomes (`partial` vs `completed`) | Verify chapter/asset/footnote closure (`epub check-notes`), `remaining-findings.json`, `validate` and unchanged source anthology hashes |
 | [Multi-volume manga scan packaging](manga.md) | One volume scan directory/archive + its matched BookWalker lock (`manga package`) into a dedicated output `.cbz` | Resolve series BookWalker candidate URLs, assign volume slices, and collect per-volume SHA-256 manifests | Verify lossless JPEG XL round-trip evidence, page order, `ComicInfo.xml` 2.0 XSD validity, original JP release date policy, and untouched source scans |
 
 ## Standard handoff payload between roles

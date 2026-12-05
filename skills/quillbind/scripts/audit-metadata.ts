@@ -1,5 +1,5 @@
 import { digest, object, strings } from "./tag-vocabulary.ts";
-import type { BibliographyRules } from "./skill-rules.ts";
+import type { BibliographyRules } from "./rules.ts";
 import {
   formatUnknownValue,
   readEvidenceJson,
@@ -187,18 +187,24 @@ function auditItemAuthors(
   item: Record<string, unknown>,
   label: string,
   bibRules: BibliographyRules,
-): { issues: AuditIssue[]; needsZhconvertLock: boolean } {
+): {
+  issues: AuditIssue[];
+  needsZhconvertLock: boolean;
+  nonChineseAuthors: string[];
+} {
   if (item.authors === undefined) {
-    return { issues: [], needsZhconvertLock: false };
+    return { issues: [], needsZhconvertLock: false, nonChineseAuthors: [] };
   }
   if (!Array.isArray(item.authors)) {
     return {
       issues: [{ code: "INVALID_AUTHORS_LIST", item: label }],
       needsZhconvertLock: false,
+      nonChineseAuthors: [],
     };
   }
   const issues: AuditIssue[] = [];
   let needsZhconvertLock = false;
+  const nonChineseAuthors: string[] = [];
 
   for (const rawAuthor of item.authors) {
     if (
@@ -224,6 +230,9 @@ function auditItemAuthors(
     }
     const name = rawAuthor.name.trim();
     const hasForeignPenName = rawAuthor.foreignPenName === true;
+    if (rule.target !== "zh-cn" || hasForeignPenName) {
+      nonChineseAuthors.push(name.normalize("NFC"));
+    }
     if (rule.target === "en" && cjkScript.test(name)) {
       issues.push({
         code: "AUTHOR_NAME_SCRIPT_MISMATCH",
@@ -268,13 +277,17 @@ function auditItemAuthors(
       }
     }
   }
-  return { issues, needsZhconvertLock };
+  return { issues, needsZhconvertLock, nonChineseAuthors };
 }
+
+const AUTHOR_FIELD_KEY_RE = /^(?:authors?|creators?)(?:[_\-.]|\d|$)/iu;
+const ANY_KANA_RE = /[\u3040-\u309f\u30a0-\u30ff]/u;
 
 async function auditZhconvertLock(
   lockPath: string,
   label: string,
   bibRules: BibliographyRules,
+  nonChineseAuthors: string[],
 ): Promise<AuditIssue[]> {
   const loaded = await readEvidenceJson(lockPath);
   if (!loaded.ok) {
@@ -336,6 +349,31 @@ async function auditZhconvertLock(
       break;
     }
   }
+  const blockedAuthors = new Set(nonChineseAuthors);
+  const fieldMaps: Record<string, unknown>[] = [lock.fields];
+  if (object(lock.sourceFields)) fieldMaps.push(lock.sourceFields);
+  const reportedAuthorKeys = new Set<string>();
+  for (const fieldMap of fieldMaps) {
+    for (const [fieldKey, rawVal] of Object.entries(fieldMap)) {
+      if (typeof rawVal !== "string") continue;
+      const val = rawVal.normalize("NFC").trim();
+      if (!val || reportedAuthorKeys.has(fieldKey)) continue;
+      const matchesBlocked = blockedAuthors.has(val);
+      const looksNonChineseAuthor =
+        AUTHOR_FIELD_KEY_RE.test(fieldKey) &&
+        (ANY_KANA_RE.test(val) || !hanScript.test(val));
+      if (matchesBlocked || looksNonChineseAuthor) {
+        reportedAuthorKeys.add(fieldKey);
+        issues.push({
+          code: "ZHCONVERT_NON_CHINESE_AUTHOR",
+          item: label,
+          path: lockPath,
+          field: fieldKey,
+          author: val,
+        });
+      }
+    }
+  }
   return issues;
 }
 
@@ -344,7 +382,7 @@ export async function auditItemAuthorAndZhCnPolicy(
   label: string,
   bibRules: BibliographyRules,
 ): Promise<AuditIssue[]> {
-  const { issues, needsZhconvertLock } = auditItemAuthors(
+  const { issues, needsZhconvertLock, nonChineseAuthors } = auditItemAuthors(
     item,
     label,
     bibRules,
@@ -387,7 +425,12 @@ export async function auditItemAuthorAndZhCnPolicy(
     issues.push({ code: "ZHCONVERT_LOCK_REQUIRED", item: label });
   } else if (typeof item.zhconvertLock === "string") {
     issues.push(
-      ...(await auditZhconvertLock(item.zhconvertLock, label, bibRules)),
+      ...(await auditZhconvertLock(
+        item.zhconvertLock,
+        label,
+        bibRules,
+        nonChineseAuthors,
+      )),
     );
   }
   return issues;

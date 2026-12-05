@@ -7,10 +7,18 @@ import { spawnSync } from "node:child_process";
 
 interface CodedError extends Error {
   code?: string;
+  hint?: string;
 }
 
-function codedError(message: string, code = "ENVIRONMENT_ERROR"): CodedError {
-  return Object.assign(new Error(message), { code });
+const RUNTIME_SETUP_HINT =
+  'Setup: git clone https://github.com/vizmoe/skills.git skills-runtime && cd skills-runtime/tools/quillbind && pnpm install --frozen-lockfile && pnpm tools:install && export QUILLBIND_ROOT="$PWD" && pnpm quillbind doctor --json';
+
+function codedError(
+  message: string,
+  code = "ENVIRONMENT_ERROR",
+  hint?: string,
+): CodedError {
+  return Object.assign(new Error(message), { code, ...(hint ? { hint } : {}) });
 }
 
 function main(): number {
@@ -38,6 +46,8 @@ function main(): number {
       err.code === "ENOENT"
         ? "Quillbind CLI is missing. Set QUILLBIND_ROOT to its checkout or put quillbind on PATH."
         : `Quillbind failed: ${err.message}`,
+      "ENVIRONMENT_ERROR",
+      err.code === "ENOENT" ? RUNTIME_SETUP_HINT : undefined,
     );
   }
   return result.status ?? (result.signal === "SIGINT" ? 130 : 1);
@@ -51,11 +61,13 @@ try {
     status: "fail",
     code: err.code ?? "ENVIRONMENT_ERROR",
     message: err.message ?? String(error),
+    ...(err.hint ? { hint: err.hint } : {}),
   };
   if (process.argv.includes("--json")) {
     process.stdout.write(JSON.stringify(result) + "\n");
   } else {
     process.stderr.write(`${result.code}: ${result.message}\n`);
+    if (result.hint) process.stderr.write(`Hint: ${result.hint}\n`);
   }
   process.exitCode = 1;
 }

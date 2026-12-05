@@ -10,7 +10,7 @@ When the host runtime lacks subagents, execute the exact same isolated shard fil
 
 ## Bilingual translation workflow rules
 
-Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and audited by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
+Parsed directly by [scripts/rules.ts](../scripts/rules.ts) and audited by [scripts/delivery-audit.ts](../scripts/delivery-audit.ts):
 
 | Rule | Setting | Enforcement |
 | --- | --- | --- |

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import date
 import hashlib
 from io import BytesIO
+import json
 from pathlib import Path
 import re
 import struct
@@ -66,233 +67,173 @@ class SidecarPolicy:
         return self.extension_index.get(extension.lower())
 
 
-SIDECAR_SECTION = "非音乐 sidecar 条件清理规则"
+POLICIES_PATH = Path(__file__).resolve().with_name("policies.json")
 REQUIRED_SIDECAR_CATEGORIES = frozenset({"cue", "playlist", "scan_image", "companion_text", "video_disc_media"})
 SIDECAR_ACTIONS = frozenset({"clean", "preserve"})
 EXTENSION_PATTERN = re.compile(r"\.[a-z0-9]+", re.ASCII)
+STATUS_VALUE_PATTERN = re.compile(r"[A-Z][A-Z_]*", re.ASCII)
 
 
-def _parse_sidecar_extensions(cell: str) -> frozenset[str]:
-    raw = _parse_backtick_cell(cell, "sidecar extensions")
-    parts = [item.strip().lower() for item in raw.split(",")]
-    if not parts or any(not EXTENSION_PATTERN.fullmatch(item) for item in parts):
-        raise RuleError("INVALID_SIDECAR_POLICY", f"Invalid sidecar extension list: {cell}")
-    if len(parts) != len(set(parts)):
-        raise RuleError("INVALID_SIDECAR_POLICY", f"Duplicate extension in sidecar row: {cell}")
-    return frozenset(parts)
+def load_policies(path: Path | None = None) -> dict:
+    """Load the single authoritative machine-readable Musagetes policy store."""
+    target = path or POLICIES_PATH
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise RuleError("INVALID_POLICIES", f"Could not read policies JSON ({target}): {error}") from error
+    if not isinstance(data, dict):
+        raise RuleError("INVALID_POLICIES", "Policies file must contain a JSON object.")
+    return data
 
 
-def _parse_sidecar_action(cell: str) -> str:
-    action = _parse_backtick_cell(cell, "sidecar action")
-    if action not in SIDECAR_ACTIONS:
-        raise RuleError("INVALID_SIDECAR_POLICY", f"Unsupported sidecar action: {action}")
-    return action
-
-
-def _parse_sidecar_row(line: str, rules_map: dict[str, SidecarRule], ext_index: dict[str, SidecarRule]) -> None:
-    cells = [c.strip() for c in line.strip("|").split("|")]
-    if len(cells) < 4:
-        raise RuleError("INVALID_SIDECAR_POLICY", "Malformed sidecar policy table row.")
-    if cells[0] == "Sidecar 类别" or re.fullmatch(r":?-+:?", cells[0]):
-        return
-    category = _parse_backtick_cell(cells[0], "sidecar category")
-    if category in rules_map:
-        raise RuleError("INVALID_SIDECAR_POLICY", f"Duplicate sidecar category: {category}")
-    extensions = _parse_sidecar_extensions(cells[1])
-    when_verified = _parse_sidecar_action(cells[2])
-    when_incomplete = _parse_sidecar_action(cells[3])
-    rule = SidecarRule(category, extensions, when_verified, when_incomplete)
-    for ext in extensions:
-        if ext in ext_index:
-            raise RuleError("INVALID_SIDECAR_POLICY", f"Overlapping sidecar extension: {ext}")
-        ext_index[ext] = rule
-    rules_map[category] = rule
-
-
-def read_sidecar_policy(delivery: Path | None = None) -> SidecarPolicy:
-    """Parse conditional sidecar cleanup rules from delivery.md, never a second copy."""
-    path = delivery or Path(__file__).resolve().parent.parent / "references/delivery.md"
+def read_sidecar_policy(path: Path | None = None) -> SidecarPolicy:
+    """Read conditional sidecar cleanup rules from policies.json."""
+    raw = load_policies(path).get("sidecar_policy")
+    if not isinstance(raw, dict):
+        raise RuleError("INVALID_SIDECAR_POLICY", "Missing sidecar_policy object in policies.json.")
     rules_map: dict[str, SidecarRule] = {}
     ext_index: dict[str, SidecarRule] = {}
-    section = None
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("## ") or line.startswith("### "):
-            section = line.lstrip("#").strip()
-        if section == SIDECAR_SECTION and line.startswith("|"):
-            _parse_sidecar_row(line, rules_map, ext_index)
+    for category, entry in raw.items():
+        if not isinstance(category, str) or not category.strip() or not isinstance(entry, dict):
+            raise RuleError("INVALID_SIDECAR_POLICY", f"Malformed sidecar policy entry: {category}")
+        raw_exts = entry.get("extensions")
+        if not isinstance(raw_exts, list) or not raw_exts or any(not isinstance(item, str) for item in raw_exts):
+            raise RuleError("INVALID_SIDECAR_POLICY", f"Invalid sidecar extensions for {category}")
+        parts = [item.strip().lower() for item in raw_exts]
+        if any(not EXTENSION_PATTERN.fullmatch(item) for item in parts) or len(parts) != len(set(parts)):
+            raise RuleError("INVALID_SIDECAR_POLICY", f"Invalid or duplicate sidecar extensions for {category}")
+        when_verified = entry.get("when_online_verified")
+        when_incomplete = entry.get("when_online_incomplete")
+        if when_verified not in SIDECAR_ACTIONS or when_incomplete not in SIDECAR_ACTIONS:
+            raise RuleError("INVALID_SIDECAR_POLICY", f"Unsupported sidecar action for {category}")
+        rule = SidecarRule(category, frozenset(parts), when_verified, when_incomplete)
+        for ext in parts:
+            if ext in ext_index:
+                raise RuleError("INVALID_SIDECAR_POLICY", f"Overlapping sidecar extension: {ext}")
+            ext_index[ext] = rule
+        rules_map[category] = rule
     missing = REQUIRED_SIDECAR_CATEGORIES - set(rules_map)
     if missing:
-        raise RuleError("INVALID_SIDECAR_POLICY", f"Sidecar policy table is missing categories: {', '.join(sorted(missing))}")
+        raise RuleError("INVALID_SIDECAR_POLICY", f"Sidecar policy is missing categories: {', '.join(sorted(missing))}")
     return SidecarPolicy(rules_map, ext_index)
 
 
-STAGING_SECTION = "Staging 生命周期与退场"
-STAGING_BUCKETS = {
-    ("suffix", "root"): "root_temp_suffixes",
-    ("infix", "root"): "root_temp_infixes",
-    ("suffix", "staging"): "staging_temp_suffixes",
-    ("staging_dir", "state"): "state_staging_dirs",
-    ("bypass_dir", "root_top"): "bypass_dirs",
-}
+STAGING_KEYS = ("root_temp_suffixes", "root_temp_infixes", "staging_temp_suffixes", "state_staging_dirs", "bypass_dirs")
 
 
-def _parse_backtick_cell(cell: str, label: str) -> str:
-    match = re.fullmatch(r"`([^`]+)`", cell)
-    if not match or not match[1].strip():
-        raise RuleError("INVALID_STAGING_POLICY", f"Expected one backtick-delimited {label}: {cell}")
-    return match[1].strip()
+def read_staging_policy(path: Path | None = None) -> StagingPolicy:
+    """Read staging and temporary-residue rules from policies.json."""
+    raw = load_policies(path).get("staging_policy")
+    if not isinstance(raw, dict) or set(raw) != set(STAGING_KEYS):
+        raise RuleError("INVALID_STAGING_POLICY", "Staging policy is missing required rule categories.")
+    buckets: dict[str, frozenset[str]] = {}
+    for key in STAGING_KEYS:
+        items = raw.get(key)
+        if not isinstance(items, list) or not items or any(not isinstance(v, str) or not v.strip() for v in items):
+            raise RuleError("INVALID_STAGING_POLICY", f"Staging policy bucket {key} must be a nonempty string list.")
+        normalized = [unicodedata.normalize("NFC", v.strip()).casefold() for v in items]
+        if len(normalized) != len(set(normalized)):
+            raise RuleError("INVALID_STAGING_POLICY", f"Duplicate staging policy entry in {key}.")
+        buckets[key] = frozenset(normalized)
+    return StagingPolicy(**buckets)
 
 
-def _parse_staging_policy_row(line: str, buckets: dict[str, set[str]]) -> None:
-    cells = [c.strip() for c in line.strip("|").split("|")]
-    if len(cells) < 3:
-        raise RuleError("INVALID_STAGING_POLICY", "Malformed staging policy table row.")
-    if cells[0] == "残留规则类型" or re.fullmatch(r":?-+:?", cells[0]):
-        return
-    rule_type = _parse_backtick_cell(cells[0], "rule type")
-    pattern = _parse_backtick_cell(cells[1], "pattern")
-    scope = _parse_backtick_cell(cells[2], "scope")
-    bucket_name = STAGING_BUCKETS.get((rule_type, scope))
-    if not bucket_name:
-        raise RuleError("INVALID_STAGING_POLICY", f"Unsupported staging rule ({rule_type}, {scope}).")
-    normalized = unicodedata.normalize("NFC", pattern).casefold()
-    if normalized in buckets[bucket_name]:
-        raise RuleError("INVALID_STAGING_POLICY", f"Duplicate staging policy entry: {pattern}")
-    buckets[bucket_name].add(normalized)
-
-
-def read_staging_policy(execution: Path | None = None) -> StagingPolicy:
-    """Parse staging and temporary-residue rules from execution.md, never a second copy."""
-    path = execution or Path(__file__).resolve().parent.parent / "references/execution.md"
-    buckets: dict[str, set[str]] = {name: set() for name in STAGING_BUCKETS.values()}
-    section = None
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("## ") or line.startswith("### "):
-            section = line.lstrip("#").strip()
-        if section == STAGING_SECTION and line.startswith("|"):
-            _parse_staging_policy_row(line, buckets)
-    if not all(buckets.values()):
-        raise RuleError("INVALID_STAGING_POLICY", "Staging policy table is missing required rule categories.")
-    return StagingPolicy(**{name: frozenset(values) for name, values in buckets.items()})
-
-
-DIMENSIONS = {"执行": "execution", "匹配": "match", "处置": "disposition"}
-# Values the helpers branch on. A reference rename must fail loudly, not silently disable a check.
+# Values the helpers branch on. A policy rename must fail loudly, not silently disable a check.
 BRANCHED_ON = {"phases": ("PLANNED", "FINALIZED"),
                "execution": ("COMPLETED", "SKIPPED", "REVIEW_REQUIRED"),
                "match": ("FULL", "PARTIAL_MATCH", "UNCONFIRMED")}
 
 
-REQUIRED_WHITELIST_SECTION = "必填白名单"
-OPTIONAL_WHITELIST_SECTION = "选填白名单"
-
-
-def _parse_status_row(line: str, groups: dict[str, set[str]]) -> None:
-    cells = [c.strip() for c in line.strip("|").split("|")]
-    if len(cells) < 3:
-        raise RuleError("INVALID_STATUS_TABLE", "Malformed status table row.")
-    if cells[0] == "维度" or re.fullmatch(r":?-+:?", cells[0]):
-        return
-    if cells[0] not in DIMENSIONS:
-        raise RuleError("INVALID_STATUS_TABLE", f"Unknown status dimension: {cells[0]}")
-    value = re.fullmatch(r"`([A-Z][A-Z_]*)`", cells[1])
-    if not value:
-        raise RuleError("INVALID_STATUS_TABLE", f"Expected one backtick-delimited status value: {cells[1]}")
-    if any(value[1] in group for group in groups.values()):
-        raise RuleError("INVALID_STATUS_TABLE", f"Duplicate status declaration: {value[1]}")
-    groups[DIMENSIONS[cells[0]]].add(value[1])
-
-
-def _parse_status_groups(delivery_path: Path) -> dict[str, set[str]]:
-    groups: dict[str, set[str]] = {name: set() for name in DIMENSIONS.values()}
-    section = None
-    for line in delivery_path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("## "):
-            section = line[3:].strip()
-        if section == "状态与最终报告" and line.startswith("|"):
-            _parse_status_row(line, groups)
-    if not all(groups.values()):
-        raise RuleError("INVALID_STATUS_TABLE", "References must declare every status dimension.")
-    return groups
-
-
-def _parse_transaction_phases(execution_path: Path) -> tuple[str, ...]:
-    section = None
-    for line in execution_path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("## "):
-            section = line[3:].strip()
-        if section == "事务与恢复" and (found := re.search(r"`([A-Z_]+(?:\s*→\s*[A-Z_]+)+)`", line)):
-            phases = tuple(part.strip() for part in found[1].split("→"))
-            if len(phases) != len(set(phases)):
-                raise RuleError("INVALID_STATUS_TABLE", "Transaction phases must be unique.")
-            return phases
-    return ()
-
-
-def read_vocabulary(delivery: Path | None = None, execution: Path | None = None) -> Vocabulary:
-    """Parse transaction phases and status values from the reference tables, never a second copy."""
-    references = Path(__file__).resolve().parent.parent / "references"
-    groups = _parse_status_groups(delivery or references / "delivery.md")
-    phases = _parse_transaction_phases(execution or references / "execution.md")
-    vocabulary = Vocabulary(phases, frozenset(groups["execution"]),
+def read_vocabulary(path: Path | None = None) -> Vocabulary:
+    """Read transaction phases and status values from policies.json."""
+    raw = load_policies(path).get("vocabulary")
+    if not isinstance(raw, dict):
+        raise RuleError("INVALID_STATUS_TABLE", "Missing vocabulary object in policies.json.")
+    raw_phases = raw.get("phases")
+    if not isinstance(raw_phases, list) or not raw_phases or any(
+        not isinstance(item, str) or not STATUS_VALUE_PATTERN.fullmatch(item) for item in raw_phases
+    ):
+        raise RuleError("INVALID_STATUS_TABLE", "Policy must declare valid transaction phases.")
+    if len(raw_phases) != len(set(raw_phases)):
+        raise RuleError("INVALID_STATUS_TABLE", "Transaction phases must be unique.")
+    groups: dict[str, set[str]] = {}
+    seen_statuses: set[str] = set()
+    for dimension in ("execution", "match", "disposition"):
+        items = raw.get(dimension)
+        if not isinstance(items, list) or not items:
+            raise RuleError("INVALID_STATUS_TABLE", f"Policy must declare status dimension: {dimension}")
+        parsed: set[str] = set()
+        for value in items:
+            if not isinstance(value, str) or not STATUS_VALUE_PATTERN.fullmatch(value):
+                raise RuleError("INVALID_STATUS_TABLE", f"Invalid status value: {value}")
+            if value in seen_statuses:
+                raise RuleError("INVALID_STATUS_TABLE", f"Duplicate status declaration: {value}")
+            seen_statuses.add(value)
+            parsed.add(value)
+        groups[dimension] = parsed
+    vocabulary = Vocabulary(tuple(raw_phases), frozenset(groups["execution"]),
                             frozenset(groups["match"]), frozenset(groups["disposition"]))
     for name, expected in BRANCHED_ON.items():
         declared = getattr(vocabulary, name)
         if not declared or not set(expected) <= set(declared):
-            raise RuleError("INVALID_STATUS_TABLE", f"References must declare {name}: {', '.join(expected)}")
+            raise RuleError("INVALID_STATUS_TABLE", f"Policy must declare {name}: {', '.join(expected)}")
     return vocabulary
 
 
-def _register_required_field(key: str, scope: str, common: set[str], album: set[str], omittable: set[str]) -> None:
-    if scope == "所有音轨":
-        common.add(key)
-    elif scope == "所有音轨；可记录缺失":
-        common.add(key)
-        omittable.add(key)
-    elif scope == "有专辑归属的音轨":
-        album.add(key)
-    else:
-        raise RuleError("INVALID_WHITELIST", f"Unknown required scope for {key}: {scope}")
-
-
-def _parse_whitelist_row(line: str, section: str, allowed: set[str],
-                         common: set[str], album: set[str], omittable: set[str]) -> None:
-    cells = [c.strip() for c in line.strip("|").split("|")]
-    match = re.match(r"^`([^`]+)`(?:\s*/.*)?$", cells[0])
-    if not match:
-        if cells[0] not in {"Vorbis 键 / 语义", "Vorbis 键", "封面"} and not re.fullmatch(r":?-+:?", cells[0]):
-            raise RuleError("INVALID_WHITELIST", "Expected a backtick-delimited field in a whitelist row.")
-        return
-    min_cells = 3 if section == REQUIRED_WHITELIST_SECTION else 2
-    if len(cells) < min_cells:
-        raise RuleError("INVALID_WHITELIST", "Malformed whitelist table row.")
-    key = match[1]
-    if key in allowed:
-        raise RuleError("INVALID_WHITELIST", f"Duplicate field declaration: {key}")
-    allowed.add(key)
-    if section == REQUIRED_WHITELIST_SECTION:
-        _register_required_field(key, cells[1], common, album, omittable)
+def _read_string_set(raw: dict, key: str, code: str) -> frozenset[str]:
+    values = raw.get(key)
+    if not isinstance(values, list) or not values or any(not isinstance(v, str) or not v.strip() for v in values):
+        raise RuleError(code, f"Policy field {key} must be a nonempty list of strings.")
+    if len(values) != len(set(values)):
+        raise RuleError(code, f"Duplicate field declaration in {key}.")
+    return frozenset(values)
 
 
 def read_whitelist(path: Path | None = None) -> Whitelist:
-    path = path or Path(__file__).resolve().parent.parent / "references/metadata-whitelist.md"
-    allowed, common, album, omittable = set(), set(), set(), set()
-    section = None
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("## "):
-            section = line[3:].strip()
-        if section in {REQUIRED_WHITELIST_SECTION, OPTIONAL_WHITELIST_SECTION} and line.startswith("|"):
-            _parse_whitelist_row(line, section, allowed, common, album, omittable)
-    if not common or not album or not (allowed - common - album):
-        raise RuleError("INVALID_WHITELIST", "Required or optional field tables could not be parsed.")
-    return Whitelist(frozenset(allowed), frozenset(common), frozenset(album), frozenset(omittable))
+    raw = load_policies(path).get("whitelist")
+    if not isinstance(raw, dict):
+        raise RuleError("INVALID_WHITELIST", "Missing whitelist object in policies.json.")
+    common = _read_string_set(raw, "common_required", "INVALID_WHITELIST")
+    album = _read_string_set(raw, "album_required", "INVALID_WHITELIST")
+    optional = _read_string_set(raw, "optional", "INVALID_WHITELIST")
+    raw_omittable = raw.get("omittable", [])
+    if not isinstance(raw_omittable, list) or any(not isinstance(v, str) or not v.strip() for v in raw_omittable):
+        raise RuleError("INVALID_WHITELIST", "omittable must be a list of strings.")
+    omittable = frozenset(raw_omittable)
+    if (common & album) or (common & optional) or (album & optional):
+        raise RuleError("INVALID_WHITELIST", "Duplicate field declaration across whitelist scopes.")
+    if not omittable <= common:
+        raise RuleError("INVALID_WHITELIST", "Omittable fields must belong to common_required.")
+    return Whitelist(common | album | optional, common, album, omittable)
 
 
-# Path rendering reads these as one value each; tools.md documents the value rules.
-SINGLE_VALUED = ("TITLE", "DATE", "ALBUM")
-NUMBER_PAIRS = (("TRACKNUMBER", "TRACKTOTAL"), ("DISCNUMBER", "DISCTOTAL"))
+def read_allowed_genres(path: Path | None = None) -> frozenset[str]:
+    raw = load_policies(path).get("allowed_genres")
+    if not isinstance(raw, list) or not raw or any(not isinstance(v, str) or not v.strip() for v in raw):
+        raise RuleError("INVALID_GENRE_LIST", "allowed_genres must be a nonempty list of strings.")
+    return frozenset(raw)
+
+
+def read_report_categories(path: Path | None = None) -> tuple[str, ...]:
+    raw = load_policies(path).get("report_categories")
+    if not isinstance(raw, list) or not raw or any(not isinstance(v, str) or not v.strip() for v in raw):
+        raise RuleError("INVALID_REPORT_CATEGORIES", "report_categories must be a nonempty list of strings.")
+    if len(raw) != len(set(raw)):
+        raise RuleError("INVALID_REPORT_CATEGORIES", "Duplicate report category.")
+    return tuple(raw)
+
+
+# Path rendering reads these as one value each; schema CLI documents the value rules.
+SINGLE_VALUED = ("TITLE", "DATE", "ALBUM", "LYRICS", "ORIGINALRELEASEDATE")
+NUMBER_PAIRS = (("TRACKNUMBER", "TRACKTOTAL"), ("DISCNUMBER", "DISCTOTAL"), ("MOVEMENT", "MOVEMENTTOTAL"))
 DATE_PATTERN = re.compile(r"\d{4}(?:-\d{2}(?:-\d{2})?)?", re.ASCII)
 POSITIVE_INT_PATTERN = re.compile(r"\d+", re.ASCII)
+FEATURING_PATTERN = re.compile(r"(?i)(?:^|[\s(（])(?:feat\.|ft\.|featuring\b|feat\s|ft\s)")
+APPLE_SUFFIX_PATTERN = re.compile(r"\s+-\s+(?:Single|EP)$")
+PERFORMER_PATTERN = re.compile(r"^(.+?)\s*\(([^()]+)\)$")
+PERSONNEL_PATTERN = re.compile(r"^(.+?)\s+-\s+(.+)$")
+CV_PATTERN = re.compile(r"\(CV:\s*([^()]+?)\)")
+PERFORMANCE_PERSONNEL_ROLES = frozenset({"vocals", "featured artist", "voice synthesizer", "orchestra"})
 
 
 def valid_date(value: str) -> bool:
@@ -328,16 +269,63 @@ def _number_pair_issues(tags: dict, pair: tuple[str, str]) -> list[dict]:
     return issues
 
 
-def value_issues(tags: dict) -> list[dict]:
+def _credit_pair_issues(tags: dict) -> list[dict]:
+    issues: list[dict] = []
+    performers: set[tuple[str, str]] = set()
+    personnel: set[tuple[str, str]] = set()
+    if _has_usable_values(tags, "PERFORMER"):
+        for value in tags["PERFORMER"]:
+            match = PERFORMER_PATTERN.fullmatch(value.strip())
+            if not match:
+                issues.append({"code": "INVALID_PERFORMER_FORMAT", "field": "PERFORMER", "value": value})
+                continue
+            performers.add((match.group(1).strip(), match.group(2).strip().casefold()))
+    if _has_usable_values(tags, "PERSONNEL"):
+        for value in tags["PERSONNEL"]:
+            match = PERSONNEL_PATTERN.fullmatch(value.strip())
+            if not match:
+                issues.append({"code": "INVALID_PERSONNEL_FORMAT", "field": "PERSONNEL", "value": value})
+                continue
+            personnel.add((match.group(1).strip(), match.group(2).strip().casefold()))
+    for name, role in sorted(performers):
+        if (name, role) not in personnel:
+            issues.append({"code": "UNPAIRED_PERFORMER", "field": "PERFORMER", "value": f"{name} ({role})"})
+    for name, role in sorted(personnel):
+        if role in PERFORMANCE_PERSONNEL_ROLES and (name, role) not in performers:
+            issues.append({"code": "UNPAIRED_PERFORMANCE_PERSONNEL", "field": "PERSONNEL", "value": f"{name} - {role}"})
+    if _has_usable_values(tags, "ARTIST"):
+        for artist in tags["ARTIST"]:
+            for cv_match in CV_PATTERN.finditer(artist):
+                actor = cv_match.group(1).strip()
+                if (actor, "vocals") not in performers or (actor, "vocals") not in personnel:
+                    issues.append({"code": "UNPAIRED_CV_CREDIT", "field": "ARTIST", "value": artist, "actor": actor})
+    return issues
+
+
+def value_issues(tags: dict, allowed_genres: frozenset[str] | None = None) -> list[dict]:
     """Value rules shared by check-tags and render-paths, so a passing check always renders."""
     issues = []
     for key in SINGLE_VALUED:
         if _has_usable_values(tags, key) and len(tags[key]) != 1:
             issues.append({"code": "MULTIPLE_VALUES", "field": key})
-    if _has_usable_values(tags, "DATE") and len(tags["DATE"]) == 1 and not valid_date(tags["DATE"][0]):
-        issues.append({"code": "INVALID_DATE", "field": "DATE"})
+    for key in ("DATE", "ORIGINALRELEASEDATE"):
+        if _has_usable_values(tags, key) and len(tags[key]) == 1 and not valid_date(tags[key][0]):
+            issues.append({"code": "INVALID_DATE", "field": key})
     for pair in NUMBER_PAIRS:
         issues.extend(_number_pair_issues(tags, pair))
+    if _has_usable_values(tags, "ARTIST"):
+        for value in tags["ARTIST"]:
+            if FEATURING_PATTERN.search(value):
+                issues.append({"code": "FEATURING_IN_ARTIST", "field": "ARTIST", "value": value})
+    if _has_usable_values(tags, "ALBUM"):
+        for value in tags["ALBUM"]:
+            if APPLE_SUFFIX_PATTERN.search(value):
+                issues.append({"code": "APPLE_RELEASE_SUFFIX", "field": "ALBUM", "value": value})
+    if allowed_genres is not None and _has_usable_values(tags, "GENRE"):
+        for value in tags["GENRE"]:
+            if value not in allowed_genres:
+                issues.append({"code": "INVALID_GENRE", "field": "GENRE", "value": value})
+    issues.extend(_credit_pair_issues(tags))
     return issues
 
 
@@ -374,8 +362,10 @@ def _check_tag_entries(tags: dict, required: frozenset[str], accepted_omissions:
     return issues
 
 
-def check_tags(tags: dict, kind: str = "album", whitelist: Whitelist | None = None, *, omissions: dict | None = None) -> dict:
+def check_tags(tags: dict, kind: str = "album", whitelist: Whitelist | None = None, *,
+               omissions: dict | None = None, allowed_genres: frozenset[str] | None = None) -> dict:
     whitelist = whitelist or read_whitelist()
+    genres = read_allowed_genres() if allowed_genres is None else allowed_genres
     if kind not in ("album", "singleton") or not isinstance(tags, dict):
         raise RuleError("INVALID_TAG_INPUT", "Use kind album/singleton and a canonical tag dictionary.")
     omissions = {} if omissions is None else omissions
@@ -384,7 +374,11 @@ def check_tags(tags: dict, kind: str = "album", whitelist: Whitelist | None = No
     issues, accepted_omissions = _check_omissions(tags, omissions, whitelist)
     required = whitelist.common_required | (whitelist.album_required if kind == "album" else frozenset())
     issues.extend(_check_tag_entries(tags, required, accepted_omissions, whitelist))
-    issues.extend(value_issues(tags))
+    if kind == "singleton":
+        for key in sorted(whitelist.album_required):
+            if key in tags:
+                issues.append({"code": "KIND_MISMATCH", "field": key})
+    issues.extend(value_issues(tags, genres))
     return {"ok": not issues, "scope": "canonical_fields_and_values_only", "issues": issues, "omissions": accepted_omissions}
 
 
@@ -418,6 +412,8 @@ def positive_number(tags: dict, key: str) -> int:
 def render_path(tags: dict, extension: str, kind: str = "album", whitelist: Whitelist | None = None, *, omissions: dict | None = None) -> str:
     checked = check_tags(tags, kind, whitelist, omissions=omissions)
     if not checked["ok"]:
+        if any(issue["code"] == "KIND_MISMATCH" for issue in checked["issues"]):
+            raise RuleError("KIND_MISMATCH", "A singleton has no album/track/disc fields.")
         raise RuleError("INVALID_TAGS", str(checked["issues"]))
     if not isinstance(extension, str) or not re.fullmatch(r"\.[a-z0-9]+", extension):
         raise RuleError("INVALID_EXTENSION", "Supply the actual planned audio extension in lowercase, including its dot.")
@@ -629,6 +625,7 @@ def _describe_picture(index: int, data: bytes, pic_type: int, mime: str | None,
         "mime": mime or None,
         "description": description or "",
         "byte_length": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
     }
     try:
         decoded = decode_image(data)
@@ -881,6 +878,16 @@ def _stream_summary(info: object) -> dict:
     }
 
 
+def _audio_policy_action(container: str, codec: str, lossless: bool | None, dsd: bool) -> str:
+    if dsd:
+        return "keep_dsd"
+    if lossless is False:
+        return "keep_lossy"
+    if lossless is True:
+        return "reencode_flac" if container == "flac" and codec == "flac" else "convert_to_flac"
+    return "review_required"
+
+
 def inspect_audio(path: Path) -> dict:
     """Read-only audio container, codec, stream header, native tags, embedded CUE, and artwork inspection."""
     try:
@@ -902,6 +909,7 @@ def inspect_audio(path: Path) -> dict:
                 "codec": codec,
                 "lossless": lossless,
                 "dsd": dsd,
+                "policy_action": _audio_policy_action(container, codec, lossless, dsd),
                 "extension": extension,
                 "extension_matches_container": extension_matches,
                 "stream": _stream_summary(audio.info),

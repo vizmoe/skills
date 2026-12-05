@@ -301,9 +301,22 @@
     "Information Technology": "Technology.Information Technology",
     "Horror": "Literature.Horror"
   },
-  "classification_rules": {
-    "Literature.Light Novel": "Apply to confirmed light-novel publications; combine with independently supported subject/genre labels. Do not infer from author nationality, illustrator presence, or series branding alone.",
-    "Literature.Manga": "Use for comics, not prose light novels. Art books remain under Arts.",
-    "Literature.Horror": "Fiction principally involving horror or supernatural dread; interpretation is based on publisher synopses and book content."
+  "migrations": {
+    "Technology.SoftwareEngineering": "Science.Software Engineering",
+    "Technology.ComputerScience": "Science.Computer Science"
+  },
+  "work_kinds": {
+    "light-novel": {
+      "required": "Literature.Light Novel",
+      "forbidden": ["Literature.Manga"]
+    },
+    "manga": {
+      "required": "Literature.Manga",
+      "forbidden": ["Literature.Light Novel"]
+    },
+    "art-book": {
+      "forbidden": ["Literature.Light Novel", "Literature.Manga"],
+      "requiresPrefix": "Arts."
+    }
   }
 }

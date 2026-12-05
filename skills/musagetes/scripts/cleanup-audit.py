@@ -185,12 +185,41 @@ def audit(root: Path, manifest: dict, state_dirs=None) -> dict:
             'removed_ids': sorted(r['id'] for r in results if r['action'] == 'COMPLETE')}
 
 
-def main():
+SCHEMA = {
+    'schema_version': 1,
+    'script': 'cleanup-audit.py',
+    'flags': ['--root <abs-dir>', '--input <file.json|->', '[--state-dir <rel>]', '--schema'],
+    'input': {
+        'schema_version': 1,
+        'original_policy': 'delete-after-verification|preserve',
+        'originals': [{'path': 'rel/file', 'sha256': '<64-hex>'}],
+        'entries': [{
+            'id': 'unique id',
+            'role': 'original|working|review',
+            'source': {'path': 'rel/source', 'sha256': '<64-hex>'},
+            'quarantine': '.musagetes/quarantine/...',
+            'outputs': [{'path': 'rel/output', 'sha256': '<64-hex>'}],
+            'reason': 'nonempty reason',
+            'stage': 'prepared|quarantined|audited|remove-intent|removed',
+            'equivalence': {'method': 'bytes|pcm|packets', 'evidence': {'path': 'rel/evidence.json', 'sha256': '<64-hex>'}},
+            'audit': {'binding': '<sha256-of-plan>', 'snapshot': {'path': '...', 'sha256': '...'}, 'report': {'path': '...', 'sha256': '...'}},
+        }],
+    },
+}
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', required=True)
-    parser.add_argument('--input', required=True)
+    parser.add_argument('--root')
+    parser.add_argument('--input')
     parser.add_argument('--state-dir', action='append')
-    args = parser.parse_args()
+    parser.add_argument('--schema', action='store_true', help='Print machine-readable input schema and exit.')
+    args = parser.parse_args(argv)
+    if args.schema:
+        print(json.dumps(SCHEMA, ensure_ascii=False, indent=2))
+        return 0
+    if not args.root or not args.input:
+        parser.error('--root and --input are required unless --schema is used.')
     try:
         raw = sys.stdin.read() if args.input == '-' else Path(args.input).read_text(encoding='utf-8')
         result = audit(root_path(args.root), json.loads(raw, object_pairs_hook=unique_object), args.state_dir)

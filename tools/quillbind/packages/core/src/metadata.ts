@@ -192,6 +192,15 @@ async function applyBookWalkerFields(
   const bytes = await safeRead(root, bookwalkerPath);
   const bookwalkerHash = sha256(bytes);
   const bibliography = readBookWalkerLock(bytes.toString("utf8"));
+  if (
+    bibliography.metadata.language === "ja" &&
+    /^zh(?:-|$)/iu.test(book.language.trim())
+  ) {
+    fail(
+      "BOOKWALKER_LANGUAGE_MISMATCH",
+      "Japanese-only BookWalker lock cannot be attached to a Chinese (zh*) book in metadata resolve; supply a paired Taiwan+Japan lock or keep the JP lock for OPF-only maintenance",
+    );
+  }
   const selected = bibliography.records.at(-1)!;
   const offered = {
     title: bibliography.metadata.title,

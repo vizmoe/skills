@@ -30,15 +30,6 @@ def integer(value, name, *, positive=False):
     return value
 
 
-def _parse_host_row(keys, value, hosts):
-    aliases = [key.strip() for key in keys.split(',')]
-    floor = number(float(value), 'source interval', positive=True)
-    for host in aliases:
-        if not host or host in hosts:
-            raise ValueError('Duplicate or empty source in request policy.')
-        hosts[host] = (aliases[0], floor)
-
-
 def _expand_response_keys(item):
     if re.fullmatch(r'\d{3}-\d{3}', item):
         start, end = map(int, item.split('-'))
@@ -50,38 +41,6 @@ def _expand_response_keys(item):
     return [item]
 
 
-def _parse_outcome_row(keys, value, outcomes):
-    if not re.fullmatch(r'`[^`]+`', value):
-        raise ValueError('Response categories must be backtick-delimited.')
-    category = value[1:-1]
-    if category not in {'success', 'throttle', 'transient', 'block', 'stop'}:
-        raise ValueError('Unknown response category in request policy.')
-    for item in keys.split(','):
-        for key in _expand_response_keys(item.strip()):
-            if key in outcomes:
-                raise ValueError('Duplicate response in request policy.')
-            outcomes[key] = category
-
-
-def _parse_policy_row(section, line, headings, hosts, outcomes, settings):
-    cells = [cell.strip() for cell in line.strip('|').split('|')]
-    if len(cells) != 3:
-        raise ValueError('Malformed request policy table row.')
-    if cells[0] == headings[section] or re.fullmatch(r':?-+:?', cells[0]):
-        return
-    if not re.fullmatch(r'`[^`]+`', cells[0]):
-        raise ValueError('Request policy row keys must be backtick-delimited.')
-    keys, value = cells[0][1:-1], cells[1]
-    if section == '来源间隔':
-        _parse_host_row(keys, value, hosts)
-    elif section == '响应分类':
-        _parse_outcome_row(keys, value, outcomes)
-    else:
-        if keys in settings:
-            raise ValueError('Duplicate setting in request policy.')
-        settings[keys] = float(value)
-
-
 def _validate_policy_settings(hosts, outcomes, settings):
     counts = {'max_attempts', 'recovery_successes', 'circuit_failures'}
     expected = counts | {'backoff_factor', 'max_interval', 'jitter_ratio',
@@ -91,27 +50,74 @@ def _validate_policy_settings(hosts, outcomes, settings):
     for key, value in settings.items():
         number(value, key, positive=key != 'jitter_ratio')
         if key in counts:
-            if not value.is_integer():
+            if not float(value).is_integer():
                 raise ValueError(f'{key} must be an integer.')
             settings[key] = int(value)
+        else:
+            settings[key] = float(value)
     if settings['backoff_factor'] <= 1 or settings['recovery_factor'] <= 1 or settings['jitter_ratio'] > 1:
         raise ValueError('Invalid backoff/recovery factor or jitter ratio.')
 
 
 def read_policy(path=None):
-    """Read service floors, response classes and tuning from the shipped reference."""
-    path = path or Path(__file__).resolve().parent.parent / 'references/requests.md'
-    hosts, outcomes, settings = {}, {}, {}
-    headings = {'来源间隔': '主机（逗号分隔别名，首项为状态键）',
-                '响应分类': '响应码或传输错误', '调度参数': '参数'}
-    section = None
-    for line in path.read_text(encoding='utf-8').splitlines():
-        if line.startswith('## '):
-            section = line[3:].strip()
-        if line.startswith('|') and section in headings:
-            _parse_policy_row(section, line, headings, hosts, outcomes, settings)
+    """Read service floors, response classes and tuning from policies.json."""
+    target = path or Path(__file__).resolve().with_name('policies.json')
+    raw_root = json.loads(target.read_text(encoding='utf-8'))
+    raw = raw_root.get('request_policy') if isinstance(raw_root, dict) else None
+    if not isinstance(raw, dict):
+        raise ValueError('Missing request_policy object in policies.json.')
+    hosts, outcomes = {}, {}
+    raw_hosts = raw.get('hosts')
+    if not isinstance(raw_hosts, list) or not raw_hosts:
+        raise ValueError('request_policy.hosts must be a nonempty list.')
+    for entry in raw_hosts:
+        if not isinstance(entry, dict) or not isinstance(entry.get('aliases'), list) or not entry['aliases']:
+            raise ValueError('Malformed host entry in request policy.')
+        floor = number(entry.get('min_interval'), 'source interval', positive=True)
+        aliases = [str(a).strip() for a in entry['aliases']]
+        for host in aliases:
+            if not host or host in hosts:
+                raise ValueError('Duplicate or empty source in request policy.')
+            hosts[host] = (aliases[0], float(floor))
+    raw_outcomes = raw.get('outcomes')
+    if not isinstance(raw_outcomes, dict) or not raw_outcomes:
+        raise ValueError('request_policy.outcomes must be a nonempty object.')
+    for category, specs in raw_outcomes.items():
+        if category not in {'success', 'throttle', 'transient', 'block', 'stop'}:
+            raise ValueError('Unknown response category in request policy.')
+        if not isinstance(specs, list) or not specs:
+            raise ValueError('Outcome specifications must be nonempty lists.')
+        for item in specs:
+            if not isinstance(item, str):
+                raise ValueError('Outcome spec must be a string.')
+            for key in _expand_response_keys(item.strip()):
+                if key in outcomes:
+                    raise ValueError('Duplicate response in request policy.')
+                outcomes[key] = category
+    raw_settings = raw.get('settings')
+    if not isinstance(raw_settings, dict):
+        raise ValueError('request_policy.settings must be an object.')
+    settings = dict(raw_settings)
     _validate_policy_settings(hosts, outcomes, settings)
     return {'hosts': hosts, 'outcomes': outcomes, 'settings': settings}
+
+
+SCHEMA = {
+    'schema_version': 1,
+    'script': 'source-throttle.py',
+    'input': {
+        'operation': 'check|observe',
+        'url': 'https://...',
+        'attempt': 'positive integer',
+        'now': 'optional epoch seconds',
+        'minimum_interval': 'optional nonnegative seconds',
+        'state': 'null or prior {schema_version: 1, sources: {...}}',
+        'status': 'HTTP status int (observe only, XOR error)',
+        'error': 'timeout|connection|tls|unknown (observe only, XOR status)',
+        'headers': 'optional {header: string}',
+        'cache_available': 'optional bool (required true for 304)',
+    },
+}
 
 
 def read_state(raw):
@@ -298,10 +304,15 @@ def evaluate(data, *, policy=None, jitter=random.random):
     return _decide_observe(ctx, attempt, category, retry_seconds, config)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--input', required=True, help='JSON event path, or - for stdin')
-    args = parser.parse_args()
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument('--input', help='JSON event path, or - for stdin')
+    group.add_argument('--schema', action='store_true', help='Print machine-readable input schema and exit.')
+    args = parser.parse_args(argv)
+    if args.schema:
+        print(json.dumps(SCHEMA, ensure_ascii=False, indent=2))
+        return 0
     try:
         raw = sys.stdin.read() if args.input == '-' else Path(args.input).read_text(encoding='utf-8')
         output = evaluate(json.loads(raw))

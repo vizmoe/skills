@@ -23,6 +23,9 @@ async function fixture() {
     "packages/cli/package.json",
     "standards/tools.lock.json",
     "standards/dependencies.lock.json",
+    "standards/registry.json",
+    "packages/core/src/standards.ts",
+    "packages/core/src/compatibility.ts",
     "scripts/check-locks.ts",
   ]) {
     await fs.mkdir(path.dirname(path.join(root, file)), { recursive: true });
@@ -83,5 +86,18 @@ it("rejects tsc routed to TypeScript 6 while package pins remain valid", async (
     stderr: expect.stringContaining(
       "tsc must resolve to the pinned native build compiler",
     ),
+  });
+});
+
+it("rejects unregistered standard URLs in standards.ts", async () => {
+  const root = await fixture();
+  const file = path.join(root, "packages/core/src/standards.ts");
+  await fs.appendFile(
+    file,
+    '\nexport const UNREGISTERED = "https://example.invalid/unregistered-spec";\n',
+  );
+  await expect(check(root)).rejects.toMatchObject({
+    code: 1,
+    stderr: expect.stringContaining("cites unregistered standard URL"),
   });
 });

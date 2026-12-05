@@ -27,6 +27,20 @@ interface DependencyLedger {
   }>;
 }
 
+interface StandardsRegistry {
+  schemaVersion: number;
+  target: string;
+  checkedAt: string;
+  sources: Array<{
+    id: string;
+    title: string;
+    url: string;
+    status: string;
+    publishedAt: string | null;
+    checkedAt?: string;
+  }>;
+}
+
 const root = path.resolve(import.meta.dirname, "..");
 const read = (file: string): Promise<string> =>
   fs.readFile(path.join(root, file), "utf8");
@@ -163,6 +177,49 @@ assert.equal(
   `Version ${compilerVersion}`,
   "tsc must resolve to the pinned native build compiler",
 );
+
+const registry = await readJson<StandardsRegistry>("standards/registry.json");
+assert.match(
+  registry.checkedAt,
+  /^\d{4}-\d{2}-\d{2}$/,
+  "standards/registry.json checkedAt must be an ISO date",
+);
+const seenSourceIds = new Set<string>();
+const registeredUrls = new Set<string>();
+for (const entry of registry.sources) {
+  assert.ok(entry.id.trim().length > 0, "registry source id must be non-empty");
+  assert.ok(
+    !seenSourceIds.has(entry.id),
+    `duplicate standards/registry.json source id: ${entry.id}`,
+  );
+  seenSourceIds.add(entry.id);
+  assert.match(
+    entry.url,
+    /^https:\/\//,
+    `registry source ${entry.id} must use an https:// URL`,
+  );
+  if (entry.checkedAt !== undefined) {
+    assert.match(
+      entry.checkedAt,
+      /^\d{4}-\d{2}-\d{2}$/,
+      `registry source ${entry.id} checkedAt must be an ISO date`,
+    );
+  }
+  registeredUrls.add(entry.url);
+}
+for (const codeFile of [
+  "packages/core/src/standards.ts",
+  "packages/core/src/compatibility.ts",
+]) {
+  const source = await read(codeFile);
+  for (const match of source.matchAll(/https:\/\/[^\s"'`]+/gu)) {
+    assert.ok(
+      registeredUrls.has(match[0]),
+      `${codeFile} cites unregistered standard URL ${match[0]}; record it in standards/registry.json`,
+    );
+  }
+}
+
 process.stdout.write(
-  `Runtime, container and direct-dependency pins agree; tsc ${compilerVersion}, lint API ${lintApiVersion}.\n`,
+  `Runtime, container and direct-dependency pins agree; tsc ${compilerVersion}, lint API ${lintApiVersion}, ${registry.sources.length} registered standards.\n`,
 );

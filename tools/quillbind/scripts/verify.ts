@@ -14,7 +14,7 @@ import { pack } from "../packages/core/src/zip.js";
 import { selection, bookwalkerFetcher } from "../tests/bookwalker-fixture.js";
 import { enrichEpub } from "../packages/core/src/enrich-epub.js";
 import { buildBook } from "../packages/core/src/pipeline.js";
-import { createRepairPlan, repairEpub } from "../packages/core/src/repair.js";
+import { repairEpub } from "../packages/core/src/repair.js";
 import { repoRoot } from "../packages/core/src/runtime.js";
 import { json } from "../packages/core/src/json.js";
 const reports: unknown[] = [];
@@ -100,10 +100,7 @@ const output = path.join(repoRoot, "examples/repair/dist/repaired.epub");
 await fs.mkdir(path.dirname(output), { recursive: true });
 await fs.rm(output, { force: true });
 await fs.rm(output + ".candidate.epub", { force: true });
-const plan = await createRepairPlan(legacy, {
-  output: path.join(repoRoot, "examples/repair/dist/repair-plan.json"),
-});
-reports.push(await repairEpub(legacy, { plan, output }));
+reports.push(await repairEpub(legacy, { output }));
 await json(path.join(repoRoot, "dist/verification.json"), {
   status: "pass",
   reports,

@@ -281,7 +281,7 @@ it("delivers all volumes only after actual EPUBCheck, reading and reference veri
   expect(result.volumes).toHaveLength(2);
   for (const item of result.volumes) {
     expect(item.validation.status).toBe("pass");
-    expect(item.reading.status).toBe("pass");
+    expect(item.qa.status).toBe("pass");
     expect(sha256(await fs.readFile(item.output))).toBe(item.sha256);
   }
   expect(await fs.readFile(source)).toEqual(bytes);
@@ -585,7 +585,7 @@ it("requires per-volume ISBN evidence, valid dates, exact library tags and navig
     )[0].textContent,
   ).toBe("2001");
 });
-it("preserves EPUB 2 while delivering an independently identified reading copy with real checks", async () => {
+it("upgrades legacy EPUB 2 split sources to EPUB 3.4 with real validation and browser QA", async () => {
   const bytes = await fs.readFile(
       path.join(repoRoot, "examples/repair/legacy.epub"),
     ),
@@ -609,9 +609,9 @@ it("preserves EPUB 2 while delivering an independently identified reading copy w
   });
   expect(
     inspectBytes(await fs.readFile(result.volumes[0].output)).version,
-  ).toBe("2.0");
+  ).toBe("3.0");
   expect(result.volumes[0].validation.status).toBe("pass");
-  expect(result.volumes[0].reading.status).toBe("pass");
+  expect(result.volumes[0].qa.status).toBe("pass");
 });
 it("publishes no volumes if a later volume fails the real EPUB format gate", async () => {
   const bytes = edit(await anthology(), "OEBPS/text/shared.xhtml", (text) =>

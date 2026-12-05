@@ -14,7 +14,7 @@ import { diagnostic, result, fail } from "./errors.js";
 import { localTarget } from "./paths.js";
 import { EPUB, A11Y } from "./standards.js";
 import { run } from "./process.js";
-import { json, readJson } from "./json.js";
+import { readJson } from "./json.js";
 import { repoRoot, javaExecutable } from "./runtime.js";
 import { exists, readSourceFile } from "./files.js";
 import { validLanguage } from "./config.js";
@@ -63,7 +63,18 @@ function validatePackageMetadata(
 ) {
   const { packageDocument, packagePath } = inspection;
   if (inspection.version !== "3.0")
-    add("OPF_VERSION", "EPUB 3.3 requires package version 3.0", packagePath);
+    add("OPF_VERSION", "EPUB 3.4 requires package version 3.0", packagePath);
+  const metadataEl = elements(packageDocument, "metadata", NS.opf)[0];
+  if (metadataEl) {
+    for (const a of Array.from(metadataEl.attributes)) {
+      if (a.name !== "xmlns" && !a.name.startsWith("xmlns:"))
+        add(
+          "METADATA_ATTR",
+          `EPUB 3.4 disallows attribute "${a.name}" on package metadata`,
+          packagePath,
+        );
+    }
+  }
   if (inspection.unsupported.length)
     add("UNSUPPORTED_EPUB", inspection.unsupported.join(", "));
   if (!inspection.title.trim())
@@ -482,7 +493,6 @@ export async function validateInspectedEpub(
 ) {
   const internal = validateInternal(input);
   const reports = options.reports ?? path.join(path.dirname(file), "reports");
-  await json(path.join(reports, "diagnostics.json"), internal);
   if (internal.status === "fail") return { status: "fail" as const, internal };
   const external = await checkEpubConformance(file, { ...options, reports });
   return { ...external, internal };
@@ -494,6 +504,7 @@ export async function checkEpubConformance(
   options: { reports: string; signal?: AbortSignal },
 ) {
   const reports = options.reports;
+  await fs.mkdir(reports, { recursive: true });
   const tools = await readJson<{ epubcheck: { version: string } }>(
     path.join(repoRoot, "standards/tools.lock.json"),
   );
@@ -503,28 +514,23 @@ export async function checkEpubConformance(
   );
   if (!(await exists(jar)))
     fail("ENVIRONMENT_ERROR", "EPUBCheck is missing; run pnpm tools:install");
+  const reportPath = path.join(reports, "epubcheck.json");
   const external = await run(
     await javaExecutable(),
     [
+      "-XX:TieredStopAtLevel=1",
+      "-Djava.awt.headless=true",
       "-jar",
       jar,
       path.resolve(file),
       "--json",
-      path.join(reports, "epubcheck.json"),
+      reportPath,
     ],
     { signal: options.signal, timeout: 120000 },
   );
-  await fs.writeFile(
-    path.join(reports, "epubcheck.txt"),
-    external.stdout + external.stderr,
-  );
-  await json(path.join(reports, "epubcheck-execution.json"), {
-    ...external,
-    version: tools.epubcheck.version,
-  });
   const report = await readJson<{
     messages?: { severity: string; ID?: string; message?: string }[];
-  }>(path.join(reports, "epubcheck.json"));
+  }>(reportPath);
   const errors = (report.messages ?? []).filter((m) =>
     ["FATAL", "ERROR", "WARNING"].includes(m.severity),
   );

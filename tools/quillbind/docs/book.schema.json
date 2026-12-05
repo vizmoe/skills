@@ -129,9 +129,9 @@
           "enum": ["full", "stratified"]
         },
         "screenshots": {
-          "default": "failures-and-samples",
+          "default": "failures-only",
           "type": "string",
-          "enum": ["failures-and-samples", "all"]
+          "enum": ["failures-only", "failures-and-samples", "all"]
         }
       },
       "required": ["coverage", "screenshots"],

@@ -61,7 +61,6 @@ export const LEGACY_LARGE_FILE_CEILINGS: Readonly<Record<string, number>> = {
   // Tracked shrink-only moderate legacy files (all > 800L monoliths retired under #178)
   "tools/quillbind/packages/core/src/tags-file.ts": 795,
   "tools/quillbind/packages/core/src/markdown.ts": 787,
-  "tools/quillbind/packages/core/src/repair.ts": 763,
 };
 
 /** Shrink-only baseline for justified eslint-disable directives in production code. */

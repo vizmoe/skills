@@ -32,7 +32,6 @@ const HELP = buildHelp([
   ...EPUB_HELP.transform,
   ...TRANSLATE_HELP,
   ...PDF_HELP,
-  ...EPUB_HELP.readingRepair,
   ...AUTHORING_HELP.info,
 ]);
 

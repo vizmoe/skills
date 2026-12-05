@@ -34,10 +34,7 @@ async function check(
 
 test("runs real popup scripts before and after preservation-only repair", async () => {
   const bytes = noteFixture();
-  for (const input of [
-    bytes,
-    applyRepair(bytes, planFromBytes(bytes, "reading")).bytes,
-  ]) {
+  for (const input of [bytes, applyRepair(bytes, planFromBytes(bytes)).bytes]) {
     const report = await check(input);
     expect(
       report.interactions.status,

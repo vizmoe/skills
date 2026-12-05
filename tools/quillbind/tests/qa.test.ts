@@ -47,6 +47,12 @@ it("projects exhaustive large-book costs and retains a bounded set of passing sc
     fullMatrixDocuments: 302,
   });
   expect(full.screenshots).toMatchObject({
+    policy: "failures-only",
+    passing: 0,
+  });
+  expect(
+    planQa(documents, { screenshots: "failures-and-samples" }).screenshots,
+  ).toMatchObject({
     policy: "failures-and-samples",
     passing: 12,
   });

@@ -380,7 +380,7 @@ describe("First-class endnotes, UNLINKED_NOTE_CALLOUT detection, and epub link-n
     // Audit & check-notes flag UNLINKED_NOTE_CALLOUT before linking
     const preAudit = await auditEpub(globalIn);
     expect(
-      preAudit.plan.actions.some((a) => a.ruleId === "unlinked-note-callouts"),
+      preAudit.actions.some((a) => a.ruleId === "unlinked-note-callouts"),
     ).toBe(true);
     const preNotes = await checkNotes(globalIn);
     expect(

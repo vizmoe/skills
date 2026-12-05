@@ -50,9 +50,8 @@ test("executes the recorded stratified plan while retaining fixed screenshot sam
       12,
     );
     expect(
-      JSON.parse(
-        await fs.readFile(path.join(root, "qa/coverage.json"), "utf8"),
-      ),
+      JSON.parse(await fs.readFile(path.join(root, "qa/report.json"), "utf8"))
+        .coverage,
     ).toEqual(coverage);
     let bytes = 0;
     for (const screenshot of coverage.screenshots.files) {

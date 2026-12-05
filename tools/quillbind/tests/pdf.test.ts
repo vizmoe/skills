@@ -3624,7 +3624,7 @@ describe("Incremental scanned-PDF OCR/bookmark repair (P0-1, P1-B3)", () => {
     expect(built.qaEvidence.outputSha256).toBe(built.outputSha256);
     expect(built.qaEvidence.toolVersion).toBeTruthy();
     expect(built.qaEvidence.epubcheckVersion).toBeTruthy();
-    expect(["reading", "not-run"]).toContain(built.qaEvidence.qaMode);
+    expect(["stratified", "not-run"]).toContain(built.qaEvidence.qaMode);
     expect(built.qaEvidence.reusable).toBe(false);
     // Also verify --release emits reusable full QA evidence with scenarioSetHash & reportPath
     const relEpub = path.join(root, "qa-ev-release.epub");

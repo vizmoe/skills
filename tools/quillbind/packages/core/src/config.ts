@@ -54,8 +54,8 @@ export const bookSchema = z.strictObject({
     .strictObject({
       coverage: z.enum(["full", "stratified"]).default("full"),
       screenshots: z
-        .enum(["failures-and-samples", "all"])
-        .default("failures-and-samples"),
+        .enum(["failures-only", "failures-and-samples", "all"])
+        .default("failures-only"),
     })
     .optional(),
   chapters: z.array(z.string().min(1)).min(1),

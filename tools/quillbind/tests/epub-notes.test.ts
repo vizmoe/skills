@@ -51,7 +51,7 @@ it("recognizes EPUB namespace aliases and retains text wrapped by a return link"
   });
 });
 
-it("recognizes Duokan footnote classes and wrapper noteref elements for inspection and reading repair", () => {
+it("recognizes Duokan footnote classes and wrapper noteref elements for inspection and scripted-note repair", () => {
   for (const chapter of [
     '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Chapter</title><script src="notes.js"></script></head><body><h1>Chapter</h1><p>Text <a class="duokan-footnote" id="ref" href="#note">1</a>.</p><ol class="duokan-footnote-content"><li class="duokan-footnote-item" id="note"><p>Duokan note.</p></li></ol></body></html>',
     '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chapter</title><script src="notes.js"></script></head><body><h1>Chapter</h1><p>Text <sup epub:type="noteref" id="ref"><a href="#note">1</a></sup>.</p><aside id="note" epub:type="footnote"><p>Wrapped note. <a id="back" href="#ref">Back</a></p></aside></body></html>',
@@ -76,7 +76,7 @@ it("recognizes Duokan footnote classes and wrapper noteref elements for inspecti
       resolution: "resolved",
       target: { path: "OEBPS/chapter.xhtml", fragment: "note" },
     });
-    const plan = planFromBytes(source, "reading");
+    const plan = planFromBytes(source);
     expect(
       plan.actions.filter((a) => a.classification === "unsupported"),
     ).toEqual([]);
@@ -87,7 +87,7 @@ it("recognizes Duokan footnote classes and wrapper noteref elements for inspecti
   }
 });
 
-it("preserves every content dependency during scripted-note reading repair", () => {
+it("preserves every content dependency during scripted-note repair", () => {
   const source = noteFixture((entries) =>
     entries.set(
       "OEBPS/package.opf",
@@ -100,7 +100,7 @@ it("preserves every content dependency during scripted-note reading repair", () 
     ),
   );
   const before = inspectBytes(source);
-  const plan = planFromBytes(source, "reading");
+  const plan = planFromBytes(source);
   expect(
     plan.actions.filter((a) => a.classification === "unsupported"),
   ).toEqual([]);
@@ -122,11 +122,8 @@ it("preserves every content dependency during scripted-note reading repair", () 
     scriptedContent: { status: "preserved", interactions: "not-run" },
   });
   expect(
-    applyRepair(repaired.bytes, planFromBytes(repaired.bytes, "reading")).bytes,
+    applyRepair(repaired.bytes, planFromBytes(repaired.bytes)).bytes,
   ).toEqual(repaired.bytes);
-  expect(() => applyRepair(source, planFromBytes(source))).toThrow(
-    /Unsupported/,
-  );
   expect(
     validateInternal(repaired.bytes).diagnostics.some(
       (d) => d.code === "ACTIVE_CONTENT",
@@ -147,10 +144,7 @@ it("detects undeclared scripting and keeps unresolved or complex interactions pr
     ),
   );
   expect(inspectBytes(undeclared).unsupported).toContain("interactive-content");
-  const repaired = applyRepair(
-    undeclared,
-    planFromBytes(undeclared, "reading"),
-  );
+  const repaired = applyRepair(undeclared, planFromBytes(undeclared));
   expect(
     inspectBytes(repaired.bytes).entries.get("OEBPS/chapter.xhtml")?.bytes,
   ).toEqual(inspectBytes(undeclared).entries.get("OEBPS/chapter.xhtml")?.bytes);
@@ -169,7 +163,7 @@ it("detects undeclared scripting and keeps unresolved or complex interactions pr
         Buffer.from(mutation(entries.get("OEBPS/chapter.xhtml")!.toString())),
       ),
     );
-    expect(() => applyRepair(bytes, planFromBytes(bytes, "reading"))).toThrow(
+    expect(() => applyRepair(bytes, planFromBytes(bytes))).toThrow(
       /Unsupported/,
     );
   }

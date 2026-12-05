@@ -402,3 +402,61 @@ it("validates an actual EPUB 2 cleanup without adding EPUB 3 modification metada
   expect(serialize(actual.packageDocument)).not.toContain("dcterms:modified");
   expect(serialize(actual.packageDocument)).not.toContain("calibre:rating");
 });
+
+it("cleans recognized ratings directly without a pre-generated plan file", async () => {
+  const { root, bytes } = await epub();
+  // Strip the synthetic unknown custom score so only recognized ratings remain.
+  const info = inspectBytes(bytes);
+  const entries = new Map(
+    [...info.entries].map(([name, entry]) => [name, entry.bytes]),
+  );
+  entries.set(
+    info.packagePath,
+    Buffer.from(
+      serialize(info.packageDocument).replace(
+        /<meta[^>]*name="review:score"[^>]*\/>/g,
+        "",
+      ),
+    ),
+  );
+  const recognizedOnly = pack(entries, 946684800);
+  const source = path.join(root, "direct.epub");
+  const output = path.join(root, "direct-clean.epub");
+  await fs.writeFile(source, recognizedOnly);
+  const direct = await run(process.execPath, [
+    "--import",
+    "tsx",
+    path.join(repoRoot, "packages/cli/src/index.ts"),
+    "metadata",
+    "ratings-clean",
+    source,
+    "--output",
+    output,
+    "--json",
+  ]);
+  expect(direct.exitCode, direct.stdout + direct.stderr).toBe(0);
+  const payload = JSON.parse(direct.stdout);
+  expect(payload.status).toBe("pass");
+  expect(payload.validation.status).toBe("pass");
+  const cleaned = serialize(
+    inspectBytes(await fs.readFile(output)).packageDocument,
+  );
+  expect(cleaned).not.toContain("calibre:rating");
+
+  // Unknown custom score without an explicit plan must still fail closed.
+  const customSource = path.join(root, "custom.epub");
+  await fs.writeFile(customSource, bytes);
+  const blocked = await run(process.execPath, [
+    "--import",
+    "tsx",
+    path.join(repoRoot, "packages/cli/src/index.ts"),
+    "metadata",
+    "ratings-clean",
+    customSource,
+    "--output",
+    path.join(root, "custom-clean.epub"),
+    "--json",
+  ]);
+  expect(blocked.exitCode).toBe(1);
+  expect(JSON.parse(blocked.stdout).code).toBe("RATINGS_UNRESOLVED");
+});

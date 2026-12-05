@@ -5,7 +5,7 @@ import { checkAbort, fail } from "../errors.js";
 import { exists, readSourceFile } from "../files.js";
 import { sha256 } from "../hash.js";
 import { json, readJson } from "../json.js";
-import { readingQa } from "../reading-qa.js";
+import { runInspectedQa } from "../qa.js";
 import { doctor, releaseGates } from "../pipeline.js";
 import { ReleaseReporter } from "../reporting.js";
 import { checkEpubConformance, validateInternal } from "../validate.js";
@@ -152,7 +152,7 @@ export async function buildBilingualEpub(
     }
 
     let validationReport: unknown;
-    let readingReport: unknown;
+    let qaSummary: unknown;
     let releaseReport: unknown;
 
     if (options.release) {
@@ -161,10 +161,11 @@ export async function buildBilingualEpub(
         "convert",
         resolvedSource,
       );
-      await reporter.save();
       releaseReport = await releaseGates(candidate, reportsDir, {
         signal: options.signal,
         reporter,
+        inspection: outInfo,
+        byteLength: first.bytes.length,
       });
       validationReport = { status: "pass", mode: "release-gates" };
       await reporter.finish({
@@ -174,23 +175,38 @@ export async function buildBilingualEpub(
         mediaType: "application/epub+zip",
       });
     } else {
-      const epubcheck = await checkEpubConformance(candidate, {
-        reports: reportsDir,
-        signal: options.signal,
-      });
-      await json(path.join(reportsDir, "epubcheck.json"), epubcheck);
+      const [epubcheck, qaReport] = await Promise.all([
+        checkEpubConformance(candidate, {
+          reports: reportsDir,
+          signal: options.signal,
+        }),
+        runInspectedQa(candidate, outInfo, {
+          coverage: "stratified",
+          screenshots: "failures-only",
+          preserveSourceStyles: true,
+          reports: path.join(reportsDir, "qa"),
+          signal: options.signal,
+        }),
+      ]);
       if (epubcheck.status !== "pass") {
         fail(
           "EPUBCHECK_FAILED",
-          "EPUBCheck reported errors or warnings on translated EPUB",
+          "EPUBCheck 3.4 reported errors or warnings on translated EPUB",
           epubcheck,
         );
       }
-      readingReport = await readingQa(
-        outInfo,
-        path.join(reportsDir, "reading"),
-        options.signal,
-      );
+      if (qaReport.status !== "pass") {
+        fail(
+          "QA_FAILED",
+          "Translated EPUB failed browser QA",
+          qaReport.diagnostics,
+        );
+      }
+      qaSummary = {
+        status: qaReport.status,
+        cases: qaReport.cases.length,
+        coverage: qaReport.coverage.strategy,
+      };
       const sourceFindings = internal.diagnostics.filter(
         (d) => !BLOCKING_TRANSLATION_INTERNAL_CODES.has(d.code),
       );
@@ -208,6 +224,7 @@ export async function buildBilingualEpub(
     const report = {
       status: "pass" as const,
       operation: "epub-translate-build" as const,
+      targetStandard: "EPUB 3.4",
       source: resolvedSource,
       sourceSha256: plan.source.sha256,
       output: resolvedOutput,
@@ -231,10 +248,8 @@ export async function buildBilingualEpub(
         shardCount: verification.shards.length,
       },
       validation: validationReport,
-      ...(readingReport ? { reading: readingReport } : {}),
+      ...(qaSummary ? { qa: qaSummary } : {}),
       ...(releaseReport ? { gates: releaseReport } : {}),
-      publicationReady: Boolean(options.release),
-      releaseGates: options.release ? "pass" : "not-run",
       reports: reportsDir,
     };
     await json(path.join(reportsDir, "translation.json"), report);

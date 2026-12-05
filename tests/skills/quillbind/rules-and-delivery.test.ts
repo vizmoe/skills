@@ -107,7 +107,9 @@ describe("reference rule table parser", () => {
       },
     });
     expect(delivery.statuses.completed?.filesWritten).toBe(true);
-    expect(delivery.statuses["plan-only"]?.filesWritten).toBe(false);
+    expect(delivery.statuses.blocked?.filesWritten).toBe(false);
+    expect(delivery.statuses["plan-only"]).toBeUndefined();
+    expect(delivery.statuses["staged-only"]).toBeUndefined();
     expect(delivery.originalDispositions).toEqual({
       "deleted-after-verification": "replacement-workflows",
       "preserved-by-user": "explicit-override",
@@ -1007,7 +1009,7 @@ describe("delivery audit helper", () => {
         validation: { status: "pass" },
         qaEvidence: {
           outputSha256: "e".repeat(64),
-          qaMode: "reading",
+          qaMode: "stratified",
           toolVersion: "0.1.0",
           epubcheckVersion: "5.2.0",
           chromiumVersion: "140.0.0.0",
@@ -1521,12 +1523,12 @@ describe("delivery audit helper", () => {
     expect(okRes.rc, JSON.stringify(okRes.payload)).toBe(0);
     expect(okRes.payload.ok).toBe(true);
 
-    const planReport = path.join(root, "plan-only.json");
+    const blockedReport = path.join(root, "blocked.json");
     await fs.writeFile(
-      planReport,
+      blockedReport,
       JSON.stringify({
         schemaVersion: 1,
-        status: "plan-only",
+        status: "blocked",
         items: [
           {
             source: { path: srcEpub, sha256: srcSha },
@@ -1540,9 +1542,13 @@ describe("delivery audit helper", () => {
         ],
       }),
     );
-    const planRes = await runDeliveryCli(["audit", "--input", planReport]);
-    expect(planRes.rc, JSON.stringify(planRes.payload)).toBe(0);
-    expect(planRes.payload.ok).toBe(true);
+    const blockedRes = await runDeliveryCli([
+      "audit",
+      "--input",
+      blockedReport,
+    ]);
+    expect(blockedRes.rc, JSON.stringify(blockedRes.payload)).toBe(0);
+    expect(blockedRes.payload.ok).toBe(true);
 
     const badReport = path.join(root, "bad.json");
     await fs.writeFile(
@@ -1796,5 +1802,36 @@ describe("installed standalone delivery-audit helper", () => {
     expect((JSON.parse(second.stderr) as { code: string }).code).toBe(
       "OUTPUT_EXISTS",
     );
+
+    const outEpub = path.join(root, "clean.epub");
+    await fs.writeFile(outEpub, "clean-epub-bytes");
+    const deliveryJson = path.join(root, "delivery.json");
+    const reportMd = path.join(root, "delivery-report.md");
+    await fs.writeFile(
+      deliveryJson,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            source: { path: book, sha256: sha256("cbz-bytes") },
+            final: { path: outEpub, sha256: sha256("clean-epub-bytes") },
+          },
+        ],
+      }),
+    );
+    const audited = await runNode(
+      [helper, "audit", "--input", deliveryJson, "--report-md", reportMd],
+      { cwd: root },
+    );
+    expect(audited.exitCode, audited.stdout + audited.stderr).toBe(0);
+    const md = await fs.readFile(reportMd, "utf8");
+    expect(md).toContain("# ✅ PASS · Quillbind Delivery Audit");
+    expect(md).toContain("clean.epub");
+    const rerun = await runNode(
+      [helper, "audit", "--input", deliveryJson, "--report-md", reportMd],
+      { cwd: root },
+    );
+    expect(rerun.exitCode).toBe(2);
   });
 });

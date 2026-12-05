@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { createReadStream } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
@@ -47,6 +48,16 @@ interface RawVocabulary {
 
 export const digest = (bytes: Uint8Array): string =>
   createHash("sha256").update(bytes).digest("hex");
+
+/** Stream-hash a file on disk without buffering large archives/PDFs in heap. */
+export async function digestFile(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  const stream = createReadStream(filePath);
+  for await (const chunk of stream) {
+    hash.update(chunk as Uint8Array);
+  }
+  return hash.digest("hex");
+}
 
 export const key = (value: string): string =>
   value

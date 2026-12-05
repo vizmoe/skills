@@ -12,7 +12,6 @@ import { runInspectedQa } from "./qa.js";
 import { browserPath } from "./qa-environment.js";
 import { runAce, aceExecutable } from "./ace.js";
 import { inspectBytes, type EpubInspection } from "./epub.js";
-import { describeInspection } from "./inspection.js";
 import { json, readJson } from "./json.js";
 import { sha256 } from "./hash.js";
 import { repoRoot, VERSION, javaExecutable } from "./runtime.js";
@@ -96,16 +95,22 @@ export async function releaseGates(
     signal?: AbortSignal;
     reporter?: ReleaseReporter;
     qa?: QaOptions;
+    inspection?: EpubInspection;
+    byteLength?: number;
   } = {},
 ) {
   checkAbort(options.signal);
   const check = <T>(id: string, run: () => Promise<T>) =>
     options.reporter ? options.reporter.check(id, run) : run();
-  let inspection: EpubInspection | undefined;
-  let byteLength = 0;
+  let inspection: EpubInspection | undefined = options.inspection;
   const validation = await check("conformance", async () => {
+    if (inspection) {
+      return validateInspectedEpub(candidate, inspection, {
+        reports,
+        signal: options.signal,
+      });
+    }
     const bytes = await readSourceFile(candidate);
-    byteLength = bytes.length;
     try {
       inspection = inspectBytes(bytes, true);
     } catch {
@@ -142,29 +147,12 @@ export async function releaseGates(
   const kindle = await check("kindle", () =>
     compatibilityLint(inspection!, "kindle"),
   );
-  await json(path.join(reports, "apple-books-lint.json"), apple);
-  await json(path.join(reports, "kindle-lint.json"), kindle);
-  await json(path.join(reports, "diagnostics.json"), {
-    diagnostics: [
-      ...validation.internal.diagnostics,
-      ...qa.diagnostics,
-      ...apple.diagnostics,
-      ...kindle.diagnostics,
-    ],
-    epubcheck: validation.epubcheck,
-    ace,
-  });
   if (apple.status === "fail" || kindle.status === "fail")
     fail("COMPATIBILITY_FAILED", "Platform technical lint failed", {
       apple,
       kindle,
     });
-  await json(
-    path.join(reports, "manifest.json"),
-    describeInspection(inspection!, byteLength),
-  );
   const compression = compressionReport(inspection!.entries);
-  await json(path.join(reports, "compression.json"), compression);
   return {
     compression,
     validation,
@@ -212,12 +200,6 @@ export async function buildBook(
     conversion: !!conversionOptions,
   });
   try {
-    await summary.save();
-    await json(path.join(reports, "build.json"), {
-      status: "running",
-      runId: summary.runId,
-      reports: summary.paths,
-    });
     let lockMetadata: MetadataLock | undefined;
     const metadata = await summary.check("metadata", async () => {
       const resolved = await resolveMetadataWithLock(project, {
@@ -226,14 +208,12 @@ export async function buildBook(
       lockMetadata = resolved.lock;
       return resolved.resolution;
     });
-    await json(path.join(reports, "metadata.json"), metadata);
     if (metadata.status === "fail" || !lockMetadata)
       fail(
         "METADATA_UNRESOLVED",
         "Required metadata needs resolution",
         metadata.diagnostics,
       );
-    await json(path.join(reports, "metadata-provenance.json"), lockMetadata);
     const preflight = await summary.check("preflight", () =>
       preflightBook(project, options),
     );
@@ -250,7 +230,6 @@ export async function buildBook(
     if (preflight.status === "fail")
       fail("PREFLIGHT_FAILED", "Preflight failed", preflight.diagnostics);
     const environment = await summary.check("environment", () => doctor());
-    await json(path.join(reports, "environment.json"), environment);
     if (environment.status === "fail")
       fail(
         "ENVIRONMENT_ERROR",
@@ -260,14 +239,6 @@ export async function buildBook(
     const prepared = { lock: lockMetadata, documents: preflight.documents };
     const rendered = await summary.check("packaging", async () => {
       const publication = await publicationFromBook(project, prepared);
-      await json(
-        path.join(reports, "images.json"),
-        publication.resources
-          .filter((r) => r.imageProcessing)
-          .flatMap((r) =>
-            r.imageProcessing!.map((image) => ({ href: r.href, ...image })),
-          ),
-      );
       const entries = await renderPublication(publication);
       return pack(entries, project.config.build.epoch);
     });
@@ -288,17 +259,20 @@ export async function buildBook(
           );
           conversion = converted.session;
           conversionReport = converted.report;
-          await json(path.join(reports, "conversion.json"), conversionReport);
           return converted.bytes;
         })
       : rendered;
     await atomicWrite(candidate, bytes);
+    const inspected = inspectBytes(bytes, true);
     const gates = await releaseGates(candidate, reports, {
       ...options,
       qa: { ...project.config.qa, ...options.qa },
       reporter: summary,
+      inspection: inspected,
+      byteLength: bytes.length,
     });
     checkAbort(options.signal);
+    const firstHash = inspected.sha256;
     const reproducibility = await summary.check("reproducibility", async () => {
       const renderedAgain = pack(
         await renderPublication(
@@ -315,8 +289,7 @@ export async function buildBook(
             )
           ).bytes
         : renderedAgain;
-      const firstHash = sha256(bytes),
-        secondHash = sha256(repeated);
+      const secondHash = sha256(repeated);
       const reproducibility = {
         status: firstHash === secondHash ? "pass" : "fail",
         firstSha256: firstHash,
@@ -324,20 +297,10 @@ export async function buildBook(
         epoch: project.config.build.epoch,
         ...(conversion ? { conversion: "frozen API responses" } : {}),
       };
-      await json(path.join(reports, "reproducibility.json"), reproducibility);
       if (firstHash !== secondHash)
         fail("NONDETERMINISTIC_BUILD", "Repeated EPUB bytes differ");
       return reproducibility;
     });
-    const firstHash = reproducibility.firstSha256;
-    await json(
-      path.join(reports, "dependencies.json"),
-      await readJson(path.join(repoRoot, "standards/dependencies.lock.json")),
-    );
-    await json(
-      path.join(reports, "standards.json"),
-      await readJson(path.join(repoRoot, "standards/registry.json")),
-    );
     const artifact: Artifact = {
       path: path.join(output, "book.epub"),
       mediaType: "application/epub+zip",
@@ -348,6 +311,7 @@ export async function buildBook(
     const report = {
       status: "pass" as const,
       version: VERSION,
+      targetStandard: "EPUB 3.4",
       artifact,
       gates,
       ...(conversionReport ? { conversion: conversionReport } : {}),
@@ -369,14 +333,9 @@ export async function buildBook(
       message: e.message,
       details: e.details,
     });
-    await json(path.join(reports, "diagnostics.json"), {
-      status: "fail",
-      code: e.code ?? "BUILD_FAILED",
-      message: e.message,
-      details: e.details,
-    });
     throw error;
   } finally {
+    await fs.rm(candidate, { force: true });
     await lock.close();
     await fs.unlink(lockfile);
   }

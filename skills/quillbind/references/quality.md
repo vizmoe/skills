@@ -24,8 +24,6 @@ Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) (backed b
 
 | Status | Files written | Meaning |
 | --- | --- | --- |
-| `plan-only` | `no` | Read-only audit or naming/tag/bibliography plan produced; no target or output ebook written. |
-| `staged-only` | `no` | Staged candidate built/validated in staging area, but final destination was not written or installed. |
 | `partial` | `no` | Batch completed authorized writes on a subset of items while reporting blocked/unresolved items explicitly (`items[].final` present only on completed items). |
 | `completed` | `yes` | Every scoped file write passed validation, independent readback and SHA-256 verification; replaced original source file(s) or in-place `backup` are deleted only after all validations and audit pass (`originalDisposition: "deleted-after-verification"`) unless the user explicitly requested preservation (`preserved-by-user`). |
 | `blocked` | `no` | Missing validator, encrypted/signed book, ambiguous metadata or collision prevented writing; originals untouched. |

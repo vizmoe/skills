@@ -169,24 +169,44 @@ it("removes only font-face rules with exclusively absent local font files", asyn
   );
 });
 
-it("keeps reading copies at the original EPUB version and binds purpose into the plan", async () => {
-  const bytes = await fixture(() => {});
-  const plan = planFromBytes(bytes, "reading");
+it("upgrades legacy EPUB 2 to EPUB 3.4, strips metadata attributes and guide, and is idempotent", async () => {
+  const bytes = await fixture((entries) => {
+    const file = "OEBPS/content.opf";
+    entries.set(
+      file,
+      Buffer.from(
+        entries
+          .get(file)!
+          .toString()
+          .replace(
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">',
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xml:lang="en">',
+          )
+          .replace(
+            "</package>",
+            '<guide><reference type="text" title="Start" href="chapter.xhtml"/></guide></package>',
+          ),
+      ),
+    );
+  });
+  const plan = planFromBytes(bytes);
+  expect(plan.actions.map((a) => a.ruleId)).toEqual(
+    expect.arrayContaining(["metadata-attr", "opf2-guide", "navigation"]),
+  );
   const repaired = applyRepair(bytes, plan);
   const info = inspectBytes(repaired.bytes);
-  expect(info.version).toBe("2.0");
-  expect(attr(info.packageDocument.documentElement!, "xml:lang")).toBe(
-    attr(inspectBytes(bytes).packageDocument.documentElement!, "xml:lang"),
-  );
+  expect(info.version).toBe("3.0");
+  expect(attr(info.packageDocument.documentElement!, "xml:lang")).toBe("en");
   expect(info.spine).toEqual(inspectBytes(bytes).spine);
-  expect(info.manifest.some((m) => m.properties.includes("nav"))).toBe(false);
+  expect(info.manifest.some((m) => m.properties.includes("nav"))).toBe(true);
+  expect(elements(info.packageDocument, "guide")).toHaveLength(0);
+  expect(attr(elements(info.packageDocument, "metadata")[0], "xml:lang")).toBe(
+    "",
+  );
   expect(repaired.integrity).toMatchObject({ status: "pass" });
   expect(
-    applyRepair(repaired.bytes, planFromBytes(repaired.bytes, "reading")).bytes,
+    applyRepair(repaired.bytes, planFromBytes(repaired.bytes)).bytes,
   ).toEqual(repaired.bytes);
-  expect(() =>
-    applyRepair(bytes, { ...plan, purpose: "publication" }),
-  ).toThrow();
 });
 
 it("repairs CSS punctuation only outside literal strings and comments", () => {
@@ -215,7 +235,7 @@ it("repairs a dangling unique-identifier reference without replacing the identif
       ),
     );
   });
-  const repaired = applyRepair(bytes, planFromBytes(bytes, "reading"));
+  const repaired = applyRepair(bytes, planFromBytes(bytes));
   expect(repaired.integrity).toMatchObject({ status: "pass" });
   expect(
     validateInternal(repaired.bytes).diagnostics.some(
@@ -240,13 +260,13 @@ it("synchronizes an empty NCX identifier without changing navigation targets", a
       ),
     );
   });
-  const repaired = applyRepair(bytes, planFromBytes(bytes, "reading"));
+  const repaired = applyRepair(bytes, planFromBytes(bytes));
   const info = inspectBytes(repaired.bytes);
   expect(info.entries.get("OEBPS/toc.ncx")!.bytes.toString()).toContain(
     elements(info.packageDocument, "identifier")[0].textContent!,
   );
   expect(repaired.integrity).toMatchObject({ status: "pass" });
   expect(
-    applyRepair(repaired.bytes, planFromBytes(repaired.bytes, "reading")).bytes,
+    applyRepair(repaired.bytes, planFromBytes(repaired.bytes)).bytes,
   ).toEqual(repaired.bytes);
 });

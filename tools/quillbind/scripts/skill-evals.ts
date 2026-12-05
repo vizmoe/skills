@@ -70,18 +70,26 @@ await json(path.join(destinationDir, "report.json"), report);
 await fs.writeFile(
   path.join(destinationDir, "report.md"),
   [
-    "# Skill workflow evaluation",
+    `# ${report.status === "pass" ? "✅ PASS" : "❌ FAIL"} · Quillbind Skill Workflow Evaluation`,
     "",
-    `Result: ${report.status}`,
+    "| Field | Value |",
+    "| --- | --- |",
+    `| Status | ${report.status === "pass" ? "✅ PASS" : "❌ FAIL"} |`,
+    `| Target Standard | EPUB 3.4 |`,
+    `| Node | \`${report.node}\` |`,
+    `| Scenarios | ${results.filter((r) => r.status === "pass").length} / ${results.length} passed |`,
+    `| Skill SHA-256 | \`${report.skillSha256.slice(0, 12)}\` |`,
     "",
-    "Executed the real Skill helper in isolated fixtures. Assertions inspect command exits, parsed artifacts, source hashes and current-run reports.",
+    "## Scenarios",
     "",
+    "| Scenario | Status | Helper Calls |",
+    "| --- | --- | ---: |",
     ...results.map(
       (result) =>
-        `- ${result.id}: ${result.status} (${result.trace.length} helper calls)`,
+        `| \`${result.id}\` | ${result.status === "pass" ? "✅ Pass" : "❌ Fail"} | ${result.trace.length} |`,
     ),
     "",
-    "Independent agent selection: NOT RUN. The scenario catalog can be used for a separate agent run; these scripted workflows do not establish autonomous task selection or answer quality.",
+    "> **Scope:** Executed the real Skill helper in isolated fixtures inspecting exit codes, parsed artifacts, source hashes, and reports. Independent agent selection: NOT RUN.",
     "",
   ].join("\n"),
 );

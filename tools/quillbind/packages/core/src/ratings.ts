@@ -254,8 +254,24 @@ function collectRatingRemovals(
   return removals;
 }
 
-export function applyRatings(bytes: Buffer, value: unknown) {
-  const { plan, actual } = validateRatingsPlan(bytes, value);
+export function applyRatings(
+  bytes: Buffer,
+  value?: unknown,
+  format?: MetadataFormat,
+) {
+  const effectivePlan =
+    value !== undefined
+      ? value
+      : (() => {
+          if (!format)
+            fail(
+              "RATINGS_PLAN",
+              "Supply a plan or source format for direct ratings cleanup",
+            );
+          const auto = auditRatings(bytes, format);
+          return { ...auto, reviewed: true };
+        })();
+  const { plan, actual } = validateRatingsPlan(bytes, effectivePlan);
   const selected = resolveSelectedRatings(plan, actual);
   const file = openMetadata(bytes, plan.format, { preserveContent: true });
   const nodes = children(file.metadata);
@@ -308,11 +324,11 @@ export async function auditFileRatings(
 }
 export async function cleanRatings(
   file: string,
-  options: { plan: unknown; output: string; signal?: AbortSignal },
+  options: { plan?: unknown; output: string; signal?: AbortSignal },
 ) {
-  const bytes = await readSourceFile(file),
-    result = applyRatings(bytes, options.plan);
+  const bytes = await readSourceFile(file);
   const format = metadataFormat(file);
+  const result = applyRatings(bytes, options.plan, format);
   if (format !== result.report.format)
     fail("METADATA_FORMAT", "Source extension and plan format differ");
   return deliverMetadata(file, {

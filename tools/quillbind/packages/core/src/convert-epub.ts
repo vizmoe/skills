@@ -50,46 +50,36 @@ export async function convertEpub(
   const summary = new ReleaseReporter(reports, "convert", path.resolve(file));
   const candidate = output + `.${summary.runId}.candidate.epub`;
   try {
-    await summary.save();
-    await json(path.join(reports, "build.json"), {
-      status: "running",
-      runId: summary.runId,
-      reports: summary.paths,
-    });
     const environment = await summary.check("environment", () => doctor());
-    await json(path.join(reports, "environment.json"), environment);
     if (environment.status === "fail")
       fail(
         "ENVIRONMENT_ERROR",
         "Required toolchain is unavailable",
         environment.checks,
       );
-    const converted = await summary.check("conversion", async () => {
-      const converted = await convertWithLock(
+    const converted = await summary.check("conversion", async () =>
+      convertWithLock(
         bytes,
         options,
         `${path.resolve(file)}.${options.target}.conversion.lock.json`,
-      );
-      await json(path.join(reports, "conversion.json"), converted.report);
-      return converted;
-    });
+      ),
+    );
     checkAbort(options.signal);
     await fs.writeFile(candidate, converted.bytes, { flag: "wx" });
     const gates = await releaseGates(candidate, reports, {
       signal: options.signal,
       reporter: summary,
     });
+    const firstSha256 = sha256(converted.bytes);
     const reproducibility = await summary.check("reproducibility", async () => {
       const repeated = await convertChineseContent(bytes, converted.session);
-      const firstSha256 = sha256(converted.bytes),
-        secondSha256 = sha256(repeated.bytes);
+      const secondSha256 = sha256(repeated.bytes);
       const result = {
         status: firstSha256 === secondSha256 ? "pass" : "fail",
         firstSha256,
         secondSha256,
         conversion: "frozen API responses",
       };
-      await json(path.join(reports, "reproducibility.json"), result);
       if (result.status === "fail")
         fail("NONDETERMINISTIC_BUILD", "Repeated converted EPUB bytes differ");
       return result;
@@ -99,12 +89,13 @@ export async function convertEpub(
     await fs.link(candidate, output);
     const artifact = {
       path: output,
-      sha256: sha256(converted.bytes),
+      sha256: firstSha256,
       size: converted.bytes.length,
       mediaType: "application/epub+zip",
     };
     const report = {
       status: "pass" as const,
+      targetStandard: "EPUB 3.4",
       artifact,
       gates,
       conversion: converted.report,

@@ -5,9 +5,9 @@ import { validLanguage } from "../config.js";
 import { inspectBytes } from "../epub.js";
 import { checkAbort, fail } from "../errors.js";
 import { exists, readSourceFile } from "../files.js";
-import { sha256 } from "../hash.js";
+import { sha256, sha256File } from "../hash.js";
 import { json } from "../json.js";
-import { readingQa } from "../reading-qa.js";
+import { runInspectedQa } from "../qa.js";
 import { readingCss } from "../repair-reflow.js";
 import { loadPresetStylesSync, type BookTheme } from "../styles.js";
 import { checkEpubConformance, validateInternal } from "../validate.js";
@@ -289,7 +289,7 @@ export function unpackKindle(
         `<link rel="stylesheet" type="text/css" href="${escapeXml(href)}"/>`,
     )
     .join("");
-  const navXhtml = `<?xml version="1.0" encoding="utf-8"?><html xmlns="${NS.xhtml}" xmlns:epub="${NS.epub}" lang="${escapeXml(lang)}" xml:lang="${escapeXml(lang)}"><head><title>${escapeXml(title)}</title>${navStyleLinks}</head><body><nav epub:type="toc" role="doc-toc" aria-label="Contents"><h1>Contents</h1><ol>${navItems}</ol></nav><nav epub:type="landmarks" aria-label="Landmarks"><h2>Landmarks</h2><ol><li><a epub:type="bodymatter" href="text/${escapeXml(chapterFiles[0].file)}">Start of text</a></li></ol></nav></body></html>`;
+  const navXhtml = `<?xml version="1.0" encoding="utf-8"?><html xmlns="${NS.xhtml}" xmlns:epub="${NS.epub}" lang="${escapeXml(lang)}" xml:lang="${escapeXml(lang)}"><head><title>${escapeXml(title)}</title>${navStyleLinks}</head><body><nav epub:type="toc" role="doc-toc"><h1>Contents</h1><ol>${navItems}</ol></nav><nav epub:type="landmarks"><h2>Landmarks</h2><ol><li><a epub:type="bodymatter" href="text/${escapeXml(chapterFiles[0].file)}">Start of text</a></li></ol></nav></body></html>`;
   entries.set("OEBPS/nav.xhtml", Buffer.from(navXhtml));
   const opf = buildKindleOpf({
     bytes,
@@ -368,44 +368,48 @@ export async function convertKindleToEpub(
   try {
     await fs.mkdir(path.dirname(output), { recursive: true });
     await fs.writeFile(candidate, unpacked.bytes, { flag: "wx" });
-    const internal = validateInternal(unpacked.bytes);
-    await json(path.join(reports, "diagnostics.json"), internal);
+    const unpackedInfo = inspectBytes(unpacked.bytes, true);
+    const internal = validateInternal(unpackedInfo);
     if (internal.status !== "pass")
       fail(
         "KINDLE_VALIDATION",
-        "Converted EPUB failed internal EPUB 3.3 policy checks",
+        "Converted EPUB failed internal EPUB 3.4 policy checks",
         internal,
       );
-    const validation = await checkEpubConformance(candidate, {
-      reports,
-      signal: options.signal,
-    });
+    const [validation, qa] = await Promise.all([
+      checkEpubConformance(candidate, {
+        reports,
+        signal: options.signal,
+      }),
+      runInspectedQa(candidate, unpackedInfo, {
+        coverage: "stratified",
+        screenshots: "failures-only",
+        preserveSourceStyles: true,
+        reports: path.join(reports, "qa"),
+        signal: options.signal,
+      }),
+    ]);
     if (validation.status !== "pass")
       fail(
         "KINDLE_VALIDATION",
-        "Converted EPUB failed EPUBCheck validation",
+        "Converted EPUB failed EPUB 3.4 validation",
         validation,
       );
-    const reading = await readingQa(
-      inspectBytes(unpacked.bytes, true),
-      path.join(reports, "reading"),
-      options.signal,
-    );
-    if (reading.status !== "pass")
+    if (qa.status !== "pass")
       fail(
-        "KINDLE_READING",
-        "Converted EPUB failed browser reading verification",
-        reading,
+        "KINDLE_QA",
+        "Converted EPUB failed browser QA verification",
+        qa.diagnostics,
       );
     checkAbort(options.signal);
-    if (sha256(await readSourceFile(file)) !== sourceSha256)
+    if ((await sha256File(file)) !== sourceSha256)
       fail("SOURCE_CHANGED", "Source file changed during conversion");
     await fs.link(candidate, output);
-    const outputSha256 = sha256(unpacked.bytes);
+    const outputSha256 = unpackedInfo.sha256;
     const result = {
       status: "pass" as const,
       operation: "kindle-to-epub",
-      purpose: "format-conversion",
+      targetStandard: "EPUB 3.4",
       format: unpacked.format,
       ...(unpacked.presetTheme ? { theme: unpacked.presetTheme } : {}),
       source: path.resolve(file),
@@ -414,10 +418,8 @@ export async function convertKindleToEpub(
       outputSha256,
       metadata: unpacked.metadata,
       validation,
-      reading,
+      qa: { status: qa.status, cases: qa.cases.length },
       reproducible: true,
-      publicationReady: false,
-      releaseGates: "not-run",
       reports,
     };
     await json(path.join(reports, "import.json"), result);

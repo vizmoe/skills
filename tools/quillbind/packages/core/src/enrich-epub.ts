@@ -44,14 +44,7 @@ export async function enrichEpub(
   const summary = new ReleaseReporter(reports, "enrich", path.resolve(file));
   const candidate = output + `.${summary.runId}.candidate.epub`;
   try {
-    await summary.save();
-    await json(path.join(reports, "build.json"), {
-      status: "running",
-      runId: summary.runId,
-      reports: summary.paths,
-    });
     const environment = await summary.check("environment", () => doctor());
-    await json(path.join(reports, "environment.json"), environment);
     if (environment.status === "fail")
       fail(
         "ENVIRONMENT_ERROR",
@@ -63,7 +56,6 @@ export async function enrichEpub(
     );
     const converted = await summary.check("metadata", async () => {
       const enriched = applyBookWalkerMetadata(bytes, sources);
-      await json(path.join(reports, "metadata.json"), enriched.report);
       return { ...enriched, diagnostics: enriched.report.diagnostics };
     });
     checkAbort(options.signal);
@@ -72,17 +64,16 @@ export async function enrichEpub(
       signal: options.signal,
       reporter: summary,
     });
+    const firstSha256 = sha256(converted.bytes);
     const reproducibility = await summary.check("reproducibility", async () => {
       const repeated = applyBookWalkerMetadata(bytes, sources);
-      const firstSha256 = sha256(converted.bytes),
-        secondSha256 = sha256(repeated.bytes);
+      const secondSha256 = sha256(repeated.bytes);
       const result = {
         status: firstSha256 === secondSha256 ? "pass" : "fail",
         firstSha256,
         secondSha256,
         metadata: "frozen BookWalker source lock",
       };
-      await json(path.join(reports, "reproducibility.json"), result);
       if (result.status === "fail")
         fail("NONDETERMINISTIC_BUILD", "Repeated enriched EPUB bytes differ");
       return result;
@@ -92,12 +83,13 @@ export async function enrichEpub(
     await fs.link(candidate, output);
     const artifact = {
       path: output,
-      sha256: sha256(converted.bytes),
+      sha256: firstSha256,
       size: converted.bytes.length,
       mediaType: "application/epub+zip",
     };
     const report = {
       status: "pass" as const,
+      targetStandard: "EPUB 3.4",
       artifact,
       gates,
       metadata: converted.report,

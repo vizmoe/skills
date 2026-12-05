@@ -33,9 +33,9 @@ it("audits an EPUB with one unpack and retains a strictly checked repair plan", 
     path.join(repoRoot, "examples/repair/legacy.epub"),
   );
   expect(audit.status).toBe("audited");
-  expect(
-    audit.plan.actions.some((action) => action.ruleId === "navigation"),
-  ).toBe(true);
+  expect(audit.actions.some((action) => action.ruleId === "navigation")).toBe(
+    true,
+  );
   expect(unpack).toHaveBeenCalledTimes(1);
 });
 

@@ -48,7 +48,7 @@ it("renders once and leaves release artifacts and reports unchanged", async () =
     complete: true,
     documents: preflight.qaProjection.documents,
     cases: preflight.qaProjection.cases,
-    screenshots: { policy: "failures-and-samples", passing: 12 },
+    screenshots: { policy: "failures-only", passing: 0 },
   });
   expect(result.candidate.path).toBe(
     path.join(root, "dist/preview/candidate.epub"),

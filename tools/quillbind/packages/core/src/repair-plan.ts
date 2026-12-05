@@ -9,12 +9,9 @@ import { externalHyperlink } from "./hyperlinks.js";
 import { validLanguage } from "./config.js";
 import { missingFontFaces, missingFontSources } from "./repair-fonts.js";
 import { repairableCss } from "./repair-css.js";
-import { readingReflowNeeded } from "./repair-reflow.js";
 import { inspectNotes } from "./epub-notes.js";
 import { inspectImageLayout } from "./image-layout.js";
 import { detectUnlinkedNoteCalloutsInEpub } from "./unlinked-notes.js";
-
-export const REPAIR_RULE_VERSION = "1.4.0";
 
 export interface RepairAction {
   ruleId: string;
@@ -25,8 +22,6 @@ export interface RepairAction {
 export interface RepairPlan {
   schemaVersion: 1;
   inputSha256: string;
-  ruleVersion: typeof REPAIR_RULE_VERSION;
-  purpose: "publication" | "reading";
   actions: RepairAction[];
 }
 export const guessMedia = (name: string, bytes: Buffer) => {
@@ -57,16 +52,15 @@ type AddPlanAction = (
   message: string,
 ) => void;
 
-const readingIgnoredRules = new Set([
-  "epub3-package",
-  "modified",
-  "accessibility-discovery",
-]);
-const epub2ReadingIgnoredRules = new Set(["navigation", "package-language"]);
 const preservedNoteSafeRules = new Set([
   "ocf-packaging",
+  "epub3-package",
+  "modified",
   "package-language",
   "identifier-reference",
+  "metadata-attr",
+  "accessibility-discovery",
+  "opf2-guide",
 ]);
 const bodyDefaultMetrics = new Set([
   "font",
@@ -86,19 +80,10 @@ const discoveryMetaFields = [
 ];
 
 function createActionRecorder(
-  purpose: RepairPlan["purpose"],
-  info: EpubInspection,
   preserveNotes: boolean,
   actions: RepairAction[],
 ): AddPlanAction {
   return (ruleId, classification, resource, message) => {
-    if (purpose === "reading" && readingIgnoredRules.has(ruleId)) return;
-    if (
-      purpose === "reading" &&
-      info.version === "2.0" &&
-      epub2ReadingIgnoredRules.has(ruleId)
-    )
-      return;
     let finalClassification = classification;
     let finalMessage = message;
     if (
@@ -169,7 +154,6 @@ function planNcxIdentifierActions(info: EpubInspection, add: AddPlanAction) {
 
 function planUnsupportedAndVersionActions(
   info: EpubInspection,
-  purpose: RepairPlan["purpose"],
   preserveNotes: boolean,
   add: AddPlanAction,
 ) {
@@ -183,19 +167,12 @@ function planUnsupportedAndVersionActions(
       );
     else add("unsupported-feature", "unsupported", info.packagePath, feature);
   }
-  if (purpose === "reading" && readingReflowNeeded(info))
-    add(
-      "reading-reflow",
-      "safe",
-      info.packagePath,
-      "Contain block widths, wrap oversized headings and fit standalone images to the reading area without resampling",
-    );
   if (info.version === "2.0")
     add(
       "epub3-package",
       "safe",
       info.packagePath,
-      "Migrate package to EPUB 3 and derive EPUB 3 navigation",
+      "Upgrade package to EPUB 3.4 (version 3.0) and derive EPUB 3 navigation",
     );
   else if (info.version !== "3.0")
     add(
@@ -204,15 +181,34 @@ function planUnsupportedAndVersionActions(
       info.packagePath,
       `Unsupported package version ${info.version}`,
     );
+  const metadataEl = elements(info.packageDocument, "metadata", NS.opf)[0];
+  if (
+    metadataEl &&
+    Array.from(metadataEl.attributes).some(
+      (a) => a.name !== "xmlns" && !a.name.startsWith("xmlns:"),
+    )
+  )
+    add(
+      "metadata-attr",
+      "safe",
+      info.packagePath,
+      "Remove disallowed non-namespace attributes from package metadata for EPUB 3.4",
+    );
+  if (elements(info.packageDocument, "guide", NS.opf).length > 0)
+    add(
+      "opf2-guide",
+      "safe",
+      info.packagePath,
+      "Remove outdated OPF 2 guide element superseded by EPUB 3.4 landmarks",
+    );
 }
 
 function planPackageActions(
   info: EpubInspection,
-  purpose: RepairPlan["purpose"],
   preserveNotes: boolean,
   add: AddPlanAction,
 ) {
-  planUnsupportedAndVersionActions(info, purpose, preserveNotes, add);
+  planUnsupportedAndVersionActions(info, preserveNotes, add);
   const nav = info.manifest.find((m) => m.properties.includes("nav"));
   if (!nav || !info.entries.has(nav.path))
     add(
@@ -508,17 +504,12 @@ function planUnlinkedNoteActions(info: EpubInspection, add: AddPlanAction) {
   }
 }
 
-export function planFromBytes(
-  input: Uint8Array | EpubInspection,
-  purpose: RepairPlan["purpose"] = "publication",
-): RepairPlan {
+export function planFromBytes(input: Uint8Array | EpubInspection): RepairPlan {
   const info = input instanceof Uint8Array ? inspectBytes(input) : input;
   const actions: RepairAction[] = [];
-  const preserveNotes =
-    purpose === "reading" &&
-    inspectNotes(info).kind === "scripted-note-candidate";
-  const add = createActionRecorder(purpose, info, preserveNotes, actions);
-  planPackageActions(info, purpose, preserveNotes, add);
+  const preserveNotes = inspectNotes(info).kind === "scripted-note-candidate";
+  const add = createActionRecorder(preserveNotes, actions);
+  planPackageActions(info, preserveNotes, add);
   planManifestActions(info, add);
   planDocumentActions(info, add);
   planStylesheetActions(info, add);
@@ -551,8 +542,6 @@ export function planFromBytes(
   return {
     schemaVersion: 1,
     inputSha256: info.sha256,
-    ruleVersion: REPAIR_RULE_VERSION,
-    purpose,
     actions: actions.filter(
       (a, i) => actions.findIndex((b) => stable(a) === stable(b)) === i,
     ),

@@ -11,6 +11,7 @@ async function checkInternalLink(
   origin: string,
   signal: AbortSignal | undefined,
   diagnostics: Diagnostic[],
+  preserveSourceStyles: boolean,
 ) {
   checkAbort(signal);
   const destination = new URL(ref.href, `${origin}/${name}`);
@@ -18,16 +19,19 @@ async function checkInternalLink(
   await ready(page);
   if (!destination.hash) return;
   const visible = await page.evaluate(
-    (id) => {
+    ({ id, allowSourceHidden }) => {
       const element = document.getElementById(id);
-      return (
-        !!element &&
-        (element.getAttribute("epub:type") === "pagebreak" ||
-          (element.getBoundingClientRect().width > 0 &&
-            element.getBoundingClientRect().height > 0))
-      );
+      if (!element) return false;
+      if (element.getAttribute("epub:type") === "pagebreak") return true;
+      if (allowSourceHidden && getComputedStyle(element).display === "none")
+        return true;
+      const rect = element.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
     },
-    decodeURIComponent(destination.hash.slice(1)),
+    {
+      id: decodeURIComponent(destination.hash.slice(1)),
+      allowSourceHidden: preserveSourceStyles,
+    },
   );
   if (!visible)
     diagnostics.push(
@@ -42,6 +46,7 @@ async function checkFootnoteLink(
   origin: string,
   signal: AbortSignal | undefined,
   diagnostics: Diagnostic[],
+  preserveSourceStyles: boolean,
 ) {
   checkAbort(signal);
   const sourceUrl = new URL(`${origin}/${name}`);
@@ -64,10 +69,19 @@ async function checkFootnoteLink(
   }
   const targetId = decodeURIComponent(new URL(page.url()).hash.slice(1));
   const note = page.locator(`[id="${targetId}"]`);
-  if (!(await note.isVisible()))
+  const visible = await note.isVisible();
+  if (!visible) {
+    if (preserveSourceStyles && (await note.count()) > 0) {
+      if (isCrossDocument) {
+        await page.goto(sourceUrl.href, { waitUntil: "load" });
+        await ready(page);
+      }
+      return;
+    }
     diagnostics.push(
       diagnostic("QA_FOOTNOTE", "Footnote target is not visible", name),
     );
+  }
   const returns = note.locator("a[href]");
   const returnIndex = await returns.evaluateAll(
     (anchors, expected) =>
@@ -134,30 +148,59 @@ export async function checkPageLinks(
     name,
     origin,
     signal,
-  }: { name: string; origin: string; signal?: AbortSignal },
+    preserveSourceStyles = false,
+  }: {
+    name: string;
+    origin: string;
+    signal?: AbortSignal;
+    preserveSourceStyles?: boolean;
+  },
 ) {
   const diagnostics: Diagnostic[] = [];
   const hrefs = await page.locator("a[href]").evaluateAll((anchors) =>
     anchors.map((anchor) => ({
       href: anchor.getAttribute("href")!,
       id: anchor.id,
-      footnote: anchor.getAttribute("epub:type") === "noteref",
+      footnote:
+        anchor.getAttributeNS("http://www.idpf.org/2007/ops", "type") ===
+          "noteref" ||
+        anchor.getAttribute("epub:type") === "noteref" ||
+        anchor.getAttribute("role") === "doc-noteref",
     })),
   );
-  let linkChain = Promise.resolve();
-  for (const ref of hrefs.filter(
+  const internalLinks = hrefs.filter(
     (h) => !h.footnote && !externalHyperlink(h.href),
-  ))
+  );
+  let linkChain = Promise.resolve();
+  for (const ref of internalLinks)
     linkChain = linkChain.then(() =>
-      checkInternalLink(page, ref, name, origin, signal, diagnostics),
+      checkInternalLink(
+        page,
+        ref,
+        name,
+        origin,
+        signal,
+        diagnostics,
+        preserveSourceStyles,
+      ),
     );
   await linkChain;
-  await page.goto(`${origin}/${name}`, { waitUntil: "load" });
-  await ready(page);
+  if (internalLinks.length) {
+    await page.goto(`${origin}/${name}`, { waitUntil: "load" });
+    await ready(page);
+  }
   let noteChain = Promise.resolve();
   for (const ref of hrefs.filter((h) => h.footnote))
     noteChain = noteChain.then(() =>
-      checkFootnoteLink(page, ref, name, origin, signal, diagnostics),
+      checkFootnoteLink(
+        page,
+        ref,
+        name,
+        origin,
+        signal,
+        diagnostics,
+        preserveSourceStyles,
+      ),
     );
   await noteChain;
   return diagnostics;

@@ -577,7 +577,7 @@ export type PdfRepairPageAlignment = z.infer<
 
 export const pdfQaEvidenceSchema = z.strictObject({
   outputSha256: sha256Schema,
-  qaMode: z.enum(["full", "reading", "not-run"]),
+  qaMode: z.enum(["full", "stratified", "not-run"]),
   toolVersion: z.string().min(1),
   epubcheckVersion: z.string().min(1),
   chromiumVersion: z.string().min(1).nullable(),

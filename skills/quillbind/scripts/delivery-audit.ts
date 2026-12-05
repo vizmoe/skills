@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { digest, object, readInput } from "./tag-vocabulary.ts";
+import { digestFile, object, readInput } from "./tag-vocabulary.ts";
 import {
   readBibliographyRules,
   readBilingualTranslationRules,
@@ -22,6 +21,7 @@ import {
   formatUnknownValue,
   lstatIfExists,
   writeExclusiveJson,
+  writeExclusiveText,
   type AuditIssue,
   type CodedError,
 } from "./audit-shared.ts";
@@ -60,8 +60,8 @@ async function verifyFileRefHash(
   ) {
     return { code: "INVALID_FILE_REF", item: label, role };
   }
-  const bytes = await fs.readFile(path.resolve(ref.path)).catch(() => null);
-  if (!bytes) {
+  const actual = await digestFile(path.resolve(ref.path)).catch(() => null);
+  if (!actual) {
     return {
       code: "FILE_MISSING",
       item: label,
@@ -69,7 +69,6 @@ async function verifyFileRefHash(
       path: ref.path,
     };
   }
-  const actual = digest(bytes);
   if (actual !== ref.sha256) {
     return {
       code: "HASH_MISMATCH",
@@ -405,6 +404,84 @@ async function auditDelivery(reportPath: string, beforePath?: string) {
   };
 }
 
+function formatDeliveryMarkdown(
+  result: {
+    ok: boolean;
+    status: string;
+    report: { path: string; sha256: string };
+    issues: AuditIssue[];
+  },
+  rawReport: Record<string, unknown>,
+): string {
+  const esc = (v: unknown) =>
+    formatUnknownValue(v)
+      .replace(/[\r\n]+/g, " ")
+      .replace(/\|/g, "\\|");
+  const badge = result.ok ? "✅ PASS" : "❌ FAIL";
+  const items = Array.isArray(rawReport.items) ? rawReport.items : [];
+  const workflow =
+    typeof rawReport.workflow === "string" ? rawReport.workflow : "standard";
+  const itemRows = items.map((raw, idx) => {
+    const item = object(raw) ? raw : {};
+    const id = typeof item.id === "string" ? item.id : `item-${idx + 1}`;
+    const format = typeof item.format === "string" ? item.format : "—";
+    const isbn =
+      typeof item.isbnDisposition === "string" ? item.isbnDisposition : "—";
+    const anthology =
+      object(item.anthologyScreening) &&
+      typeof item.anthologyScreening.disposition === "string"
+        ? item.anthologyScreening.disposition
+        : "—";
+    const cleanup =
+      typeof item.originalDisposition === "string"
+        ? item.originalDisposition
+        : "—";
+    const outputs = Array.isArray(item.finalOutputs)
+      ? `${item.finalOutputs.length} outputs`
+      : object(item.final) && typeof item.final.path === "string"
+        ? `\`${path.basename(item.final.path)}\``
+        : "—";
+    return `| \`${esc(id)}\` | ${esc(format)} | ${esc(anthology)} | ${esc(isbn)} | ${esc(cleanup)} | ${outputs} |`;
+  });
+  const issueLines = result.issues.length
+    ? result.issues.map((issue) => {
+        const { code, item, ...rest } = issue;
+        const itemLabel = typeof item === "string" ? ` (\`${esc(item)}\`)` : "";
+        const detail = Object.keys(rest).length
+          ? ` — ${esc(JSON.stringify(rest))}`
+          : "";
+        return `- **${esc(code)}**${itemLabel}${detail}`;
+      })
+    : ["None."];
+  return [
+    `# ${badge} · Quillbind Delivery Audit`,
+    "",
+    "| Field | Value |",
+    "| --- | --- |",
+    `| Audit Result | ${badge} |`,
+    `| Delivery Status | \`${esc(result.status)}\` |`,
+    `| Workflow | \`${esc(workflow)}\` |`,
+    `| Items | ${items.length} |`,
+    `| Issues | ${result.issues.length} |`,
+    `| Report Input | \`${esc(result.report.path)}\` (\`${result.report.sha256.slice(0, 12)}\`) |`,
+    "",
+    ...(itemRows.length
+      ? [
+          "## Delivered Items",
+          "",
+          "| Item | Format | Anthology | ISBN | Original Cleanup | Output |",
+          "| --- | --- | --- | --- | --- | --- |",
+          ...itemRows,
+          "",
+        ]
+      : []),
+    `## Audit Findings (${result.issues.length})`,
+    "",
+    ...issueLines,
+    "",
+  ].join("\n");
+}
+
 async function run(): Promise<void> {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -414,6 +491,7 @@ async function run(): Promise<void> {
       before: { type: "string" },
       directory: { type: "string" },
       output: { type: "string" },
+      "report-md": { type: "string" },
       path: { type: "string", multiple: true },
       help: { type: "boolean" },
     },
@@ -423,7 +501,7 @@ async function run(): Promise<void> {
       [
         "delivery-audit.ts snapshot --path FILE_OR_DIR [--path ...] [--output SNAPSHOT.json]",
         "delivery-audit.ts verify-naming --plan NAMING_PLAN.json [--directory TARGET_DIR] [--output AUDIT.json]",
-        "delivery-audit.ts audit --input REPORT.json [--before SNAPSHOT.json] [--output AUDIT.json]",
+        "delivery-audit.ts audit --input REPORT.json [--before SNAPSHOT.json] [--output AUDIT.json] [--report-md REPORT.md]",
         "Read-only verification helper; never opens a Calibre database or modifies ebooks.",
         "",
       ].join("\n"),
@@ -448,6 +526,14 @@ async function run(): Promise<void> {
   } else if (positionals[0] === "audit") {
     check(Boolean(values.input), "Supply --input REPORT.json");
     const result = await auditDelivery(values.input!, values.before);
+    if (values["report-md"]) {
+      const rawInput = await readInput(values.input!);
+      const rawReport = object(rawInput.value) ? rawInput.value : {};
+      await writeExclusiveText(
+        values["report-md"],
+        formatDeliveryMarkdown(result, rawReport),
+      );
+    }
     await writeExclusiveJson(values.output, result);
     if (!result.ok) process.exitCode = 1;
   } else {

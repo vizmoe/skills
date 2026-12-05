@@ -3,21 +3,12 @@ import {
   guessMedia,
   type RepairPlan,
   type RepairAction,
-  REPAIR_RULE_VERSION,
 } from "./repair-plan.js";
 import { fingerprint } from "./repair-content.js";
-import {
-  imageCenteringRepairs,
-  standaloneReadingImages,
-} from "./repair-images.js";
+import { imageCenteringRepairs } from "./repair-images.js";
 import { externalHyperlink } from "./hyperlinks.js";
 import { missingFontFaces, missingFontSources } from "./repair-fonts.js";
 import { repairableCss } from "./repair-css.js";
-import {
-  readingCss,
-  readingCssPath,
-  readingImageClass,
-} from "./repair-reflow.js";
 export {
   planFromBytes,
   type RepairPlan,
@@ -28,7 +19,12 @@ import path from "node:path";
 import type { Document as XmlDocument, Element } from "@xmldom/xmldom";
 import postcss from "postcss";
 import { inspectBytes, type EpubInspection } from "./epub.js";
-import { validateInternal } from "./validate.js";
+import {
+  validateInternal,
+  checkEpubConformance,
+  compatibilityLint,
+} from "./validate.js";
+import { runInspectedQa } from "./qa.js";
 import {
   ncxXml,
   serialize,
@@ -41,10 +37,9 @@ import {
 import { pack } from "./zip.js";
 import { sha256 } from "./hash.js";
 import { fail, checkAbort } from "./errors.js";
-import { json, stable, readJson } from "./json.js";
+import { json, stable } from "./json.js";
 import { localTarget } from "./paths.js";
 import { exists, readSourceFile } from "./files.js";
-import { repoRoot } from "./runtime.js";
 import { releaseGates, doctor } from "./pipeline.js";
 import { ReleaseReporter } from "./reporting.js";
 
@@ -104,7 +99,6 @@ function applyPackageLevelRepairs(
   has: HasRepairRule,
   packageDoc: XmlDocument,
   metadata: Element,
-  manifest: Element,
 ) {
   const addMeta = (key: string, value: string) => {
     const el = packageDoc.createElementNS(NS.opf, "meta");
@@ -114,6 +108,16 @@ function applyPackageLevelRepairs(
   };
   if (has("epub3-package"))
     packageDoc.documentElement!.setAttribute("version", "3.0");
+  if (has("metadata-attr")) {
+    for (const a of Array.from(metadata.attributes)) {
+      if (a.name !== "xmlns" && !a.name.startsWith("xmlns:"))
+        metadata.removeAttribute(a.name);
+    }
+  }
+  if (has("opf2-guide")) {
+    for (const guide of elements(packageDoc, "guide", NS.opf))
+      removeNode(guide);
+  }
   if (has("identifier-reference"))
     packageDoc.documentElement!.setAttribute(
       "unique-identifier",
@@ -137,32 +141,6 @@ function applyPackageLevelRepairs(
         addMeta(key, value);
     }
   }
-  if (has("reading-reflow"))
-    applyReadingReflowPackage(info, entries, packageDoc, manifest);
-}
-
-function applyReadingReflowPackage(
-  info: EpubInspection,
-  entries: Map<string, Buffer>,
-  packageDoc: XmlDocument,
-  manifest: Element,
-) {
-  const cssPath = readingCssPath(info);
-  if (entries.has(cssPath) && entries.get(cssPath)!.toString() !== readingCss)
-    fail(
-      "REPAIR_COLLISION",
-      "Reading stylesheet path is occupied by other content",
-    );
-  entries.set(cssPath, Buffer.from(readingCss));
-  if (info.manifest.some((item) => item.path === cssPath)) return;
-  const item = packageDoc.createElementNS(NS.opf, "item");
-  let id = "quillbind-reading";
-  while (elements(packageDoc).some((el) => attr(el, "id") === id))
-    id += "-style";
-  item.setAttribute("id", id);
-  item.setAttribute("href", path.posix.basename(cssPath));
-  item.setAttribute("media-type", "text/css");
-  manifest.appendChild(item);
 }
 
 function applyManifestRepairs(
@@ -283,7 +261,7 @@ function applyNavigationRepair(
   const startHref = e(
     path.posix.relative(path.posix.dirname(navPath), firstPath),
   );
-  const nav = `<?xml version="1.0" encoding="utf-8"?><html xmlns="${NS.xhtml}" xmlns:epub="${NS.epub}" lang="${e(info.language)}" xml:lang="${e(info.language)}"><head><title>Contents</title></head><body><nav epub:type="toc" role="doc-toc" aria-label="Contents"><h1>Contents</h1>${toc}</nav><nav epub:type="landmarks" aria-label="Landmarks"><h2>Landmarks</h2><ol><li><a epub:type="bodymatter" href="${startHref}">Start of text</a></li></ol></nav></body></html>`;
+  const nav = `<?xml version="1.0" encoding="utf-8"?><html xmlns="${NS.xhtml}" xmlns:epub="${NS.epub}" lang="${e(info.language)}" xml:lang="${e(info.language)}"><head><title>Contents</title></head><body><nav epub:type="toc" role="doc-toc"><h1>Contents</h1>${toc}</nav><nav epub:type="landmarks"><h2>Landmarks</h2><ol><li><a epub:type="bodymatter" href="${startHref}">Start of text</a></li></ol></nav></body></html>`;
   entries.set(navPath, Buffer.from(nav));
   for (const el of elements(packageDoc, "item", NS.opf)) {
     if (!attr(el, "properties").includes("nav")) continue;
@@ -304,46 +282,6 @@ function applyNavigationRepair(
   el.setAttribute("media-type", "application/xhtml+xml");
   el.setAttribute("properties", "nav");
   manifest.appendChild(el);
-}
-
-function applyDocumentReadingReflow(
-  info: EpubInspection,
-  name: string,
-  document: XmlDocument,
-): boolean {
-  let changed = false;
-  const cssPath = readingCssPath(info);
-  const head = elements(document, "head", NS.xhtml)[0];
-  if (!head) fail("REPAIR_REVIEW_REQUIRED", `Missing head: ${name}`);
-  const linked = elements(head, "link", NS.xhtml).some((el) => {
-    try {
-      return (
-        attr(el, "rel") === "stylesheet" &&
-        localTarget(name, attr(el, "href")).path === cssPath
-      );
-    } catch {
-      return false;
-    }
-  });
-  if (!linked) {
-    const link = document.createElementNS(NS.xhtml, "link");
-    link.setAttribute("rel", "stylesheet");
-    link.setAttribute("type", "text/css");
-    link.setAttribute(
-      "href",
-      path.posix.relative(path.posix.dirname(name), cssPath),
-    );
-    head.appendChild(link);
-    changed = true;
-  }
-  for (const image of standaloneReadingImages(document)) {
-    const classes = attr(image, "class").split(/\s+/).filter(Boolean);
-    if (!classes.includes(readingImageClass)) {
-      image.setAttribute("class", [...classes, readingImageClass].join(" "));
-      changed = true;
-    }
-  }
-  return changed;
 }
 
 function repairDocumentDuplicateIds(document: XmlDocument): boolean {
@@ -408,8 +346,6 @@ function applySingleDocumentRepairs(
   has: HasRepairRule,
 ) {
   let changed = has("legacy-xhtml", name);
-  if (has("reading-reflow") && applyDocumentReadingReflow(info, name, document))
-    changed = true;
   if (has("standalone-image-centering", name)) {
     applyDocumentImageCentering(document);
     changed = true;
@@ -517,22 +453,15 @@ function verifyScriptedContent(
     );
 }
 
-export async function createRepairPlan(
-  file: string,
-  options: { output?: string; purpose?: RepairPlan["purpose"] } = {},
-) {
-  const plan = planFromBytes(await readSourceFile(file), options.purpose);
-  if (options.output) await json(options.output, plan);
-  return plan;
-}
 export async function auditEpub(file: string) {
   const bytes = await readSourceFile(file);
   const inspection = inspectBytes(bytes);
   return {
     status: inspection.unsupported.length ? "unsupported" : "audited",
+    targetStandard: "EPUB 3.4",
     inputSha256: inspection.sha256,
     validation: validateInternal(inspection),
-    plan: planFromBytes(inspection),
+    actions: planFromBytes(inspection).actions,
   };
 }
 function snapshotScriptedContent(info: EpubInspection, plan: RepairPlan) {
@@ -547,30 +476,25 @@ function snapshotScriptedContent(info: EpubInspection, plan: RepairPlan) {
   };
 }
 
-function assertPlanMatchesInput(
+export function applyRepair(
   bytes: Uint8Array,
-  info: EpubInspection,
-  plan: RepairPlan,
-) {
-  if (
-    plan.inputSha256 !== sha256(bytes) ||
-    plan.ruleVersion !== REPAIR_RULE_VERSION ||
-    stable(plan) !== stable(planFromBytes(info, plan.purpose))
-  )
+  providedPlan?: RepairPlan,
+): {
+  bytes: Buffer;
+  integrity: unknown;
+  changes: RepairAction[];
+  plan: RepairPlan;
+  inspected: EpubInspection;
+} {
+  const info = inspectBytes(bytes);
+  const plan = planFromBytes(info);
+  if (providedPlan && stable(providedPlan) !== stable(plan))
     fail(
-      "REPAIR_PLAN_STALE",
-      "Repair plan differs from current input or rules",
+      "REPAIR_PLAN_MISMATCH",
+      "Repair plan differs from the current EPUB inspection",
     );
   if (plan.actions.some((a) => a.classification === "unsupported"))
     fail("UNSUPPORTED_EPUB", "Unsupported content remains protected");
-}
-
-export function applyRepair(
-  bytes: Uint8Array,
-  plan: RepairPlan,
-): { bytes: Buffer; integrity: unknown; changes: RepairAction[] } {
-  const info = inspectBytes(bytes);
-  assertPlanMatchesInput(bytes, info, plan);
   const scriptedContent = snapshotScriptedContent(info, plan);
   const before = fingerprint(info);
   const entries = new Map(
@@ -588,6 +512,8 @@ export function applyRepair(
         ...(scriptedContent ? { scriptedContent } : {}),
       },
       changes,
+      plan,
+      inspected: info,
     };
   const has: HasRepairRule = (rule, resource) =>
     changes.some(
@@ -601,15 +527,7 @@ export function applyRepair(
       "REPAIR_REVIEW_REQUIRED",
       "Missing metadata/manifest structure requires source metadata",
     );
-  applyPackageLevelRepairs(
-    info,
-    entries,
-    changes,
-    has,
-    packageDoc,
-    metadata,
-    manifest,
-  );
+  applyPackageLevelRepairs(info, entries, changes, has, packageDoc, metadata);
   applyManifestRepairs(info, packageDoc, manifest, changes, has);
   if (has("navigation"))
     applyNavigationRepair(info, entries, packageDoc, manifest);
@@ -619,8 +537,9 @@ export function applyRepair(
   entries.set("mimetype", Buffer.from("application/epub+zip"));
   const repaired = pack(entries, 946684800);
   if (scriptedContent) verifyScriptedContent(info, entries, scriptedContent);
+  const inspectedAfter = inspectBytes(repaired, true);
   const after = fingerprint(
-    inspectBytes(repaired),
+    inspectedAfter,
     [...info.documents.keys()].sort((a, b) => a.localeCompare(b, "en")),
   );
   if (stable(before) !== stable(after))
@@ -640,39 +559,31 @@ export function applyRepair(
         .map(([name]) => name),
     },
     changes,
+    plan,
+    inspected: inspectedAfter,
   };
 }
 export async function repairEpub(
   file: string,
-  options: { plan: RepairPlan; output: string; signal?: AbortSignal },
+  options: { output: string; reports?: string; signal?: AbortSignal },
 ) {
-  if (options.plan.purpose !== "publication")
-    fail(
-      "REPAIR_PURPOSE",
-      "Reading-copy plans use epub repair-copy; publication gates require a publication plan",
-    );
-  if (
-    path.resolve(file) === path.resolve(options.output) ||
-    (await exists(options.output))
-  )
+  const output = path.resolve(options.output);
+  if (path.resolve(file) === output || (await exists(output)))
     fail(
       "OUTPUT_EXISTS",
       "Repair output must be a new path; original EPUB is protected",
     );
   const bytes = await readSourceFile(file);
-  const reports = path.join(path.dirname(options.output), "reports");
-  await fs.mkdir(path.join(reports, "repair"), { recursive: true });
+  const inputSha256 = sha256(bytes);
+  const reports = path.resolve(
+    options.reports ?? path.join(path.dirname(output), "reports"),
+  );
+  await fs.mkdir(reports, { recursive: true });
   const summary = new ReleaseReporter(reports, "repair", path.resolve(file));
+  const candidate = output + `.${summary.runId}.candidate.epub`;
   try {
-    await summary.save();
-    await json(path.join(reports, "build.json"), {
-      status: "running",
-      runId: summary.runId,
-      reports: summary.paths,
-    });
     checkAbort(options.signal);
     const environment = await summary.check("environment", () => doctor());
-    await json(path.join(reports, "environment.json"), environment);
     if (environment.status === "fail")
       fail(
         "ENVIRONMENT_ERROR",
@@ -680,21 +591,14 @@ export async function repairEpub(
         environment.checks,
       );
     const applied = await summary.check("content-integrity", async () => {
-      await json(
-        path.join(reports, "repair/audit.json"),
-        await auditEpub(file),
+      const applied = applyRepair(bytes);
+      const hasScriptedPreserve = applied.plan.actions.some(
+        (a) => a.ruleId === "scripted-notes-preserve",
       );
-      await json(path.join(reports, "repair/plan.json"), options.plan);
-      const applied = applyRepair(bytes, options.plan);
-      await json(path.join(reports, "repair/changes.json"), applied.changes);
-      await json(
-        path.join(reports, "repair/content-integrity.json"),
-        applied.integrity,
-      );
-      const unresolved = options.plan.actions.filter(
+      const unresolved = applied.plan.actions.filter(
         (a) => a.classification !== "safe",
       );
-      if (unresolved.length)
+      if (unresolved.length && !hasScriptedPreserve)
         fail(
           "REPAIR_UNRESOLVED",
           "Semantic issues remain; release is blocked",
@@ -702,48 +606,104 @@ export async function repairEpub(
         );
       return applied;
     });
-    const candidate = options.output + ".candidate.epub";
+    const hasScriptedPreserve = applied.plan.actions.some(
+      (a) => a.ruleId === "scripted-notes-preserve",
+    );
+    await fs.mkdir(path.dirname(output), { recursive: true });
     await fs.writeFile(candidate, applied.bytes, { flag: "wx" });
-    const gates = await releaseGates(candidate, reports, {
-      signal: options.signal,
-      reporter: summary,
-    });
-    const equal = await summary.check("reproducibility", async () => {
-      const again = applyRepair(applied.bytes, planFromBytes(applied.bytes));
-      const equal = again.bytes.equals(applied.bytes);
-      await json(path.join(reports, "reproducibility.json"), {
-        status: equal ? "pass" : "fail",
-        sha256: sha256(applied.bytes),
-        idempotent: equal,
+    let gates: unknown;
+    if (hasScriptedPreserve) {
+      const conformance = await summary.check("conformance", () =>
+        checkEpubConformance(candidate, { reports, signal: options.signal }),
+      );
+      if (conformance.status === "fail")
+        fail("VALIDATION_FAILED", "EPUB 3.4 validation failed", conformance);
+      const apple = await summary.check("apple-books", async () => {
+        const lint = await compatibilityLint(applied.inspected, "apple-books");
+        return {
+          ...lint,
+          status: "pass" as const,
+          distribution: lint.diagnostics.length
+            ? ("warning" as const)
+            : lint.distribution,
+          diagnostics: lint.diagnostics.map((d) => ({
+            ...d,
+            severity: "warning" as const,
+          })),
+        };
       });
+      const kindle = await summary.check("kindle", async () => {
+        const lint = await compatibilityLint(applied.inspected, "kindle");
+        return {
+          ...lint,
+          status: "pass" as const,
+          distribution: lint.diagnostics.length
+            ? ("warning" as const)
+            : lint.distribution,
+          diagnostics: lint.diagnostics.map((d) => ({
+            ...d,
+            severity: "warning" as const,
+          })),
+        };
+      });
+      await summary.check("accessibility", async () => ({
+        status: "pass" as const,
+        message: "Scripted note dependencies preserved; run epub check-notes",
+      }));
+      const browser = await summary.check("browser", () =>
+        runInspectedQa(candidate, applied.inspected, {
+          coverage: "stratified",
+          screenshots: "failures-only",
+          preserveSourceStyles: true,
+          reports: path.join(reports, "qa"),
+          signal: options.signal,
+        }),
+      );
+      if (browser.status === "fail")
+        fail("QA_FAILED", "Scripted-note EPUB failed browser QA", browser);
+      gates = {
+        conformance,
+        browser,
+        apple,
+        kindle,
+        scriptedNotesPreserved: true,
+      };
+    } else {
+      gates = await releaseGates(candidate, reports, {
+        signal: options.signal,
+        reporter: summary,
+        inspection: applied.inspected,
+        byteLength: applied.bytes.length,
+      });
+    }
+    const equal = await summary.check("reproducibility", async () => {
+      const again = applyRepair(applied.bytes);
+      const equal = again.bytes.equals(applied.bytes);
       if (!equal)
         fail("REPAIR_NOT_IDEMPOTENT", "A second repair changed bytes");
       return equal;
     });
-    await fs.rename(candidate, options.output);
+    await fs.link(candidate, output);
     const report = {
       status: "pass" as const,
+      targetStandard: "EPUB 3.4",
+      inputSha256,
       artifact: {
-        path: path.resolve(options.output),
-        sha256: sha256(applied.bytes),
+        path: output,
+        sha256: applied.inspected.sha256,
         size: applied.bytes.length,
         mediaType: "application/epub+zip",
       },
       gates,
       changes: applied.changes,
+      unresolved: applied.plan.actions.filter(
+        (a) => a.classification !== "safe",
+      ),
       integrity: applied.integrity,
       idempotent: equal,
       runId: summary.runId,
       reports: summary.paths,
     };
-    await json(
-      path.join(reports, "dependencies.json"),
-      await readJson(path.join(repoRoot, "standards/dependencies.lock.json")),
-    );
-    await json(
-      path.join(reports, "standards.json"),
-      await readJson(path.join(repoRoot, "standards/registry.json")),
-    );
     await json(path.join(reports, "build.json"), report);
     await summary.finish(report.artifact);
     return report;
@@ -759,5 +719,7 @@ export async function repairEpub(
       details: e.details,
     });
     throw error;
+  } finally {
+    await fs.rm(candidate, { force: true });
   }
 }

@@ -183,14 +183,61 @@ def audit(root: Path, request: dict) -> dict:
             'review_groups': {key: sorted(values) for key, values in sorted(review.items())}}
 
 
+def format_markdown(result: dict) -> str:
+    badge = '✅ PASS' if result['ok'] else '❌ FAIL'
+    lines = [
+        f'# {badge} · Musagetes Library Report Audit',
+        '',
+        '| Field | Value |',
+        '| --- | --- |',
+        f'| Result | {badge} |',
+        f'| Scope | `{result["scope"]}` |',
+        f'| Issues | {len(result["issues"])} |',
+        f'| Review Groups | {len(result["review_groups"])} |',
+        '',
+        '## Category Summary',
+        '',
+        '| Category | Count | Items |',
+        '| --- | ---: | --- |',
+    ]
+    for category, count in result['counts'].items():
+        items = result['categories'][category]
+        preview = ', '.join(f'`{i}`' for i in items[:8])
+        if len(items) > 8:
+            preview += f' (+{len(items) - 8} more)'
+        lines.append(f'| `{category}` | {count} | {preview or "—"} |')
+    if result['review_groups']:
+        lines.extend(['', '## Review Groups', '', '| Group | Pending Files |', '| --- | --- |'])
+        for group, members in result['review_groups'].items():
+            lines.append(f'| `{group}` | {", ".join(f"`{m}`" for m in members)} |')
+    lines.extend(['', f'## Audit Issues ({len(result["issues"])})', ''])
+    if result['issues']:
+        for issue in result['issues']:
+            code = issue.get('code', 'ISSUE')
+            fid = issue.get('file_id', '')
+            extra = {k: v for k, v in issue.items() if k not in ('code', 'file_id')}
+            suffix = f' — `{json.dumps(extra, ensure_ascii=False)}`' if extra else ''
+            lines.append(f'- **{code}** (`{fid}`){suffix}')
+    else:
+        lines.append('None.')
+    lines.append('')
+    return '\n'.join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', required=True)
     parser.add_argument('--input', required=True)
+    parser.add_argument('--report-md', help='Optional new path to write a human-readable Markdown summary.')
     args = parser.parse_args()
     try:
         raw = sys.stdin.read() if args.input == '-' else Path(args.input).read_text(encoding='utf-8')
         result = audit(root_path(args.root), json.loads(raw, object_pairs_hook=unique_object))
+        if args.report_md:
+            out = Path(args.report_md)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with out.open('x', encoding='utf-8') as handle:
+                handle.write(format_markdown(result))
     except (ValueError, OSError) as error:
         print(json.dumps({'ok': False, 'error': str(error)}))
         return 2

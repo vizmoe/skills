@@ -41,7 +41,7 @@ export const METADATA_HELP = [
   "quillbind metadata tags-audit <file.epub|file.cbz> [--vocabulary FILE] [--decisions FILE] [--output plan.json]",
   "quillbind metadata tags-apply <file.epub|file.cbz> --plan plan.json [--vocabulary FILE] --output clean.epub|clean.cbz",
   "quillbind metadata ratings-audit <file.epub|file.cbz> [--output plan.json]",
-  "quillbind metadata ratings-clean <file.epub|file.cbz> --plan plan.json --output clean.epub|clean.cbz",
+  "quillbind metadata ratings-clean <file.epub|file.cbz> [--plan plan.json] --output clean.epub|clean.cbz",
   "quillbind metadata series-audit <file.epub|file.cbz> [--output plan.json]",
   "quillbind metadata series-normalize <file.epub|file.cbz> --plan plan.json --output normalized.epub|normalized.cbz",
   "quillbind metadata cover-audit <file.epub|file.cbz> [--image original.jpg|original.png] [--output plan.json]",
@@ -232,7 +232,7 @@ export async function runMetadataCommand(
     case "ratings-clean":
       return {
         output: await cleanRatings(required(third, "ebook file"), {
-          plan: await readJson(required(values.plan, "--plan")),
+          plan: values.plan ? await readJson(values.plan) : undefined,
           output: required(values.output, "--output"),
           signal,
         }),

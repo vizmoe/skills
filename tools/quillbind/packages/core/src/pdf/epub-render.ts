@@ -307,7 +307,7 @@ export function renderTocAndNavDocuments(args: {
   const navXhtml = shell(
     labels.toc,
     lang,
-    `<nav epub:type="toc" role="doc-toc" aria-label="${e(labels.toc)}"><h1>${e(labels.toc)}</h1>${renderNavList(navDocTree, "EPUB/nav.xhtml")}</nav><nav epub:type="landmarks" aria-label="Landmarks"><h2>Landmarks</h2><ol>${landmarks.join("")}</ol></nav>${pageListItems.length ? `<nav epub:type="page-list" role="doc-pagelist" aria-label="Pages"><h2>Pages</h2>${renderNavList(pageListItems, "EPUB/nav.xhtml")}</nav>` : ""}`,
+    `<nav epub:type="toc" role="doc-toc"><h1>${e(labels.toc)}</h1>${renderNavList(navDocTree, "EPUB/nav.xhtml")}</nav><nav epub:type="landmarks"><h2>Landmarks</h2><ol>${landmarks.join("")}</ol></nav>${pageListItems.length ? `<nav epub:type="page-list" role="doc-pagelist"><h2>Pages</h2>${renderNavList(pageListItems, "EPUB/nav.xhtml")}</nav>` : ""}`,
     frontStyles,
     ' class="single-column" dir="ltr"',
   );

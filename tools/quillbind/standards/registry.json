@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "target": "EPUB 3.3",
-  "checkedAt": "2026-09-05",
+  "target": "EPUB 3.4",
+  "checkedAt": "2026-12-05",
   "errata": {
-    "url": "https://w3c.github.io/epub-specs/epub33/errata.html",
-    "checkedAt": "2026-09-05",
+    "url": "https://w3c.github.io/epub-specs/epub34/errata.html",
+    "checkedAt": "2026-12-05",
     "note": "Index reviewed; live issue lists require GitHub API. No claim that there are zero open errata."
   },
   "sources": [
@@ -194,8 +194,17 @@
       "id": "epub-34",
       "title": "EPUB 3.4",
       "url": "https://www.w3.org/TR/epub-34/",
-      "status": "Candidate Recommendation Draft (not production target)",
-      "publishedAt": "2026-08-03"
+      "status": "Candidate Recommendation Draft (active EPUB 3 target via EPUBCheck 5.4.0)",
+      "publishedAt": "2026-12-03",
+      "checkedAt": "2026-12-05"
+    },
+    {
+      "id": "epub-rs-34",
+      "title": "EPUB Reading Systems 3.4",
+      "url": "https://www.w3.org/TR/epub-rs-34/",
+      "status": "Candidate Recommendation Draft",
+      "publishedAt": "2026-07-21",
+      "checkedAt": "2026-12-05"
     },
     {
       "id": "kindle-images",

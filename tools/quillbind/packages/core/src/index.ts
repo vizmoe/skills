@@ -31,8 +31,7 @@ export {
 export { runQa } from "./qa.js";
 export { computeQaScenarioSetHash } from "./qa-plan.js";
 export type { RepairPlan, RepairAction } from "./repair-plan.js";
-export { auditEpub, createRepairPlan, repairEpub } from "./repair.js";
-export { repairReadingCopy } from "./reading-copy.js";
+export { auditEpub, repairEpub } from "./repair.js";
 export { repairDirectory } from "./repair-directory.js";
 export type { DirectoryRepairEntry } from "./repair-directory.js";
 export { convertEpub } from "./convert-epub.js";
@@ -245,7 +244,7 @@ export const formats = {
     "check-notes",
     "link-notes",
     "repair",
-    "repair-copy",
+    "repair-directory",
     "convert",
     "enrich",
     "split-plan",

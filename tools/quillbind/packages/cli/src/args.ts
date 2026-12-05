@@ -1,14 +1,11 @@
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
-import {
-  isBookTheme,
-  VERSION,
-  zhconvertNotice,
-  type BookTheme,
-} from "@quillbind/core";
+import { VERSION, zhconvertNotice } from "@quillbind/core/runtime";
+import { isBookTheme, type BookTheme } from "@quillbind/core/styles";
 import { fail } from "@quillbind/core/errors";
 
 export const CLI_OPTIONS = {
   json: { type: "boolean" },
+  compact: { type: "boolean" },
   online: { type: "boolean" },
   "qa-coverage": { type: "string" },
   help: { type: "boolean", short: "h" },
@@ -158,7 +155,8 @@ export function assertOnlyOptions(
   if (
     positionals.length !== expectedPositionals ||
     Object.entries(values).some(
-      ([key, value]) => value !== undefined && !allowed.has(key),
+      ([key, value]) =>
+        value !== undefined && key !== "compact" && !allowed.has(key),
     )
   ) {
     fail("ARGUMENT_CONFLICT", message);
@@ -183,10 +181,14 @@ export function validateCrossCommandFlags(
     );
   if (values.page && !(command === "metadata" && subcommand === "edition"))
     fail("ARGUMENT_CONFLICT", "--page is supported by metadata edition only");
-  if (values.lock && !(command === "metadata" && subcommand === "cover-fetch"))
+  if (
+    values.lock &&
+    !(command === "metadata" && subcommand === "cover-fetch") &&
+    !(command === "epub" && subcommand === "convert")
+  )
     fail(
       "ARGUMENT_CONFLICT",
-      "--lock is supported by metadata cover-fetch only",
+      "--lock is supported by metadata cover-fetch and epub convert only",
     );
   if (
     values.vocabulary &&

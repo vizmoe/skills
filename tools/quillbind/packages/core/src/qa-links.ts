@@ -12,12 +12,24 @@ async function checkInternalLink(
   signal: AbortSignal | undefined,
   diagnostics: Diagnostic[],
   preserveSourceStyles: boolean,
+  checkedDestinations: Map<string, boolean>,
 ) {
   checkAbort(signal);
   const destination = new URL(ref.href, `${origin}/${name}`);
+  const cached = checkedDestinations.get(destination.href);
+  if (cached !== undefined) {
+    if (!cached)
+      diagnostics.push(
+        diagnostic("QA_LINK_TARGET", "Navigation target is not visible", name),
+      );
+    return;
+  }
   await page.goto(destination.href, { waitUntil: "load" });
   await ready(page);
-  if (!destination.hash) return;
+  if (!destination.hash) {
+    checkedDestinations.set(destination.href, true);
+    return;
+  }
   const visible = await page.evaluate(
     ({ id, allowSourceHidden }) => {
       const element = document.getElementById(id);
@@ -33,6 +45,7 @@ async function checkInternalLink(
       allowSourceHidden: preserveSourceStyles,
     },
   );
+  checkedDestinations.set(destination.href, visible);
   if (!visible)
     diagnostics.push(
       diagnostic("QA_LINK_TARGET", "Navigation target is not visible", name),
@@ -171,6 +184,7 @@ export async function checkPageLinks(
   const internalLinks = hrefs.filter(
     (h) => !h.footnote && !externalHyperlink(h.href),
   );
+  const checkedDestinations = new Map<string, boolean>();
   let linkChain = Promise.resolve();
   for (const ref of internalLinks)
     linkChain = linkChain.then(() =>
@@ -182,6 +196,7 @@ export async function checkPageLinks(
         signal,
         diagnostics,
         preserveSourceStyles,
+        checkedDestinations,
       ),
     );
   await linkChain;

@@ -155,6 +155,7 @@ export async function runEpubCommand(ctx: CliContext): Promise<CommandResult> {
             : await convertEpub(file, {
                 target: conversionTarget(required(values.to, "--to")),
                 glossary,
+                lockPath: values.lock,
                 horizontalize: values["keep-vertical"] ? false : undefined,
                 output: required(values.output, "--output"),
                 theme: parsedTheme,

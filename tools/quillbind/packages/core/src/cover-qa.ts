@@ -1,8 +1,9 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { chromium, type Page } from "@playwright/test";
+import { chromium, type Browser, type Page } from "@playwright/test";
 import { inspectBytes, type EpubInspection } from "./epub.js";
+import type { SharedBrowserHandle } from "./qa.js";
 import { openMetadata } from "./metadata-file.js";
 import { coverDocument } from "./cover-epub.js";
 import { coverImage, type CoverImage } from "./cover-image.js";
@@ -176,31 +177,49 @@ export async function coverQa(
   report: CoverQaReport,
   output: string,
   signal?: AbortSignal,
+  options: {
+    browser?: Browser;
+    sharedBrowser?: SharedBrowserHandle;
+    info?: EpubInspection;
+  } = {},
 ) {
-  const bytes = await readSourceFile(candidate);
+  const preloaded =
+    report.format === "epub" && options.info ? options.info : undefined;
+  const bytes = preloaded ? undefined : await readSourceFile(candidate);
   const temporary = await fs.mkdtemp(
     path.join(os.tmpdir(), "quillbind-cover-qa-"),
   );
   try {
     const { info, resource } =
       report.format === "epub"
-        ? { info: inspectBytes(bytes, true), resource: report.documentPath! }
-        : await prepareCbzCoverPreview(bytes, report, temporary, signal);
+        ? {
+            info: preloaded ?? inspectBytes(bytes!, true),
+            resource: report.documentPath!,
+          }
+        : await prepareCbzCoverPreview(bytes!, report, temporary, signal);
     await fs.mkdir(output, { recursive: true });
-    const browser = await chromium.launch({
-      executablePath: await browserPath(),
-      headless: true,
-    });
+    const ownedBrowser = !options.browser && !options.sharedBrowser;
+    const browser = options.browser
+      ? options.browser
+      : options.sharedBrowser
+        ? await options.sharedBrowser.acquire(signal)
+        : await chromium.launch({
+            executablePath: await browserPath(),
+            headless: true,
+          });
     let server: Awaited<ReturnType<typeof serveEpub>> | undefined;
+    let activeContext: Awaited<ReturnType<Browser["newContext"]>> | undefined;
     const cases: Awaited<ReturnType<typeof captureCoverViewport>>[] = [];
     const onAbort = () => {
-      void browser.close().catch(() => {});
+      if (ownedBrowser) void browser.close().catch(() => {});
+      else void activeContext?.close().catch(() => {});
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
       server = await serveEpub(info);
       const { origin } = server;
       const context = await browser.newContext({ serviceWorkers: "block" });
+      activeContext = context;
       await context.route("**/*", (route) =>
         new URL(route.request().url()).origin === origin
           ? route.continue()
@@ -225,10 +244,14 @@ export async function coverQa(
         });
       }
       await chain;
+      activeContext = undefined;
       await context.close();
     } finally {
       signal?.removeEventListener("abort", onAbort);
-      await Promise.allSettled([browser.close(), server?.close()]);
+      await Promise.allSettled([
+        ownedBrowser ? browser.close() : Promise.resolve(),
+        server?.close(),
+      ]);
     }
     const result = {
       status: cases.every((item) => item.status === "pass") ? "pass" : "fail",
@@ -236,7 +259,7 @@ export async function coverQa(
         report.format === "epub"
           ? "actual-epub-cover-browser-render"
           : "actual-cbz-decoded-cover-browser-preview",
-      artifactSha256: sha256(bytes),
+      artifactSha256: preloaded ? preloaded.sha256 : sha256(bytes!),
       imagePath: report.imagePath,
       cases,
       nativeReaderVerification: "not-run",

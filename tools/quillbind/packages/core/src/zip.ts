@@ -1,15 +1,37 @@
-import { deflateRawSync, inflateRawSync } from "node:zlib";
+import {
+  crc32 as nativeCrc32,
+  deflateRawSync,
+  inflateRawSync,
+} from "node:zlib";
 import { safeName } from "./paths.js";
 import { fail } from "./errors.js";
 
-const table = Array.from({ length: 256 }, (_, n) => {
-  for (let i = 0; i < 8; i++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
-  return n >>> 0;
-});
-export function crc32(bytes: Uint8Array) {
-  let crc = 0xffffffff;
-  for (const byte of bytes) crc = table[(crc ^ byte) & 255] ^ (crc >>> 8);
-  return (crc ^ 0xffffffff) >>> 0;
+export function crc32(bytes: Uint8Array): number {
+  return nativeCrc32(bytes) >>> 0;
+}
+
+const PRECOMPRESSED_EXTENSIONS = new Set([
+  ".jpg",
+  ".jpeg",
+  ".png",
+  ".webp",
+  ".gif",
+  ".jxl",
+  ".avif",
+  ".woff2",
+  ".mp4",
+  ".m4a",
+  ".mp3",
+  ".ogg",
+  ".opus",
+  ".zip",
+  ".cbz",
+]);
+
+function isPrecompressedMember(name: string): boolean {
+  const dot = name.lastIndexOf(".");
+  if (dot < 0) return false;
+  return PRECOMPRESSED_EXTENSIONS.has(name.slice(dot).toLowerCase());
 }
 export interface ZipEntry {
   name: string;
@@ -63,7 +85,7 @@ function encodeZipMember(
 ) {
   const data = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
   const compressed =
-    name === "mimetype" || store
+    name === "mimetype" || store || isPrecompressedMember(name)
       ? data
       : deflateRawSync(data, { level: compressionPolicy.level });
   const method = name !== "mimetype" && compressed.length < data.length ? 8 : 0;
@@ -303,32 +325,32 @@ function resolveLocalDataEnd(
   return dataEnd;
 }
 
-function inflateLocalData(
-  bytes: Buffer,
-  meta: CentralEntryMeta,
-  start: number,
-): Buffer {
-  const slice = bytes.subarray(start, start + meta.compressed);
-  let data: Buffer;
-  try {
-    data =
-      meta.method === 0
-        ? slice
-        : inflateRawSync(slice, { maxOutputLength: Math.max(meta.size, 1) });
-  } catch {
-    fail("ZIP_DEFLATE", `Invalid compressed data: ${meta.name}`);
-  }
-  if (data.length !== meta.size || crc32(data) !== meta.crc)
-    fail("ZIP_CRC", `CRC/size mismatch: ${meta.name}`);
-  return data;
+export interface ZipIndexEntry {
+  name: string;
+  method: number;
+  crc: number;
+  compressed: number;
+  size: number;
+  offset: number;
+  dataStart: number;
+  recordEnd: number;
+  extra: Buffer;
+  isDirectory: boolean;
 }
 
-function readLocalEntryPayload(
+export interface ZipIndex {
+  end: number;
+  cdOffset: number;
+  count: number;
+  entries: Map<string, ZipIndexEntry>;
+}
+
+function readLocalEntryMeta(
   bytes: Buffer,
   reader: BinaryReader,
   meta: CentralEntryMeta,
   cdOffset: number,
-): { entry?: ZipEntry; range: { start: number; end: number } } {
+): { entry: ZipIndexEntry; range: { start: number; end: number } } {
   const { offset, flags, method, compressed, nameSize, rawName } = meta;
   if (
     reader.u32(offset) !== 0x04034b50 ||
@@ -346,17 +368,104 @@ function readLocalEntryPayload(
   )
     fail("ZIP_HEADER", "Invalid local filename or data bounds");
   const dataEnd = resolveLocalDataEnd(reader, meta, start, cdOffset);
-  const data = inflateLocalData(bytes, meta, start);
   return {
     range: { start: offset, end: dataEnd },
-    entry: meta.isDirectory
+    entry: {
+      name: meta.name,
+      method,
+      crc: meta.crc,
+      compressed,
+      size: meta.size,
+      offset,
+      dataStart: start,
+      recordEnd: dataEnd,
+      extra: bytes.subarray(offset + 30 + localNameSize, start),
+      isDirectory: meta.isDirectory,
+    },
+  };
+}
+
+export function inflateZipEntry(bytes: Buffer, entry: ZipIndexEntry): Buffer {
+  const slice = bytes.subarray(
+    entry.dataStart,
+    entry.dataStart + entry.compressed,
+  );
+  let data: Buffer;
+  try {
+    data =
+      entry.method === 0
+        ? slice
+        : inflateRawSync(slice, { maxOutputLength: Math.max(entry.size, 1) });
+  } catch {
+    fail("ZIP_DEFLATE", `Invalid compressed data: ${entry.name}`);
+  }
+  if (data.length !== entry.size || crc32(data) !== entry.crc)
+    fail("ZIP_CRC", `CRC/size mismatch: ${entry.name}`);
+  return data;
+}
+
+/** Validate ZIP central/local headers and contiguous ranges without inflating member payloads. */
+export function inspectZipIndex(
+  input: Uint8Array,
+  options: {
+    maxEntries?: number;
+    maxEntryBytes?: number;
+    maxTotalBytes?: number;
+  } = {},
+): ZipIndex {
+  const bytes = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+  const reader = createBinaryReader(bytes);
+  const { end, count, cdOffset } = locateCentralDirectory(
+    bytes,
+    reader,
+    options.maxEntries ?? Infinity,
+  );
+  let cursor = cdOffset;
+  let totalBytes = 0;
+  const entries = new Map<string, ZipIndexEntry>();
+  const used = new Set<string>();
+  const ranges: { start: number; end: number }[] = [];
+  for (let i = 0; i < count; i++) {
+    const meta = readCentralEntryMeta(bytes, reader, cursor, end, used);
+    totalBytes += meta.size;
+    if (
+      meta.size > (options.maxEntryBytes ?? Infinity) ||
+      totalBytes > (options.maxTotalBytes ?? Infinity)
+    )
+      fail("ZIP_LIMIT", "Archive exceeds expanded-size limits");
+    const { entry, range } = readLocalEntryMeta(bytes, reader, meta, cdOffset);
+    ranges.push(range);
+    if (!entry.isDirectory) entries.set(entry.name, entry);
+    cursor = meta.nextCursor;
+  }
+  if (cursor !== end) fail("ZIP_DIRECTORY", "Directory length mismatch");
+  verifyContiguousEntryRanges(ranges, cdOffset);
+  return { end, cdOffset, count, entries };
+}
+
+function readLocalEntryPayload(
+  bytes: Buffer,
+  reader: BinaryReader,
+  meta: CentralEntryMeta,
+  cdOffset: number,
+): { entry?: ZipEntry; range: { start: number; end: number } } {
+  const { entry: indexEntry, range } = readLocalEntryMeta(
+    bytes,
+    reader,
+    meta,
+    cdOffset,
+  );
+  const data = inflateZipEntry(bytes, indexEntry);
+  return {
+    range,
+    entry: indexEntry.isDirectory
       ? undefined
       : {
-          name: meta.name,
+          name: indexEntry.name,
           bytes: data,
-          method,
-          offset,
-          extra: bytes.subarray(offset + 30 + localNameSize, start),
+          method: indexEntry.method,
+          offset: indexEntry.offset,
+          extra: indexEntry.extra,
         },
   };
 }

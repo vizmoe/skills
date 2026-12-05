@@ -48,6 +48,7 @@ import {
   auditItemScriptAndLayoutConversion,
   auditReportOrganizationActions,
 } from "./audit-organization.ts";
+import { mergeDeliveryReports, partitionBooks } from "./audit-parallel.ts";
 
 async function verifyFileRefHash(
   label: string,
@@ -500,17 +501,27 @@ async function run(): Promise<void> {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
-      input: { type: "string" },
+      input: { type: "string", multiple: true },
+      "input-dir": { type: "string" },
+      "work-dir": { type: "string" },
+      "run-id": { type: "string" },
+      snapshot: { type: "string" },
       plan: { type: "string" },
       before: { type: "string" },
       directory: { type: "string" },
       output: { type: "string" },
       "report-md": { type: "string" },
       path: { type: "string", multiple: true },
+      compact: { type: "boolean" },
+      quiet: { type: "boolean" },
       schema: { type: "boolean" },
       help: { type: "boolean" },
     },
   });
+  const writeOpts = {
+    compact: Boolean(values.compact),
+    quiet: Boolean(values.quiet),
+  };
   if (values.schema) {
     process.stdout.write(JSON.stringify(deliveryAuditSchema(), null, 2) + "\n");
     return;
@@ -518,11 +529,13 @@ async function run(): Promise<void> {
   if (values.help || !positionals.length) {
     process.stdout.write(
       [
-        "delivery-audit.ts snapshot --path FILE_OR_DIR [--path ...] [--output SNAPSHOT.json]",
-        "delivery-audit.ts verify-naming --plan NAMING_PLAN.json [--directory TARGET_DIR] [--output AUDIT.json]",
-        "delivery-audit.ts audit --input REPORT.json [--before SNAPSHOT.json] [--output AUDIT.json] [--report-md REPORT.md]",
+        "delivery-audit.ts snapshot --path FILE_OR_DIR [--path ...] [--output SNAPSHOT.json] [--compact] [--quiet]",
+        "delivery-audit.ts partition --input-dir INBOX_DIR --work-dir WORK_DIR [--run-id ID] [--snapshot SNAPSHOT.json] [--output PLAN.json] [--compact] [--quiet]",
+        "delivery-audit.ts merge --input WORKER_1.json --input WORKER_2.json [...] [--output MERGED.json] [--compact] [--quiet]",
+        "delivery-audit.ts verify-naming --plan NAMING_PLAN.json [--directory TARGET_DIR] [--output AUDIT.json] [--compact] [--quiet]",
+        "delivery-audit.ts audit --input REPORT.json [--before SNAPSHOT.json] [--output AUDIT.json] [--report-md REPORT.md] [--compact] [--quiet]",
         "delivery-audit.ts --schema",
-        "Read-only verification helper; never opens a Calibre database or modifies ebooks.",
+        "Read-only verification & multi-book parallel planning helper; never opens a Calibre database or modifies ebooks.",
         "",
       ].join("\n"),
     );
@@ -535,31 +548,72 @@ async function run(): Promise<void> {
       paths,
       DELIVERY_RULES.protectedSidecars,
     );
-    await writeExclusiveJson(values.output, {
-      schemaVersion: 1,
-      operation: "calibre-sidecar-snapshot",
-      entries,
+    await writeExclusiveJson(
+      values.output,
+      {
+        schemaVersion: 1,
+        operation: "calibre-sidecar-snapshot",
+        entries,
+      },
+      writeOpts,
+    );
+  } else if (positionals[0] === "partition") {
+    check(Boolean(values["input-dir"]), "Supply --input-dir INBOX_DIR");
+    check(Boolean(values["work-dir"]), "Supply --work-dir WORK_DIR");
+    const plan = await partitionBooks({
+      inputDir: values["input-dir"]!,
+      workDir: values["work-dir"]!,
+      runId: values["run-id"],
+      snapshotPath: values.snapshot,
+      compact: writeOpts.compact,
     });
+    await writeExclusiveJson(values.output, plan, writeOpts);
+  } else if (positionals[0] === "merge") {
+    const inputs = values.input ?? [];
+    check(inputs.length > 0, "Supply one or more --input WORKER_REPORT.json");
+    const merged = await mergeDeliveryReports(inputs);
+    if (!merged.ok) {
+      process.stdout.write(
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            operation: "delivery-merge",
+            ok: false,
+            issues: merged.issues,
+          },
+          null,
+          writeOpts.compact ? undefined : 2,
+        ) + "\n",
+      );
+      process.exitCode = 1;
+      return;
+    }
+    await writeExclusiveJson(values.output, merged.report, writeOpts);
   } else if (positionals[0] === "verify-naming") {
     check(Boolean(values.plan), "Supply --plan NAMING_PLAN.json");
     const result = await verifyNamingPlan(values.plan!, values.directory);
-    await writeExclusiveJson(values.output, result);
+    await writeExclusiveJson(values.output, result, writeOpts);
     if (!result.ok) process.exitCode = 1;
   } else if (positionals[0] === "audit") {
-    check(Boolean(values.input), "Supply --input REPORT.json");
-    const result = await auditDelivery(values.input!, values.before);
+    const inputs = values.input ?? [];
+    check(inputs.length === 1, "Supply --input REPORT.json");
+    const reportPath = inputs[0]!;
+    const result = await auditDelivery(reportPath, values.before);
     if (values["report-md"]) {
-      const rawInput = await readInput(values.input!);
+      const rawInput = await readInput(reportPath);
       const rawReport = object(rawInput.value) ? rawInput.value : {};
       await writeExclusiveText(
         values["report-md"],
         formatDeliveryMarkdown(result, rawReport),
       );
     }
-    await writeExclusiveJson(values.output, result);
+    await writeExclusiveJson(values.output, result, writeOpts);
     if (!result.ok) process.exitCode = 1;
   } else {
-    check(false, "Choose snapshot, verify-naming, or audit; see --help");
+    check(
+      false,
+      "Choose snapshot, partition, merge, verify-naming, or audit; see --help",
+    );
   }
 }
 

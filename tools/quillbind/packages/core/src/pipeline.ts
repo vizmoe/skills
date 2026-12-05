@@ -7,8 +7,13 @@ import { preflightBook } from "./preflight.js";
 import { publicationFromBook } from "./publication.js";
 import { renderPublication } from "./render.js";
 import { pack, compressionReport } from "./zip.js";
-import { validateInspectedEpub, compatibilityLint } from "./validate.js";
-import { runInspectedQa } from "./qa.js";
+import type { Browser } from "@playwright/test";
+import {
+  validateInternal,
+  checkEpubConformance,
+  compatibilityLint,
+} from "./validate.js";
+import { runInspectedQa, type SharedBrowserHandle } from "./qa.js";
 import { browserPath } from "./qa-environment.js";
 import { runAce, aceExecutable } from "./ace.js";
 import { inspectBytes, type EpubInspection } from "./epub.js";
@@ -28,70 +33,103 @@ import {
 import { convertChineseContent } from "./chinese-conversion.js";
 import { convertWithLock } from "./conversion-lock.js";
 
-export async function doctor() {
+type DoctorCheck = {
+  tool: string;
+  status: "pass" | "fail";
+  version?: string;
+  detail?: string;
+};
+type DoctorReport = {
+  status: "pass" | "fail";
+  version: string;
+  checks: DoctorCheck[];
+};
+
+let cachedPassingDoctor: { key: string; report: DoctorReport } | undefined;
+
+export async function doctor(): Promise<DoctorReport> {
+  const envKey = `${process.platform}:${process.env.CODEX_SANDBOX ?? ""}`;
+  if (cachedPassingDoctor?.key === envKey) return cachedPassingDoctor.report;
   const toolchain = await readJson<{
     node: string;
     java: { version: string };
     epubcheck: { version: string };
   }>(path.join(repoRoot, "standards/tools.lock.json"));
-  const checks: {
-    tool: string;
-    status: "pass" | "fail";
-    version?: string;
-    detail?: string;
-  }[] = [];
-  checks.push({
-    tool: "node",
-    status: process.versions.node === toolchain.node ? "pass" : "fail",
-    version: process.versions.node,
-    detail: `Pinned runtime: ${toolchain.node}`,
-  });
-  try {
-    const java = await run(await javaExecutable(), ["-version"], {
-      timeout: 10000,
-    });
-    const expected = toolchain.java.version;
-    checks.push({
-      tool: "java",
-      status:
-        java.exitCode === 0 && java.stderr.includes(`version "${expected}"`)
-          ? "pass"
-          : "fail",
-      version: java.stderr.split("\n")[0],
-    });
-  } catch (error) {
-    checks.push({ tool: "java", status: "fail", detail: String(error) });
-  }
   const epubcheckPath = path.join(
     repoRoot,
     `.cache/tools/epubcheck-${toolchain.epubcheck.version}/epubcheck.jar`,
   );
-  checks.push({
-    tool: "epubcheck",
-    status: (await exists(epubcheckPath)) ? "pass" : "fail",
-  });
-  try {
-    checks.push({
-      tool: "ace",
-      status: (await exists(aceExecutable())) ? "pass" : "fail",
-    });
-  } catch (error) {
-    checks.push({ tool: "ace", status: "fail", detail: String(error) });
-  }
-  try {
-    await browserPath();
-    checks.push({ tool: "chromium", status: "pass" });
-  } catch (error) {
-    checks.push({ tool: "chromium", status: "fail", detail: String(error) });
-  }
-  return {
-    status: checks.every((c) => c.status === "pass")
-      ? ("pass" as const)
-      : ("fail" as const),
+  const nodeCheck: DoctorCheck = {
+    tool: "node",
+    status: process.versions.node === toolchain.node ? "pass" : "fail",
+    version: process.versions.node,
+    detail: `Pinned runtime: ${toolchain.node}`,
+  };
+  const [javaCheck, epubcheckCheck, aceCheck, chromiumCheck] =
+    await Promise.all([
+      (async (): Promise<DoctorCheck> => {
+        try {
+          const java = await run(await javaExecutable(), ["-version"], {
+            timeout: 10000,
+          });
+          const expected = toolchain.java.version;
+          return {
+            tool: "java",
+            status:
+              java.exitCode === 0 &&
+              java.stderr.includes(`version "${expected}"`)
+                ? "pass"
+                : "fail",
+            version: java.stderr.split("\n")[0],
+          };
+        } catch (error) {
+          return { tool: "java", status: "fail", detail: String(error) };
+        }
+      })(),
+      (async (): Promise<DoctorCheck> => ({
+        tool: "epubcheck",
+        status: (await exists(epubcheckPath)) ? "pass" : "fail",
+      }))(),
+      (async (): Promise<DoctorCheck> => {
+        try {
+          return {
+            tool: "ace",
+            status: (await exists(aceExecutable())) ? "pass" : "fail",
+          };
+        } catch (error) {
+          return { tool: "ace", status: "fail", detail: String(error) };
+        }
+      })(),
+      (async (): Promise<DoctorCheck> => {
+        try {
+          await browserPath();
+          return { tool: "chromium", status: "pass" };
+        } catch (error) {
+          return { tool: "chromium", status: "fail", detail: String(error) };
+        }
+      })(),
+    ]);
+  const checks: DoctorCheck[] = [
+    nodeCheck,
+    javaCheck,
+    epubcheckCheck,
+    aceCheck,
+    chromiumCheck,
+  ];
+  const report: DoctorReport = {
+    status: checks.every((c) => c.status === "pass") ? "pass" : "fail",
     version: VERSION,
     checks,
   };
+  if (report.status === "pass") cachedPassingDoctor = { key: envKey, report };
+  return report;
 }
+
+async function unwrapSettled<T>(outcome: PromiseSettledResult<T>): Promise<T> {
+  if (outcome.status === "rejected") throw outcome.reason;
+  return outcome.value;
+}
+
 export async function releaseGates(
   candidate: string,
   reports: string,
@@ -101,62 +139,68 @@ export async function releaseGates(
     qa?: QaOptions;
     inspection?: EpubInspection;
     byteLength?: number;
+    browser?: Browser;
+    sharedBrowser?: SharedBrowserHandle;
   } = {},
 ) {
   checkAbort(options.signal);
-  const check = <T>(id: string, run: () => Promise<T>) =>
-    options.reporter ? options.reporter.check(id, run) : run();
+  const check = <T>(id: string, operation: () => Promise<T>) =>
+    options.reporter ? options.reporter.check(id, operation) : operation();
   let inspection: EpubInspection | undefined = options.inspection;
-  const validation = await check("conformance", async () => {
-    if (inspection) {
-      return validateInspectedEpub(candidate, inspection, {
-        reports,
-        signal: options.signal,
-      });
-    }
+  let internal: ReturnType<typeof validateInternal>;
+  if (inspection) {
+    internal = validateInternal(inspection);
+  } else {
     const bytes = await readSourceFile(candidate);
     try {
       inspection = inspectBytes(bytes, true);
+      internal = validateInternal(inspection);
     } catch {
-      // Preserve structured internal-validation diagnostics for malformed archives.
-      return validateInspectedEpub(candidate, bytes, {
-        reports,
-        signal: options.signal,
-      });
+      internal = validateInternal(bytes);
     }
-    return validateInspectedEpub(candidate, inspection, {
-      reports,
-      signal: options.signal,
-    });
-  });
+  }
+  if (internal.status === "fail" || !inspection) {
+    const failed = await check("conformance", async () => ({
+      status: "fail" as const,
+      internal,
+    }));
+    fail("VALIDATION_FAILED", "EPUB validation failed", failed);
+  }
+  // Internal structural/safety validation passed; run the independent external gates concurrently.
+  const [externalOutcome, aceOutcome, qaOutcome, appleOutcome, kindleOutcome] =
+    await Promise.allSettled([
+      checkEpubConformance(candidate, { reports, signal: options.signal }),
+      runAce(candidate, reports, options.signal),
+      runInspectedQa(candidate, inspection, {
+        ...options.qa,
+        reports: path.join(reports, "qa"),
+        signal: options.signal,
+        browser: options.browser,
+        sharedBrowser: options.sharedBrowser,
+      }),
+      compatibilityLint(inspection, "apple-books"),
+      compatibilityLint(inspection, "kindle"),
+    ]);
+  const validation = await check("conformance", async () => ({
+    ...(await unwrapSettled(externalOutcome)),
+    internal,
+  }));
   if (validation.status === "fail")
     fail("VALIDATION_FAILED", "EPUB validation failed", validation);
-  const ace = await check("accessibility", () =>
-    runAce(candidate, reports, options.signal),
-  );
+  const ace = await check("accessibility", () => unwrapSettled(aceOutcome));
   if (ace.status === "fail")
     fail("ACCESSIBILITY_FAILED", "Ace accessibility checks failed", ace);
-  const qa = await check("browser", () =>
-    runInspectedQa(candidate, inspection!, {
-      ...options.qa,
-      reports: path.join(reports, "qa"),
-      signal: options.signal,
-    }),
-  );
+  const qa = await check("browser", () => unwrapSettled(qaOutcome));
   if (qa.status === "fail")
     fail("QA_FAILED", "Browser QA failed", qa.diagnostics);
-  const apple = await check("apple-books", () =>
-    compatibilityLint(inspection!, "apple-books"),
-  );
-  const kindle = await check("kindle", () =>
-    compatibilityLint(inspection!, "kindle"),
-  );
+  const apple = await check("apple-books", () => unwrapSettled(appleOutcome));
+  const kindle = await check("kindle", () => unwrapSettled(kindleOutcome));
   if (apple.status === "fail" || kindle.status === "fail")
     fail("COMPATIBILITY_FAILED", "Platform technical lint failed", {
       apple,
       kindle,
     });
-  const compression = compressionReport(inspection!.entries);
+  const compression = compressionReport(inspection.entries);
   return {
     compression,
     validation,

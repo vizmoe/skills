@@ -134,6 +134,7 @@ export async function runAuthoringCommand(
     case "validate":
       return {
         output: await validateEpub(required(subcommand, "EPUB file"), {
+          reports: values.reports,
           signal,
         }),
       };
@@ -141,6 +142,7 @@ export async function runAuthoringCommand(
       return {
         output: await runQa(required(subcommand, "EPUB file"), {
           ...qaOptions(values["qa-coverage"]),
+          reports: values.reports,
           signal,
         }),
       };

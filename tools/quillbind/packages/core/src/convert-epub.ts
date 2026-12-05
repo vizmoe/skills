@@ -18,6 +18,7 @@ export async function convertEpub(
   options: ConversionOptions & {
     output: string;
     theme?: BookTheme;
+    lockPath?: string;
     /** Convert vertical-writing layouts to horizontal-tb (defaults to true for target "china"). */
     horizontalize?: boolean;
   },
@@ -73,7 +74,9 @@ export async function convertEpub(
       convertWithLock(
         bytes,
         options,
-        `${path.resolve(file)}.${options.target}.conversion.lock.json`,
+        options.lockPath
+          ? path.resolve(options.lockPath)
+          : `${path.resolve(file)}.${options.target}.conversion.lock.json`,
       ),
     );
     checkAbort(options.signal);

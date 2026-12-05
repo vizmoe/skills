@@ -20,18 +20,22 @@ import { readSourceFile } from "./files.js";
 import { stable } from "./json.js";
 import { repoRoot } from "./runtime.js";
 
-const comicFields = new Set(
-  elements(
-    xml(
-      readFileSync(
-        path.join(repoRoot, "standards/comicinfo/ComicInfo-2.0.xsd"),
-        "utf8",
+let cachedComicFields: Set<string> | undefined;
+function getComicFields(): Set<string> {
+  cachedComicFields ??= new Set(
+    elements(
+      xml(
+        readFileSync(
+          path.join(repoRoot, "standards/comicinfo/ComicInfo-2.0.xsd"),
+          "utf8",
+        ),
       ),
-    ),
-    "element",
-    "http://www.w3.org/2001/XMLSchema",
-  ).map((node) => attr(node, "name")),
-);
+      "element",
+      "http://www.w3.org/2001/XMLSchema",
+    ).map((node) => attr(node, "name")),
+  );
+  return cachedComicFields;
+}
 const decision = z
   .object({ key: z.string(), evidence: z.string().trim().min(1) })
   .strict();
@@ -97,7 +101,7 @@ export function auditRatings(
       format === "cbz"
         ? /age.?rating/i.test(label) ||
           (!node.namespaceURI &&
-            comicFields.has(label) &&
+            getComicFields().has(label) &&
             label !== "CommunityRating")
         : !opfMeta ||
           /age.?rating/i.test(label) ||

@@ -185,9 +185,28 @@ export type { BilingualRenderResult } from "./bilingual-build.js";
 export {
   conversionTarget,
   conversionTargets,
+  normalizeZhconvertGlossary,
+  parseZhconvertGlossaryText,
+  readZhconvertGlossaryFile,
+  resolveBookGlossary,
   zhconvertNotice,
 } from "./zhconvert.js";
-export type { ConversionTarget, ConversionOptions } from "./zhconvert.js";
+export type {
+  ConversionTarget,
+  ConversionOptions,
+  ZhconvertGlossary,
+  NormalizedZhconvertGlossary,
+} from "./zhconvert.js";
+export {
+  detectChineseScript,
+  detectVerticalLayout,
+  horizontalizeEpub,
+  horizontalizeEpubBytes,
+} from "./horizontalize.js";
+export type {
+  ChineseScriptDetection,
+  VerticalLayoutReport,
+} from "./horizontalize.js";
 export {
   collectMetadataZhconvert,
   readMetadataZhconvertLock,
@@ -245,6 +264,7 @@ export const formats = {
     "link-notes",
     "repair",
     "repair-directory",
+    "horizontalize",
     "convert",
     "enrich",
     "split-plan",

@@ -10,6 +10,7 @@ import {
   preflightBook,
   prepareBook,
   previewBook,
+  readZhconvertGlossaryFile,
   runQa,
   schemaJson,
   taxonomy,
@@ -32,8 +33,8 @@ export const AUTHORING_HELP = {
   ],
   workflow: [
     "quillbind preflight <book-directory> [--qa-coverage full|stratified]",
-    "quillbind build <book-directory> [--to simplified|traditional|china|taiwan|hongkong] [--online]",
-    "quillbind preview <book-directory> [--to TARGET] [--online]",
+    "quillbind build <book-directory> [--to china|simplified|traditional|taiwan|hongkong] [--glossary FILE] [--online]",
+    "quillbind preview <book-directory> [--to TARGET] [--glossary FILE] [--online]",
     "quillbind inspect <file.epub> [--summary]",
     "quillbind validate|qa <file.epub>",
   ],
@@ -104,7 +105,13 @@ export async function runAuthoringCommand(
         }),
       };
     case "build":
-    case "preview":
+    case "preview": {
+      const glossary = values.glossary
+        ? await readZhconvertGlossaryFile(values.glossary)
+        : undefined;
+      if (glossary && !values.to) {
+        fail("ARGUMENT_REQUIRED", "--glossary requires --to TARGET");
+      }
       return {
         output: await (command === "preview" ? previewBook : buildBook)(
           required(subcommand, "book directory"),
@@ -113,11 +120,17 @@ export async function runAuthoringCommand(
             online: values.online,
             qa: qaOptions(values["qa-coverage"]),
             ...(values.to
-              ? { conversion: { target: conversionTarget(values.to) } }
+              ? {
+                  conversion: {
+                    target: conversionTarget(values.to),
+                    ...(glossary ? { glossary } : {}),
+                  },
+                }
               : {}),
           },
         ),
       };
+    }
     case "validate":
       return {
         output: await validateEpub(required(subcommand, "EPUB file"), {

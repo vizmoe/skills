@@ -8,11 +8,13 @@ import {
   convertPdfToEpub,
   enrichEpub,
   formatInspection,
+  horizontalizeEpub,
   inspectEpub,
   inspectionSummary,
   isKindlePath,
   isPdfPath,
   linkEpubNotes,
+  readZhconvertGlossaryFile,
   repairDirectory,
   repairEpub,
   splitEpub,
@@ -36,10 +38,11 @@ export const EPUB_HELP = {
     "quillbind epub link-notes <file.epub> [--output linked.epub] [--plan plan.json] [--dry-run] [--reports DIRECTORY]",
     "quillbind epub repair <file.epub> --output repaired.epub [--reports DIRECTORY]",
     "quillbind epub repair-directory <directory> --output <directory> [--jobs 2]",
+    "quillbind epub horizontalize <file.epub> --output horizontal.epub [--reports DIRECTORY]",
   ],
   transform: [
     "quillbind epub enrich <file.epub> --bookwalker LOCK.json --output enriched.epub",
-    "quillbind epub convert <file.epub|file.mobi|file.azw3|file.pdf> [--theme literature|technical] [--spec SPEC.json] [--verification VER.json] [--render-manifest MANIFEST.json] [--to simplified|traditional|china|taiwan|hongkong] --output converted.epub [--online]",
+    "quillbind epub convert <file.epub|file.mobi|file.azw3|file.pdf> [--theme literature|technical] [--spec SPEC.json] [--verification VER.json] [--render-manifest MANIFEST.json] [--to china|simplified|traditional|taiwan|hongkong] [--glossary FILE] [--keep-vertical] --output converted.epub [--online]",
   ],
 } as const;
 
@@ -112,12 +115,23 @@ export async function runEpubCommand(ctx: CliContext): Promise<CommandResult> {
           signal,
         }),
       };
+    case "horizontalize":
+      return {
+        output: await horizontalizeEpub(file, {
+          output: required(values.output, "--output"),
+          reports: values.reports,
+          signal,
+        }),
+      };
     case "convert": {
       if (parsedTheme && !isPdfPath(file) && !isKindlePath(file))
         fail(
           "ARGUMENT_CONFLICT",
           "--theme applies only to PDF or CSS-less Kindle conversions; existing EPUBs preserve their stylesheets",
         );
+      const glossary = values.glossary
+        ? await readZhconvertGlossaryFile(values.glossary)
+        : undefined;
       return {
         output: isPdfPath(file)
           ? await convertPdfToEpub(file, required(values.output, "--output"), {
@@ -126,6 +140,7 @@ export async function runEpubCommand(ctx: CliContext): Promise<CommandResult> {
               verification: values.verification,
               renderManifest: values["render-manifest"],
               to: values.to ? conversionTarget(values.to) : undefined,
+              glossary,
               online: values.online,
               reports: values.reports,
               signal,
@@ -139,6 +154,8 @@ export async function runEpubCommand(ctx: CliContext): Promise<CommandResult> {
               })
             : await convertEpub(file, {
                 target: conversionTarget(required(values.to, "--to")),
+                glossary,
+                horizontalize: values["keep-vertical"] ? false : undefined,
                 output: required(values.output, "--output"),
                 theme: parsedTheme,
                 signal,

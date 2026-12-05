@@ -32,7 +32,7 @@ import {
   validateInternal,
 } from "../validate.js";
 import { relative } from "../xhtml.js";
-import type { ConversionTarget } from "../zhconvert.js";
+import type { ConversionTarget, ZhconvertGlossary } from "../zhconvert.js";
 import { pack } from "../zip.js";
 import {
   buildBookNoteRegistry,
@@ -297,6 +297,7 @@ export async function buildEpubFromPdfSpec(
     renderManifest?: string | PdfRenderManifest;
     release?: boolean;
     to?: ConversionTarget;
+    glossary?: ZhconvertGlossary;
     online?: boolean;
     reports?: string;
     signal?: AbortSignal;
@@ -415,6 +416,7 @@ export async function buildEpubFromPdfSpec(
       }
       const converted = await convertEpub(candidate, {
         target: options.to,
+        glossary: options.glossary,
         output,
         online: options.online,
         signal: options.signal,
@@ -626,6 +628,7 @@ export async function convertPdfToEpub(
     renderManifest?: string;
     release?: boolean;
     to?: ConversionTarget;
+    glossary?: ZhconvertGlossary;
     online?: boolean;
     reports?: string;
     signal?: AbortSignal;
@@ -655,6 +658,7 @@ export async function convertPdfToEpub(
       renderManifest: options.renderManifest,
       release: options.release,
       to: options.to,
+      glossary: options.glossary,
       online: options.online,
       reports: options.reports,
       signal: options.signal,
@@ -727,6 +731,7 @@ export async function convertPdfToEpub(
       renderManifest: options.renderManifest,
       release: options.release,
       to: options.to,
+      glossary: options.glossary,
       online: options.online,
       reports: options.reports,
       signal: options.signal,

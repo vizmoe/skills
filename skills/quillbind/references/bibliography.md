@@ -119,11 +119,11 @@ Parsed directly by [scripts/skill-rules.ts](../scripts/skill-rules.ts) and verif
 ```
 
 ```sh
-node <skill-directory>/scripts/quillbind.ts metadata zhconvert fields.json --to china --output zhconvert.lock.json --online --json
-node <skill-directory>/scripts/quillbind.ts metadata zhconvert fields.json --to china --output zhconvert.lock.json --json
+node <skill-directory>/scripts/quillbind.ts metadata zhconvert fields.json --to china [--glossary <glossary.json|glossary.txt>] --output zhconvert.lock.json --online --json
+node <skill-directory>/scripts/quillbind.ts metadata zhconvert fields.json --to china [--glossary <glossary.json|glossary.txt>] --output zhconvert.lock.json --json
 ```
 
-Use `metadata zhconvert` (`https://zhconvert.org/`, `converter: China`, `language: zh-Hans-CN`) rather than manual or LLM-guessed character conversion; pass only Chinese titles, Chinese synopses, Chinese series names and Chinese-sphere author names (never Japanese or English author names). Book body text and `dc:language` / `LanguageISO` remain untouched during metadata maintenance unless full-book [Chinese conversion](conversion.md#chinese-script-and-regional-vocabulary) is separately requested. Record `zhconvertLock` in the delivery report so `scripts/delivery-audit.ts audit` verifies the immutable lock on disk.
+Use `metadata zhconvert` (`https://zhconvert.org/`, `converter: China`, `language: zh-Hans-CN`) rather than manual or LLM-guessed character conversion; pass only Chinese titles, Chinese synopses, Chinese series names and Chinese-sphere author names (never Japanese or English author names), supplying `--glossary` whenever custom proper-noun replacements are needed. For Traditional Chinese books, also run full-book [Chinese conversion and vertical-to-horizontal layout](conversion.md#chinese-script-custom-glossary-and-vertical-to-horizontal-layout) so body text and `dc:language` become `zh-Hans-CN`. Record `zhconvertLock` in the delivery report so `scripts/delivery-audit.ts audit` verifies the immutable lock on disk.
 
 ## Self-made and non-retail editions
 

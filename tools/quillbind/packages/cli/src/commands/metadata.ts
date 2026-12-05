@@ -33,7 +33,7 @@ export const METADATA_HELP = [
   "quillbind metadata bookwalker-search QUERY.json --output LOCK.json [--online]",
   "quillbind metadata catalog QUERY.json --output LOCK.json [--online]",
   "quillbind metadata edition SELECTION.json --output LOCK.json [--online|--page saved.html]",
-  "quillbind metadata zhconvert INPUT.json [--to china|simplified|traditional|taiwan|hongkong] --output LOCK.json [--online]",
+  "quillbind metadata zhconvert INPUT.json [--to china|simplified|traditional|taiwan|hongkong] [--glossary FILE] --output LOCK.json [--online]",
   "quillbind metadata cover-fetch SELECTION.json --output cover.jpg|cover.png [--lock cover.lock.json] [--online]",
   "quillbind metadata resolve <book-directory> [--online]",
   "quillbind metadata bibliography-audit <file.epub|file.cbz> [--output plan.json]",
@@ -157,8 +157,8 @@ export async function runMetadataCommand(
         values,
         positionals,
         3,
-        new Set(["json", "output", "online", "to"]),
-        "metadata zhconvert accepts one input file, --output, optional --to and optional --online",
+        new Set(["json", "output", "online", "to", "glossary"]),
+        "metadata zhconvert accepts one input file, --output, optional --to, optional --glossary and optional --online",
       );
       return {
         output: await resolveMetadataZhconvert(
@@ -166,6 +166,7 @@ export async function runMetadataCommand(
           {
             output: required(values.output, "--output lock.json"),
             target: values.to ? conversionTarget(values.to) : undefined,
+            glossary: values.glossary,
             online: values.online,
             signal,
           },

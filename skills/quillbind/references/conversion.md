@@ -26,14 +26,27 @@ DRM-protected or encrypted Kindle files fail with `MOBI_ENCRYPTED`; never strip 
 
 To translate an `.epub` into a bilingual (or explicitly requested target-only) edition without external API keys — using coverage-complete DOM partitioning, atomic inline markers, `coordinator`-reviewed classification ledgers, dedicated `worker` subagent shards, independent `verifier` sign-off, and `lintCss`-compliant styling — follow [bilingual EPUB translation](bilingual-translation.md) and [parallel subagent workflow](parallel-workflow.md).
 
-## Chinese script and regional vocabulary
+## Chinese script, custom glossary, and vertical-to-horizontal layout
 
-Use `build <book-directory> --to simplified|traditional|china|taiwan|hongkong --json` for Markdown. Optional `conversion.target` in `book.yaml` persists the choice; `--to` wins. `preview` accepts the same options for a single-render author candidate. Existing EPUB 3, MOBI or AZW3 files use `epub convert <source.epub|source.mobi|source.azw3> --to <target> --output <new.epub> --json`. For metadata-only `zh-cn` normalization (Chinese work titles, synopses, series names and Chinese-sphere author names without altering book body text), use `metadata zhconvert <fields.json> --to china --output <zhconvert.lock.json> [--online] --json` per [Chinese metadata normalization](bibliography.md#chinese-metadata-normalization). Run through the skill helper; check `doctor` before release work. EPUB 2 needs a publication repair upgrade first.
+All Traditional Chinese ebooks (`chineseScript: "traditional"` or `zh-Hant`/`zh-TW`/`zh-HK`/`zh-MO`) are converted to **Mainland Simplified Chinese** (`zh-Hans-CN`, converter `China`) via [繁化姬](https://zhconvert.org/), and all vertical-writing ebooks (`verticalLayout.isVertical: true`, e.g., `writing-mode: vertical-rl` or CJK `page-progression-direction="rtl"`) are converted to **horizontal writing** (`horizontal-tb` / `page-progression-direction="ltr"`). 本程式使用了繁化姬的 API 服務；繁化姬商用必須付費。
 
-Follow the requested script and regional vocabulary; a repair or [general book organization](organization.md) request alone does not authorize full-book text conversion (general organization normalizes Chinese metadata only via `metadata zhconvert --to china`). The first conversion needs `--online` to fetch responses from [繁化姬](https://zhconvert.org/). 本程式使用了繁化姬的 API 服務；繁化姬商用必須付費。This sends eligible text and display metadata over HTTPS. Set `ZHCONVERT_API_KEY` in the environment only if required; keep credentials out of book files and reports.
+```sh
+# Convert Traditional Chinese EPUB (auto-horizontalizes vertical layouts in the same pass) with optional custom glossary:
+node <skill-directory>/scripts/quillbind.ts epub convert <source.epub> --to china [--glossary <glossary.json|glossary.txt>] --output <new.epub> --online --json
 
-Later runs are offline by default. Book locks live at `metadata/conversion.<target>.lock.json`; existing EPUB locks at `<source.epub>.<target>.conversion.lock.json`. Preserve the lock with the sources: it contains converted text, dictionary revision and input/output hashes. Missing or stale locks fail with an instruction to refresh explicitly using `--online`. A failed refresh preserves the saved lock. Fixed source, lock and toolchain support byte equality across runs; refreshing a changed dictionary can change text.
+# Convert an already-Simplified or non-Chinese vertical-writing EPUB to horizontal layout:
+node <skill-directory>/scripts/quillbind.ts epub horizontalize <source.epub> --output <new.epub> --json
 
-The primary language must be `zh` or `zh-*`. Conversion updates text, navigation, display metadata and Chinese language tags. Identifiers, dates, links, structure, images, fonts, styles, code, MathML, SVG, `translate="no"` and explicitly non-Chinese text are preserved. Artwork text stays in its original script. Existing EPUB output requires a new path.
+# Convert metadata fields only via ZhConvert with optional custom glossary:
+node <skill-directory>/scripts/quillbind.ts metadata zhconvert <fields.json> --to china [--glossary <glossary.json|glossary.txt>] --output <zhconvert.lock.json> --online --json
+```
 
-Read [quality.md](quality.md) before handoff. Release checks remain mandatory. Report the target, dictionary revision, lock source and current operation outcome from `conversion.json` and its summary; preview returns its conversion evidence directly in CLI JSON.
+**Custom proper-noun replacement glossary (`--glossary <FILE>` / `book.yaml` `conversion.glossary`)**: maps directly onto ZhConvert's `userPreReplace`, `userPostReplace`, and `userProtectReplace` API parameters. Accepts either JSON (`{ "preReplace": {...}, "postReplace": {...}, "protect": [...] }`) or plain text (`#` comments, `[pre]`/`[post]`/`[protect]` headers defaulting to `[post]`, `source=target` lines for pre/post and one term per line for protect). The glossary SHA-256 is bound into conversion and metadata locks so changing a glossary forces an explicit `--online` refresh.
+
+Markdown books use `build <book-directory> --to china|simplified|traditional|taiwan|hongkong [--glossary <FILE>] --json` (or `conversion.target` + `conversion.glossary` in `book.yaml`). EPUB 2 sources are upgraded to EPUB 3.4 via `epub repair` first.
+
+Later runs are offline by default. Book locks live at `metadata/conversion.<target>.lock.json`; existing EPUB locks at `<source.epub>.<target>.conversion.lock.json`. Missing or stale locks fail until explicitly refreshed with `--online`. Set `ZHCONVERT_API_KEY` in the environment only if required; keep credentials out of book files and reports.
+
+The primary language must be `zh` or `zh-*` for ZhConvert. Text, navigation, display metadata and Chinese language tags are updated; identifiers, dates, links, structure, images, fonts, styles, code, MathML, SVG, `translate="no"` and explicitly non-Chinese text are preserved. Vertical-to-horizontal conversion rewrites OPF `page-progression-direction="rtl"` → `"ltr"` (non-RTL scripts only), `primary-writing-mode`, CSS/inline `writing-mode: vertical-*` → `horizontal-tb`, strips `text-orientation`/`text-combine-upright`, flips CJK `dir="rtl"` → `"ltr"`, and normalizes Unicode vertical presentation forms (`U+FE10`–`U+FE48`) while preserving true RTL languages (`ar`/`he`/`fa`/`ur`).
+
+Read [quality.md](quality.md) before handoff. Release checks remain mandatory.

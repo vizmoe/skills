@@ -10,7 +10,10 @@ import {
   ZhconvertSession,
   conversionTarget,
   conversionTargets,
+  normalizeZhconvertGlossary,
+  readZhconvertGlossaryFile,
   type ConversionTarget,
+  type ZhconvertGlossary,
 } from "./zhconvert.js";
 
 const han = /\p{Script=Han}/u;
@@ -33,6 +36,10 @@ export const metadataZhconvertLockSchema = z.strictObject({
   converter: z.string().min(1),
   language: z.string().min(1),
   inputSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  glossarySha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
   revision: z.string().min(1).nullable(),
   sourceFields: z.record(z.string().min(1), z.string()),
   fields: z.record(z.string().min(1), z.string()),
@@ -51,10 +58,12 @@ export type MetadataZhconvertLock = z.infer<typeof metadataZhconvertLockSchema>;
 function normalizeInput(
   raw: unknown,
   overrideTarget?: ConversionTarget,
+  glossary?: ZhconvertGlossary,
 ): {
   target: ConversionTarget;
   sourceFields: Record<string, string>;
   inputSha256: string;
+  glossarySha256: string | null;
 } {
   const parsed = metadataZhconvertInputSchema.safeParse(raw);
   if (!parsed.success) {
@@ -76,8 +85,15 @@ function normalizeInput(
   const sourceFields = Object.fromEntries(
     keys.map((key) => [key, parsed.data.fields[key]]),
   );
-  const inputSha256 = sha256(stable({ target, fields: sourceFields }));
-  return { target, sourceFields, inputSha256 };
+  const glossarySha256 = normalizeZhconvertGlossary(glossary).sha256;
+  const inputSha256 = sha256(
+    stable(
+      glossarySha256
+        ? { target, fields: sourceFields, glossarySha256 }
+        : { target, fields: sourceFields },
+    ),
+  );
+  return { target, sourceFields, inputSha256, glossarySha256 };
 }
 
 /** Convert metadata fields via https://zhconvert.org/ and return an immutable digest-bound lock. */
@@ -85,18 +101,21 @@ export async function collectMetadataZhconvert(
   input: unknown,
   options: {
     target?: ConversionTarget;
+    glossary?: ZhconvertGlossary;
     signal?: AbortSignal;
     apiKey?: string;
     fetcher?: typeof fetch;
   } = {},
 ): Promise<MetadataZhconvertLock> {
-  const { target, sourceFields, inputSha256 } = normalizeInput(
+  const { target, sourceFields, inputSha256, glossarySha256 } = normalizeInput(
     input,
     options.target,
+    options.glossary,
   );
   const keys = Object.keys(sourceFields);
   const session = new ZhconvertSession({
     target,
+    glossary: options.glossary,
     online: true,
     signal: options.signal,
     apiKey: options.apiKey,
@@ -118,6 +137,7 @@ export async function collectMetadataZhconvert(
     converter: report.converter,
     language: report.language,
     inputSha256,
+    ...(glossarySha256 ? { glossarySha256 } : {}),
     revision: report.revision,
     sourceFields,
     fields,
@@ -203,6 +223,7 @@ export async function resolveMetadataZhconvert(
   options: {
     output: string;
     target?: ConversionTarget;
+    glossary?: string | ZhconvertGlossary;
     online?: boolean;
     signal?: AbortSignal;
     apiKey?: string;
@@ -215,7 +236,15 @@ export async function resolveMetadataZhconvert(
   } catch {
     fail("ZHCONVERT_INPUT", "Invalid metadata zhconvert input JSON");
   }
-  const { target, inputSha256 } = normalizeInput(rawInput, options.target);
+  const resolvedGlossary =
+    typeof options.glossary === "string"
+      ? await readZhconvertGlossaryFile(options.glossary)
+      : options.glossary;
+  const { target, inputSha256 } = normalizeInput(
+    rawInput,
+    options.target,
+    resolvedGlossary,
+  );
   const output = path.resolve(options.output);
 
   if (!options.online) {
@@ -225,7 +254,7 @@ export async function resolveMetadataZhconvert(
     if (lock.target !== target || lock.inputSha256 !== inputSha256) {
       fail(
         "ZHCONVERT_LOCK_STALE",
-        "Metadata zhconvert input or target changed; create a new online lock",
+        "Metadata zhconvert input, target, or glossary changed; create a new online lock",
       );
     }
     return {
@@ -237,6 +266,7 @@ export async function resolveMetadataZhconvert(
       converter: lock.converter,
       language: lock.language,
       revision: lock.revision,
+      ...(lock.glossarySha256 ? { glossarySha256: lock.glossarySha256 } : {}),
       fields: lock.fields,
       lock: output,
       digest: lock.digest,
@@ -246,6 +276,7 @@ export async function resolveMetadataZhconvert(
 
   const lock = await collectMetadataZhconvert(rawInput, {
     target,
+    glossary: resolvedGlossary,
     signal: options.signal,
     apiKey: options.apiKey,
     fetcher: options.fetcher,
@@ -277,6 +308,7 @@ export async function resolveMetadataZhconvert(
     converter: lock.converter,
     language: lock.language,
     revision: lock.revision,
+    ...(lock.glossarySha256 ? { glossarySha256: lock.glossarySha256 } : {}),
     fields: lock.fields,
     lock: output,
     digest: lock.digest,

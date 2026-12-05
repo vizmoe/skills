@@ -151,6 +151,8 @@ describe("reference rule table parser", () => {
       "split-anthologies",
       "convert-formats",
       "inspect-and-repair",
+      "convert-traditional-to-simplified",
+      "convert-vertical-to-horizontal",
       "supplement-bibliography",
       "clean-ratings",
       "align-tags",
@@ -174,9 +176,8 @@ describe("reference rule table parser", () => {
     expect(splitOrder!).toBeLessThan(bibOrder!);
     expect(splitOrder!).toBeLessThan(seriesOrder!);
     expect(organization.optInActions).toEqual({
-      "full-book-zhconvert": "opt-in-only",
+      "non-china-zhconvert": "opt-in-only",
       "bilingual-translation": "opt-in-only",
-      "publication-release-upgrade": "opt-in-only",
       "execute-note-scripts": "opt-in-only",
       "markdown-or-novel-authoring": "opt-in-only",
       "pdf-ocr-inplace-repair": "opt-in-only",
@@ -1610,6 +1611,8 @@ describe("delivery audit helper", () => {
       "split-anthologies",
       "convert-formats",
       "inspect-and-repair",
+      "convert-traditional-to-simplified",
+      "convert-vertical-to-horizontal",
       "supplement-bibliography",
       "clean-ratings",
       "align-tags",
@@ -1626,8 +1629,8 @@ describe("delivery audit helper", () => {
         schemaVersion: 1,
         workflow: "general-organization",
         status: "completed",
-        actionsExecuted: [...requiredActions, "full-book-zhconvert"],
-        explicitlyRequestedActions: ["full-book-zhconvert"],
+        actionsExecuted: [...requiredActions, "non-china-zhconvert"],
+        explicitlyRequestedActions: ["non-china-zhconvert"],
         items: [
           {
             source: { path: boxsetPath, sha256: boxsetSha },
@@ -1639,6 +1642,15 @@ describe("delivery audit helper", () => {
             anthologyScreening: {
               disposition: "split-completed",
               evidence: ["Verified 2 volumes via NAV and copyright pages."],
+            },
+            scriptConversion: {
+              disposition: "converted-to-china",
+              provider: "https://zhconvert.org/",
+              target: "china",
+              glossarySha256: sha256("glossary"),
+            },
+            layoutConversion: {
+              disposition: "converted-to-horizontal",
             },
           },
           {
@@ -1751,6 +1763,15 @@ describe("delivery audit helper", () => {
               disposition: "split-completed",
               evidence: ["Split claimed with only one output."],
             },
+            scriptConversion: {
+              disposition: "converted-to-china",
+              provider: "https://other.example/",
+              target: "simplified",
+              glossarySha256: "not-a-sha",
+            },
+            layoutConversion: {
+              disposition: "bogus-layout",
+            },
           },
         ],
       }),
@@ -1770,6 +1791,10 @@ describe("delivery audit helper", () => {
       "ANTHOLOGY_SPLIT_BLOCKED",
       "INVALID_SPLIT_OUTPUTS",
       "ORIGINAL_NOT_DELETED",
+      "INVALID_ZHCONVERT_PROVIDER",
+      "INVALID_ZHCONVERT_TARGET",
+      "INVALID_GLOSSARY_SHA256",
+      "INVALID_LAYOUT_CONVERSION_DISPOSITION",
     ]) {
       expect(badCodes.has(expectedCode), `Expected ${expectedCode}`).toBe(true);
     }

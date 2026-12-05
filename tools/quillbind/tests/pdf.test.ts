@@ -5,7 +5,7 @@ import zlib from "node:zlib";
 import { chromium } from "@playwright/test";
 import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
-import { readPdfRules } from "../../../skills/quillbind/scripts/skill-rules.js";
+import { PDF_RULES } from "../../../skills/quillbind/scripts/rules.js";
 import { checkNotes } from "../packages/core/src/check-notes.js";
 import { inspectBytes } from "../packages/core/src/epub.js";
 import { sha256 } from "../packages/core/src/hash.js";
@@ -1411,14 +1411,11 @@ describe("PDF-to-EPUB 3.3 builder, non-destructive image restoration and P0-3/P0
     expect(report.edgeCorrelation).toBeGreaterThan(0.5);
     expect(report.output.width).toBeGreaterThanOrEqual(320);
 
-    // Every emitted operation prefix matches pdf.md "Image restoration policy"
-    const pdfRules = await readPdfRules(
-      path.resolve(repoRoot, "../../skills/quillbind/references"),
-    );
+    // Every emitted operation prefix matches PDF_RULES.imageOperations
     expect(report.operations.length).toBe(5);
     for (const op of report.operations) {
       const key = op.split(":")[0];
-      expect(pdfRules.imageOperations[key]?.allowed).toBe(true);
+      expect(PDF_RULES.imageOperations[key]?.allowed).toBe(true);
     }
 
     // Comparison 3-panel PNG and enhance JSON report exist on disk

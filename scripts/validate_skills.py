@@ -23,6 +23,61 @@ JS_REGEX = re.compile(r"/(?:\\.|[^/\\\n\[]|\[(?:\\.|[^\]\\\n])*\])*/[a-z]*")
 REGEX_PREDECESSORS = {"=", "(", "[", "{", ",", ":", ";", "!", "?", "&", "|", ">", "return", "throw", "case"}
 SCRIPT_SUFFIXES = {".js", ".cjs", ".mjs", ".ts", ".cts", ".mts"}
 TS_REMAP = {".js": ".ts", ".mjs": ".mts", ".cjs": ".cts"}
+ROOT_MANIFESTS = {"LICENSE", "package.json", "requirements.txt"}
+DATA_SUFFIXES = {".json", ".yaml", ".yml"}
+FRONTMATTER_ORDER = ("name", "description", "license", "compatibility", "metadata", "allowed-tools")
+HYPHENATED_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+)*$")
+PYTHON_NAME = re.compile(r"^(?:__init__|[a-z][a-z0-9_]*|[a-z0-9]+(?:-[a-z0-9]+)*)\.py$")
+
+
+def validate_frontmatter_order(skill: Path) -> None:
+    """SKILL.md frontmatter fields must follow the Agent Skills specification order."""
+    lines = (skill / SKILL_ENTRYPOINT).read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise ValueError(f"Missing YAML frontmatter in {skill / SKILL_ENTRYPOINT}")
+    keys: list[str] = []
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        match = re.match(r"^([A-Za-z0-9_-]+)\s*:", line)
+        if match:
+            keys.append(match.group(1))
+    known = [key for key in keys if key in FRONTMATTER_ORDER]
+    expected = sorted(known, key=FRONTMATTER_ORDER.index)
+    if known != expected:
+        raise ValueError(
+            f"Frontmatter field order violation in {skill / SKILL_ENTRYPOINT}: "
+            f"got {known}, expected {expected}"
+        )
+
+
+def validate_filenames(skill: Path) -> None:
+    """Bundled resources use lowercase hyphenated filenames (importable snake_case.py modules allowed)."""
+    skill = skill.resolve()
+    for entry in sorted(skill.rglob("*")):
+        if entry.name in GENERATED or entry.is_symlink():
+            continue
+        if entry.parent == skill and entry.name in ({SKILL_ENTRYPOINT} | ROOT_MANIFESTS):
+            continue
+        if entry.is_file() and entry.suffix == ".py":
+            if not PYTHON_NAME.match(entry.name):
+                raise ValueError(f"Invalid Python filename in skill (use lowercase hyphenated or snake_case): {entry}")
+            continue
+        if not HYPHENATED_NAME.match(entry.name):
+            raise ValueError(f"Non-hyphenated bundled filename in skill: {entry}")
+
+
+def validate_catalog_docs(root: Path, skills: list[Path]) -> None:
+    """Every catalog skill must have a human guide at docs/skills/<name>/README.md and an entry in README.md."""
+    root = root.resolve()
+    readme = root / "README.md"
+    readme_targets = {target for _, target, _ in links(readme)} if readme.is_file() else set()
+    for skill in skills:
+        guide = (root / "docs" / "skills" / skill.name / "README.md").resolve()
+        if not guide.is_file():
+            raise ValueError(f"Missing human skill guide: {guide}")
+        if readme.is_file() and guide not in readme_targets:
+            raise ValueError(f"Root README.md must link to {guide.relative_to(root).as_posix()}")
 
 
 def validate_license(skill: Path, project_license: Path, declared_license: str | None) -> None:
@@ -153,14 +208,87 @@ def _reachable_documents(graph: dict[Path, set[Path]], entrypoint: Path) -> set[
     return reached
 
 
+def _python_imported_files(skill: Path, source: Path) -> set[Path]:
+    resolved: set[Path] = set()
+    roots = _python_roots(skill, source)
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    for node in ast.walk(tree):
+        names: list[tuple[list[Path], str]] = []
+        if isinstance(node, ast.Import):
+            names.extend((roots, alias.name) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                directory = source.parent
+                for _ in range(node.level - 1):
+                    directory = directory.parent
+                names.append(([directory], node.module or ""))
+            elif node.module:
+                names.append((roots, node.module))
+        for search_roots, name in names:
+            if not name:
+                continue
+            top = name.split(".")[0]
+            if top in sys.stdlib_module_names:
+                continue
+            for directory in search_roots:
+                target = directory.joinpath(*name.split("."))
+                module = target.with_suffix(".py")
+                init = target / "__init__.py"
+                if module.resolve().is_relative_to(skill) and module.is_file():
+                    resolved.add(module.resolve())
+                elif init.resolve().is_relative_to(skill) and init.is_file():
+                    resolved.add(init.resolve())
+    return resolved
+
+
+def _js_imported_files(skill: Path, source: Path) -> set[Path]:
+    resolved: set[Path] = set()
+    for kind, specifier in javascript_imports(source):
+        if not specifier.startswith(("./", "../")):
+            continue
+        for candidate in _js_import_candidates(source, kind, specifier):
+            if candidate.resolve().is_relative_to(skill) and candidate.is_file():
+                resolved.add(candidate.resolve())
+                break
+    return resolved
+
+
 def _validate_resource_mentions(skill: Path, graph: dict[Path, set[Path]], reached: set[Path]) -> None:
-    # Scripts and data are often named inside fenced commands, so match mentions in the reachable text.
+    # Scripts and data are often named inside fenced commands, so match mentions in reachable docs,
+    # then expand transitively through local script imports and script-referenced bundled data files.
     mentions = "\n".join(document.read_text(encoding="utf-8") for document in sorted(graph))
-    for resource in sorted(skill.rglob("*")):
-        if not resource.is_file() or resource in reached or resource.name == "LICENSE":
+    all_files = sorted(path.resolve() for path in skill.rglob("*") if path.is_file())
+    reachable: set[Path] = set(reached)
+    for resource in all_files:
+        if resource.parent == skill and resource.name in ROOT_MANIFESTS:
+            reachable.add(resource)
             continue
         relative = resource.relative_to(skill).as_posix()
-        if relative not in mentions and resource.name not in mentions:
+        if relative in mentions or resource.name in mentions:
+            reachable.add(resource)
+
+    pending = [path for path in reachable if path.suffix == ".py" or path.suffix in SCRIPT_SUFFIXES]
+    visited_scripts: set[Path] = set()
+    while pending:
+        script = pending.pop()
+        if script in visited_scripts:
+            continue
+        visited_scripts.add(script)
+        imported = _python_imported_files(skill, script) if script.suffix == ".py" else _js_imported_files(skill, script)
+        script_text = script.read_text(encoding="utf-8")
+        for resource in all_files:
+            if resource.suffix in DATA_SUFFIXES and (
+                resource.relative_to(skill).as_posix() in script_text or resource.name in script_text
+            ):
+                imported.add(resource)
+        for target in imported:
+            if target not in reachable:
+                reachable.add(target)
+                if target.suffix == ".py" or target.suffix in SCRIPT_SUFFIXES:
+                    pending.append(target)
+
+    for resource in all_files:
+        if resource not in reachable:
             raise ValueError(f"Unreachable resource: {resource}")
 
 
@@ -425,6 +553,8 @@ def main() -> None:
     validate_distribution(skills, files)
     for skill in skills:
         subprocess.run([validator, "validate", str(skill)], check=True, timeout=30)
+        validate_frontmatter_order(skill)
+        validate_filenames(skill)
         validate_resources(skill)
         validate_dependencies(skill)
         properties = json.loads(subprocess.check_output(
@@ -432,6 +562,7 @@ def main() -> None:
         ))
         validate_license(skill, root / "LICENSE", properties.get("license"))
         print(f"Resource validation passed: {skill.name}")
+    validate_catalog_docs(root, skills)
     print(f"Repository link validation passed: {validate_documentation(root, files)} Markdown files")
 
 

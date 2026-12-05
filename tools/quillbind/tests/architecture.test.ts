@@ -62,6 +62,24 @@ describe("Keel architecture guard (check-architecture.ts)", () => {
     expect(codes.has("ARCH_LAYER_VIOLATION")).toBe(true);
   });
 
+  it("blocks domain modules from importing orchestration modules and checks .gitignore artifact rules", async () => {
+    const root = await makeFixtureRepo({
+      "tools/quillbind/packages/core/src/domain.ts":
+        'import { buildBook } from "./pipeline.js";\nexport const bad = buildBook;\n',
+      "tools/quillbind/packages/core/src/pipeline.ts":
+        "export const buildBook = () => 1;\n",
+      "tools/quillbind/.gitignore": "node_modules/\n",
+    });
+    const result = await auditArchitecture(root, {
+      ...cleanPolicy,
+      orchestrationCoreModules: new Set(["pipeline.ts"]),
+    });
+    expect(result.ok).toBe(false);
+    expect(new Set(result.findings.map((f) => f.code))).toEqual(
+      new Set(["ARCH_LAYER_VIOLATION", "ARCH_TRACKED_ARTIFACT"]),
+    );
+  });
+
   it("rejects production any casts, TS suppressions, eslint-disable accretion, and skipped tests", async () => {
     const root = await makeFixtureRepo({
       "tools/quillbind/packages/core/src/bad.ts": [

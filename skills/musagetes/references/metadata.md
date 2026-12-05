@@ -1,59 +1,37 @@
-# 元数据
+# 元数据与在线来源核验
 
-读取、映射、写入或校验标签前，必须查阅[元数据白名单](metadata-whitelist.md)，确认必填与选填字段、输入别名、存储格式及排除项。字段清单仅在该文件维护。
+机器强制的 47 个白名单字段、输入别名、Apple 受控流派表、单值/日期/编号/信用配对与 CJK 姓名空格校验均由 `scripts/policies.json` + `library_guard.py check-tags` / `check-readback` 唯一维护（通过 `library_guard.py schema` 查询）。
 
-## 白名单与存储原则
+## 白名单、原生存储与路径分离
 
-- 输入兼容别名先完成语义映射，最终用户标签收敛到[元数据白名单](metadata-whitelist.md)允许的必填或选填语义；其余用户字段保留于原始快照后从成品删除。
-- 白名单不限制解码所需的容器结构、codec 参数、校验信息、padding、FLAC `STREAMINFO` 等技术结构。
-- 优先使用各格式标准、原生且可稳定读回的表示，不为统一字段名制造自定义字段。
-- 本规则集的**读回校验（round-trip）**指写入后重新读取，确认字段、值和多值结构完整保留。
-- 保留当前可信白名单字段；选填字段凭可靠且语义明确的信息补缺。
-
-## 标签与路径分离
-
-**标签不做文件系统字符清理。** Album、Title、Artist、Album Artist、Composer 等保留可信原值，包括半角 `:`、NTFS/SMB 非法路径字符 `<>"/\|?*`、控制字符、Unicode、全角或半角标点及语言习惯符号。
-
-字符清理函数仅用于[路径规则](paths.md)的目录名和文件名生成，不得用于标签写入、来源清洗或将路径值回写标签。只有本规则集或[元数据白名单](metadata-whitelist.md)明确规定的语义规范化可改变标签，如下文的 Apple 发行类型后缀清理、Genre 英文化、[艺人规则](artists.md)的艺人姓名规范化与多值结构化（含 MusicBrainz 连接符处理）和标准日期表示。
-
-目标格式或工具无法合法保存、读取或读回原值时，保留可恢复源文件并标记 `REVIEW_REQUIRED`，不得擅自改值以通过校验。
+- 先完整快照原始原生标签与多值顺序，映射输入别名后收敛到白名单字段，删除非白名单用户字段（`REPLAYGAIN_*`、`ROONALBUMTAG`、`COMMENT` 等）；不限制容器技术结构（如 `STREAMINFO`）。
+- 优先使用各格式原生且可稳定读回的多值表示（Vorbis Comment 重复键；ID3v2.4 多字符串文本帧与 `TXXX`；MP4 标准 atom 与 `----:com.apple.iTunes:*`）。`LABEL`（唱片厂牌）与 `PUBLISHER`（版权/出版方）语义不同，不得机械合并。
+- **标签与路径分离**：标签不做文件系统字符清理（保留原值中的 `:`、`/?*` 等）；路径字符清洗仅由 `render-paths` / `sanitize_component` 在生成目录名与文件名时执行，绝不回写标签。
+- **`COUNTRY` / `GENRE` 缺失例外**：仅在穷尽可靠来源仍无明确值时可省略，并在 `omissions` 中记录查询证据与具体原因；不得凭推测臆造。
 
 ## 当前内嵌元数据优先
 
-外部匹配前，完整读取并保存当前内嵌元数据快照。`TITLE`、`ARTIST`、`ALBUM` 及已有且内部一致的 `ALBUMARTIST` 与音频、曲序和发行身份大体一致时，优先保留。
+外部匹配前保存内嵌快照。已有 `TITLE`、`ARTIST`、`ALBUM` 及内部一致的 `ALBUMARTIST` 与音频、曲序和发行身份大体一致时优先保留；标点、大小写、全半角、罗马字/原文差异均不构成覆盖理由。除语义规范化规则外，仅满足以下条件才可覆盖：
 
-标点、大小写、全角或半角、空格、罗马字与原文、翻译名与别名、常见艺名展示方式等差异不构成严重偏离。平台曲目表不同、缺少特典曲或多个可信来源写法不一，均不足以覆盖合理的当前值。`feat.` / `featuring` / `ft.` 的纯展示差异同理；语义明确的客席署名可按[艺人规则](artists.md)结构化。
+1. 缺失、为空、明显乱码/截断或无意义占位值；
+2. 强证据（时长、曲序、多源一致）证明原值属于另一录音或另一发行；
+3. 同专辑内部同一语义混杂冲突且能可靠定位错误值；
+4. 语义规范化强制项：清理 Apple 末尾 ` - Single` / ` - EP` 后缀、规范化日文个人姓名空格与多值实体/信用配对（见[艺人规则](artists.md)）、排除 DVD/BD 后连续重排碟号、或将外部流派明确映射至 Apple 受控词表；
+5. 用户明确指定按某来源改写。
 
-除本节的 Apple 发行类型后缀清理及[艺人规则](artists.md)的艺人姓名规范化、多值结构化与 `Various Artists` 使用条件外，仅满足以下任一条件时，才可补正或覆盖上述字段：
+- **Apple 后缀清理**：仅删除确认属于平台发行类型标识的末尾 ` - Single` / ` - EP`（不误伤正式名主体、`Deluxe`/`Remastered`/`Live` 等版本说明，也不改 `TITLE`/艺人）。
+- **Genre 受控词表**：仅写入 `policies.json` 中 Apple Music Genre Codes + `Vocaloid`；`Vocaloid` 可与其它已核验流派并存（MikuDB `Type: Vocaloid` 可补充而不覆盖已有流派）。
 
-1. 缺失、为空、明显乱码或截断，或为无意义占位值。
-2. Title/Artist 明显属于另一录音，且时长、曲序、相邻曲目、指纹或多个可靠来源形成一致证据。
-3. Album 明显属于另一发行或专辑，且整组音轨证据一致。
-4. 同一专辑内同一语义出现无法合理解释的混杂值，且能可靠识别错误值。
-5. 用户明确要求按指定来源或版本改写。
+## 在线来源优先级与置信度门槛
 
-证据不足时保留现有值，仅补充其它可确定的白名单字段。外部来源按[来源优先级](sources.md#来源优先级)处理。
+外部查询须通过 `source-throttle.py` 按主机串行限流（带联系信息的 MusicBrainz `User-Agent`，仅随 `GET`/`HEAD` 重定向，严禁记录凭证/Cookie，响应缓存于 `.musagetes/runs/<run_id>/evidence/`），并用 `search-ledger.py --require-dual-source` 记录全部查询（含零结果与失败）以证明覆盖完整：
 
-## Apple 发行类型后缀清理
+1. **Tier 1（主双源）**：MusicBrainz（`musicbrainz.org`，`recording` Lucene 查询中含特殊字符须加引号、`dur:` 必须用毫秒）+ Apple Music / iTunes（`itunes.apple.com`）。核验发行时必须覆盖双源家族。
+2. **Tier 2（领域专库）**：VGMdb（动画/游戏 OST、日文 credit、碟片布局）、Discogs（目录号、实体压制）、MikuDB（Vocaloid）。
+3. **Tier 3（官方直出）**：Bandcamp、厂牌/艺人官网目录、Qobuz / OTOTOY / Mora。
 
-- 最终 `ALBUM` 删除 Apple Music / iTunes 在专辑名末尾附加的发行类型标识 ` - Single`、` - EP`，例如 `作品名 - EP` → `作品名`。规则同时适用于外部补入值和已有标签中已确认的同类后缀，是“当前内嵌元数据优先”的语义规范化例外。
-- 仅移除已确认属于平台标识的末尾后缀及其分隔空白，保留名称主体的原始拼写、标点和版本信息。正式名称本身包含的 `Single`、`EP`，以及 `Deluxe`、`Remastered`、`Live` 等真实版本说明照常保留；语义不明或清理后名称为空时，保留原值并标记 `REVIEW_REQUIRED`。
-- 检索与比对可使用清理后的专辑名；原始名称、发行类型依据及清理前后值须留在元数据计划中，识别发行时仍区分专辑、EP 与单曲。此规则仅改 `ALBUM`，不改 `TITLE` 或艺人字段，路径字符处理保持独立。
-- 目录名从规范化并通过读回校验的最终 `ALBUM` 生成，仍按[路径规则](paths.md)单独清理路径字符。
+本地文件名混乱或简繁/罗马字变体时可先做轻量网页预检，但必须回落到 Tier 1/2 结构化发行 ID 核对后方可采信：
 
-## 白名单化流程
-
-1. 从当前内嵌元数据生成保留集，先映射输入别名，再按本节及[艺人规则](artists.md)做规定的语义规范化，并用可靠来源补缺；仅凭强证据纠正明显错误。
-2. 写入必填字段及满足条件的选填字段；符合[缺失例外](metadata-whitelist.md#可靠信息缺失例外)的项目记录原因并省略。
-3. 删除[元数据白名单](metadata-whitelist.md)明确排除的字段及其它非白名单用户元数据。
-4. 去除可靠确认同义的重复字段，规范到 FLAC 首选键；语义可能不同的 credit 字段不得机械合并。
-5. 读回检查字段、值、多值顺序、封面及总轨数和总碟数。
-6. 与元数据计划相比，出现未计划的字段丢失、值被非预期改写或未知字段残留时，标记 `REVIEW_REQUIRED`，不得破坏性清理。
-
-## Genre 受控词表
-
-写入的 `GENRE` 使用 Apple Music / iTunes 当前 [Music, Music Video, and Ringtone Genre Codes](https://itunespartner.apple.com/assets/downloads/Music_MusicVideo_Ringtone_Genre_Codes.xlsx) 的标准英文 Genre / Subgenre 名称；本规则集额外允许 `Vocaloid`。可靠信息不可得时按[缺失例外](metadata-whitelist.md#可靠信息缺失例外)处理。
-
-- FLAC 每个 Genre 使用独立重复键。
-- `Vocaloid` 可单独使用或与其它可靠 Genre 并存；MikuDB 的 `Type: Vocaloid` 可补充为 `GENRE=Vocaloid`，不机械覆盖已有 Genre。
-- 外部 Genre 不在词表时，仅在能明确映射到 Apple 词表项时规范化；否则保留其它可信允许值并报告，不臆造。
+- **`FULL`（HIGH 置信度）**：排除 DVD/BD 后的曲目数一致、逐轨时长吻合（约 ±2–3s）、艺人/标题/版次经双源一致确认（或单一 Tier 1 + 目录号/条码/VGMdb 交叉印证）。
+- **`PARTIAL_MATCH`（安全部分整理）**：发行或部分录音已识别但存在未核验特典/曲目或维度缺口——按六个独立维度（发行身份、曲目对齐、日期、credit、标识符、封面）仅采纳有证据的维度，未确认字段保持保守并记录缺口。
+- **`UNCONFIRMED`**（含离线/无外网环境）：绝不臆造外部元数据或伪造发行匹配；在本地内嵌优先与确定性规范化范围内安全计划，保留源文件与非音乐 sidecar，并显式报告 `UNCONFIRMED`。

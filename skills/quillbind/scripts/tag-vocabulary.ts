@@ -28,12 +28,35 @@ export interface Taxon {
   migration?: string;
 }
 
+export interface WorkKindRule {
+  required?: string;
+  forbidden: string[];
+  requiresPrefix?: string;
+}
+
+export const DEFAULT_WORK_KINDS: Record<string, WorkKindRule> = {
+  "light-novel": {
+    required: "Literature.Light Novel",
+    forbidden: ["Literature.Manga"],
+  },
+  manga: {
+    required: "Literature.Manga",
+    forbidden: ["Literature.Light Novel"],
+  },
+  "art-book": {
+    forbidden: ["Literature.Light Novel", "Literature.Manga"],
+    requiresPrefix: "Arts.",
+  },
+};
+
 export interface Vocabulary {
   schemaVersion: number;
   version: string;
   subjects: Taxon[];
   canonical: Set<string>;
   aliases: Map<string, string>;
+  migrations: Map<string, string>;
+  workKinds: Record<string, WorkKindRule>;
   source: SourceInfo;
 }
 
@@ -44,6 +67,8 @@ interface RawVocabulary {
   fixed_major_classes: Record<string, string>;
   controlled_subclasses: Record<string, string[]>;
   flat_to_hierarchical: Record<string, string>;
+  migrations?: Record<string, string>;
+  work_kinds?: Record<string, unknown>;
 }
 
 export const digest = (bytes: Uint8Array): string =>
@@ -181,12 +206,67 @@ export async function loadVocabulary(
     checkTaxonomy(subject !== undefined, `Missing target subject: ${target}`);
     subject.aliases.push(name);
   }
+  const migrations = new Map<string, string>();
+  if (raw.migrations !== undefined) {
+    checkTaxonomy(object(raw.migrations), "Invalid migrations table");
+    for (const [legacy, target] of Object.entries(raw.migrations)) {
+      const parts = legacy.split(".");
+      checkTaxonomy(
+        parts.length === 2 &&
+          component(parts[0]) &&
+          component(parts[1]) &&
+          typeof target === "string" &&
+          canonical.has(target) &&
+          !canonical.has(legacy),
+        `Invalid dot-form migration: ${legacy}`,
+      );
+      const normalized = key(legacy);
+      checkTaxonomy(
+        !aliases.has(normalized) && !migrations.has(normalized),
+        `Ambiguous migration key: ${legacy}`,
+      );
+      migrations.set(normalized, target);
+    }
+  }
+  const workKinds: Record<string, WorkKindRule> = {};
+  if (raw.work_kinds !== undefined) {
+    checkTaxonomy(object(raw.work_kinds), "Invalid work_kinds table");
+    for (const [kindName, rawRule] of Object.entries(raw.work_kinds)) {
+      checkTaxonomy(
+        object(rawRule) &&
+          Array.isArray(rawRule.forbidden) &&
+          rawRule.forbidden.every(
+            (item) => typeof item === "string" && Boolean(item.trim()),
+          ) &&
+          (rawRule.required === undefined ||
+            (typeof rawRule.required === "string" &&
+              Boolean(rawRule.required.trim()))) &&
+          (rawRule.requiresPrefix === undefined ||
+            (typeof rawRule.requiresPrefix === "string" &&
+              Boolean(rawRule.requiresPrefix.trim()))),
+        `Invalid work_kind rule: ${kindName}`,
+      );
+      workKinds[kindName] = {
+        ...(rawRule.required !== undefined
+          ? { required: rawRule.required as string }
+          : {}),
+        forbidden: [...(rawRule.forbidden as string[])],
+        ...(rawRule.requiresPrefix !== undefined
+          ? { requiresPrefix: rawRule.requiresPrefix as string }
+          : {}),
+      };
+    }
+  } else {
+    Object.assign(workKinds, DEFAULT_WORK_KINDS);
+  }
   return {
     schemaVersion: 1,
     version: `calibre-${raw.version}-${input.source.sha256}`,
     subjects,
     canonical,
     aliases,
+    migrations,
+    workKinds,
     source: input.source,
   };
 }

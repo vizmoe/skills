@@ -3,20 +3,20 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
-  readBibliographyRules,
-  readBilingualTranslationRules,
-  readDeliveryRules,
-  readImageLayoutRules,
-  readNamingRules,
-  readOrganizationRules,
-  readParallelWorkflowRules,
-  readPdfRules,
-  readWorkTypeTagRules,
-} from "../../../skills/quillbind/scripts/skill-rules.ts";
+  BIBLIOGRAPHY_RULES,
+  BILINGUAL_TRANSLATION_RULES,
+  DELIVERY_RULES,
+  IMAGE_LAYOUT_RULES,
+  NAMING_RULES,
+  ORGANIZATION_RULES,
+  PDF_RULES,
+} from "../../../skills/quillbind/scripts/rules.ts";
+import { loadVocabulary } from "../../../skills/quillbind/scripts/tag-vocabulary.ts";
 import { installSkillCopy, runNode, sha256, SKILL_DIR } from "./support.ts";
 
 const DELIVERY = path.join(SKILL_DIR, "scripts/delivery-audit.ts");
 const NAMING = path.join(SKILL_DIR, "scripts/naming.ts");
+const TAGS = path.join(SKILL_DIR, "scripts/tags.ts");
 
 const tempDirs: string[] = [];
 afterEach(async () => {
@@ -39,30 +39,17 @@ async function runDeliveryCli(
   };
 }
 
-describe("reference rule table parser", () => {
-  it("parses all reference rule tables and detects table mutations", async () => {
-    const refsDir = path.join(SKILL_DIR, "references");
-    const [
-      tags,
-      naming,
-      bibliography,
-      delivery,
-      parallel,
-      pdf,
-      bilingual,
-      imageLayout,
-      organization,
-    ] = await Promise.all([
-      readWorkTypeTagRules(refsDir),
-      readNamingRules(refsDir),
-      readBibliographyRules(refsDir),
-      readDeliveryRules(refsDir),
-      readParallelWorkflowRules(refsDir),
-      readPdfRules(refsDir),
-      readBilingualTranslationRules(refsDir),
-      readImageLayoutRules(refsDir),
-      readOrganizationRules(refsDir),
-    ]);
+describe("typed skill rules and vocabulary constants", () => {
+  it("exposes authoritative rules and tag work kinds/migrations without scraping Markdown", async () => {
+    const vocabulary = await loadVocabulary();
+    const tags = vocabulary.workKinds;
+    const naming = NAMING_RULES;
+    const bibliography = BIBLIOGRAPHY_RULES;
+    const delivery = DELIVERY_RULES;
+    const pdf = PDF_RULES;
+    const bilingual = BILINGUAL_TRANSLATION_RULES;
+    const imageLayout = IMAGE_LAYOUT_RULES;
+    const organization = ORGANIZATION_RULES;
 
     expect(tags["light-novel"]).toEqual({
       required: "Literature.Light Novel",
@@ -72,6 +59,12 @@ describe("reference rule table parser", () => {
       forbidden: ["Literature.Light Novel", "Literature.Manga"],
       requiresPrefix: "Arts.",
     });
+    expect(vocabulary.migrations.get("technology.softwareengineering")).toBe(
+      "Science.Software Engineering",
+    );
+    expect(vocabulary.migrations.get("technology.computerscience")).toBe(
+      "Science.Computer Science",
+    );
     expect(naming.scope).toEqual({
       "book-types": "all-series",
       "standalone-books": "keep-edition-title",
@@ -115,12 +108,6 @@ describe("reference rule table parser", () => {
       "preserved-by-user": "explicit-override",
       "retained-manuscript-or-readonly": "non-replacement",
     });
-    expect(new Set(Object.keys(parallel.roles))).toEqual(
-      new Set(["coordinator", "worker", "verifier"]),
-    );
-    expect(parallel.roles.verifier?.writeScope).toBe("read-only-reports");
-    expect(parallel.roles.worker?.selfApproval).toBe(false);
-    expect(parallel.roles.coordinator?.selfApproval).toBe(false);
     expect(pdf.frontmatter.map((item) => item.role)).toEqual([
       "cover",
       "titlepage",
@@ -190,199 +177,208 @@ describe("reference rule table parser", () => {
       "blocked-unsplittable": { requiresEvidence: true, blocksCompleted: true },
       "not-applicable": { requiresEvidence: false, blocksCompleted: false },
     });
+  });
 
-    const tmpOrg = await fs.mkdtemp(
-      path.join(os.tmpdir(), "quillbind-rules-org-"),
-    );
-    tempDirs.push(tmpOrg);
-    const copiedOrg = path.join(tmpOrg, "references");
-    await fs.cp(refsDir, copiedOrg, { recursive: true });
-    const orgMd = path.join(copiedOrg, "organization.md");
-    await fs.writeFile(
-      orgMd,
-      (await fs.readFile(orgMd, "utf8")).replace(
-        "| `2` | `split-anthologies` | `required-when-applicable` |",
-        "| `2` | `split-anthologies` | `opt-in-only` |",
-      ),
-      "utf8",
-    );
-    await expect(readOrganizationRules(copiedOrg)).rejects.toMatchObject({
-      code: "RULE_TABLE_INVALID",
-    });
+  it("emits JSON schemas from naming.ts, tags.ts, and delivery-audit.ts and setup hint on missing runtime", async () => {
+    for (const script of [NAMING, TAGS, DELIVERY]) {
+      const res = await runNode([script, "--schema"]);
+      expect(res.exitCode, res.stderr).toBe(0);
+      const schema = JSON.parse(res.stdout) as { $schema?: string };
+      expect(schema.$schema).toContain("json-schema.org");
+    }
 
-    const tmpOrg2 = await fs.mkdtemp(
-      path.join(os.tmpdir(), "quillbind-rules-org2-"),
-    );
-    tempDirs.push(tmpOrg2);
-    const copiedOrg2 = path.join(tmpOrg2, "references");
-    await fs.cp(refsDir, copiedOrg2, { recursive: true });
-    const orgMd2 = path.join(copiedOrg2, "organization.md");
-    await fs.writeFile(
-      orgMd2,
-      (await fs.readFile(orgMd2, "utf8")).replace(
-        "| `blocked-unsplittable` | `yes` | `yes` |",
-        "| `blocked-unsplittable` | `yes` | `no` |",
-      ),
-      "utf8",
-    );
-    await expect(readOrganizationRules(copiedOrg2)).rejects.toMatchObject({
-      code: "RULE_TABLE_INVALID",
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-hint-"));
+    tempDirs.push(tmp);
+    const installed = await installSkillCopy(tmp);
+    const missingLauncher = path.join(installed, "scripts/quillbind.ts");
+    const res = await runNode([missingLauncher, "doctor", "--json"], {
+      cwd: tmp,
+      env: {
+        ...process.env,
+        PATH: path.dirname(process.execPath),
+        QUILLBIND_ROOT: "",
+      },
     });
+    expect(res.exitCode).toBe(1);
+    const parsed = JSON.parse(res.stdout) as { code: string; hint?: string };
+    expect(parsed.code).toBe("ENVIRONMENT_ERROR");
+    expect(parsed.hint).toContain("QUILLBIND_ROOT");
+  });
 
-    const tmpImg = await fs.mkdtemp(
-      path.join(os.tmpdir(), "quillbind-rules-img-"),
-    );
-    tempDirs.push(tmpImg);
-    const copiedImg = path.join(tmpImg, "references");
-    await fs.cp(refsDir, copiedImg, { recursive: true });
-    const inspMd = path.join(copiedImg, "inspection.md");
-    await fs.writeFile(
-      inspMd,
-      (await fs.readFile(inspMd, "utf8")).replace(
-        "| `QA_IMAGE_OVERLAP` | `browser-paginated` |",
-        "| `QA_IMAGE_OVERLAP` | `optional` |",
-      ),
-      "utf8",
-    );
-    await expect(readImageLayoutRules(copiedImg)).rejects.toMatchObject({
-      code: "RULE_TABLE_INVALID",
-    });
+  it("enforces organization stage ordering, blocks non-Chinese authors in zhconvertLock, and applies dot-form tag migrations", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-mech-"));
+    tempDirs.push(tmp);
+    const bookPath = path.join(tmp, "book.epub");
+    await fs.writeFile(bookPath, "epub-bytes");
+    const bookSha = sha256("epub-bytes");
 
-    const tmp1 = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-rules-1-"));
-    tempDirs.push(tmp1);
-    const copied1 = path.join(tmp1, "references");
-    await fs.cp(refsDir, copied1, { recursive: true });
-    const tagsMd = path.join(copied1, "tags.md");
+    const lockPath = path.join(tmp, "zhconvert.lock.json");
+    const entryText = "支仓冻砂";
     await fs.writeFile(
-      tagsMd,
-      (await fs.readFile(tagsMd, "utf8")).replace(
-        "| `manga` |",
-        "| `comic-strip` |",
-      ),
-      "utf8",
+      lockPath,
+      JSON.stringify({
+        kind: "quillbind-metadata-zhconvert",
+        provider: "https://zhconvert.org/",
+        target: "china",
+        converter: "China",
+        language: "zh-Hans-CN",
+        revision: "rev-1",
+        digest: "a".repeat(64),
+        sourceFields: { author: "支倉凍砂" },
+        fields: { author: entryText },
+        entries: [{ text: entryText, outputSha256: sha256(entryText) }],
+      }),
     );
-    await expect(readWorkTypeTagRules(copied1)).rejects.toMatchObject({
-      code: "RULE_TABLE_INVALID",
-    });
 
-    const tmp2 = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-rules-2-"));
-    tempDirs.push(tmp2);
-    const copied2 = path.join(tmp2, "references");
-    await fs.cp(refsDir, copied2, { recursive: true });
-    const parallelMd = path.join(copied2, "parallel-workflow.md");
+    const badReport = path.join(tmp, "bad-order-and-author.json");
     await fs.writeFile(
-      parallelMd,
-      (await fs.readFile(parallelMd, "utf8")).replace(
-        "| `worker` | `assigned-slice-only` | `forbidden` |",
-        "| `worker` | `assigned-slice-only` | `allowed` |",
-      ),
-      "utf8",
+      badReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "general-organization",
+        actionsExecuted: [
+          "snapshot-and-triage",
+          "supplement-bibliography",
+          "split-anthologies",
+          "clean-ratings",
+          "align-tags",
+          "normalize-series",
+          "standardize-naming",
+          "validate-audit-and-cleanup",
+        ],
+        items: [
+          {
+            id: "ln-1",
+            format: "epub",
+            language: "zh-Hans",
+            source: { path: bookPath, sha256: bookSha },
+            final: { path: bookPath, sha256: bookSha },
+            authors: [{ name: "支倉凍砂", origin: "japanese" }],
+            zhconvertLock: lockPath,
+            anthologyScreening: {
+              disposition: "single-volume",
+              evidence: "checked TOC",
+            },
+          },
+        ],
+      }),
     );
-    await expect(readParallelWorkflowRules(copied2)).rejects.toMatchObject({
-      code: "RULE_TABLE_INVALID",
-    });
+    const audited = await runDeliveryCli(["audit", "--input", badReport]);
+    expect(audited.rc).toBe(1);
+    const codes = new Set(
+      (audited.payload.issues as Array<{ code: string }>).map((i) => i.code),
+    );
+    expect(codes.has("ORGANIZATION_ACTION_ORDER_INVALID")).toBe(true);
+    expect(codes.has("ZHCONVERT_NON_CHINESE_AUTHOR")).toBe(true);
 
-    const tmp3 = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-rules-3-"));
-    tempDirs.push(tmp3);
-    const copied3 = path.join(tmp3, "references");
-    await fs.cp(refsDir, copied3, { recursive: true });
-    const pdfMd = path.join(copied3, "pdf.md");
+    const invPath = path.join(tmp, "tags-inv.json");
     await fs.writeFile(
-      pdfMd,
-      (await fs.readFile(pdfMd, "utf8")).replace(
-        "| `3` | `colophon` | `EPUB/colophon.xhtml` | `after-titlepage` | `forbidden` |",
-        "| `3` | `colophon` | `EPUB/colophon.xhtml` | `after-titlepage` | `optional` |",
-      ),
-      "utf8",
+      invPath,
+      JSON.stringify([
+        {
+          id: 1,
+          title: "SE Book",
+          tags: [
+            "Technology.SoftwareEngineering",
+            "Technology.ComputerScience",
+          ],
+        },
+      ]),
     );
-    await expect(readPdfRules(copied3)).rejects.toMatchObject({
-      code: "RULE_TABLE_INVALID",
-    });
+    const tagRes = await runNode([TAGS, "audit", "--input", invPath]);
+    expect(tagRes.exitCode, tagRes.stderr).toBe(0);
+    const tagPayload = JSON.parse(tagRes.stdout) as {
+      books: Array<{ proposed: string[]; unresolved: unknown[] }>;
+    };
+    expect(tagPayload.books[0]?.proposed).toEqual([
+      "Science.Software Engineering",
+      "Science.Computer Science",
+    ]);
+    expect(tagPayload.books[0]?.unresolved).toEqual([]);
+  });
 
-    const tmp4 = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-rules-4-"));
-    tempDirs.push(tmp4);
-    const copied4 = path.join(tmp4, "references");
-    await fs.cp(refsDir, copied4, { recursive: true });
-    const bilingualMd = path.join(copied4, "bilingual-translation.md");
-    await fs.writeFile(
-      bilingualMd,
-      (await fs.readFile(bilingualMd, "utf8")).replace(
-        "| `external-api-key` | `forbidden` |",
-        "| `external-api-key` | `optional` |",
-      ),
-      "utf8",
+  it("rejects bare Chinese dc:language without Hans/Hant script, flags orphaned conversion locks, and renders item.isbn.disposition in Markdown", async () => {
+    const tmp = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-ablation-hardening-"),
     );
-    await expect(readBilingualTranslationRules(copied4)).rejects.toMatchObject({
-      code: "RULE_TABLE_INVALID",
-    });
+    tempDirs.push(tmp);
+    const deletedSrc = path.join(tmp, "trad_ln.epub");
+    const orphanedLock = path.join(
+      tmp,
+      "trad_ln.epub.china.conversion.lock.json",
+    );
+    const finalOut = path.join(tmp, "狼与香辛料 (01).epub");
+    await fs.writeFile(
+      orphanedLock,
+      JSON.stringify({ kind: "quillbind-zhconvert-lock" }),
+    );
+    await fs.writeFile(finalOut, "final-epub-bytes");
+    const srcSha = sha256("deleted-source-bytes");
+    const finalSha = sha256("final-epub-bytes");
 
-    const tmp5 = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-rules-5-"));
-    tempDirs.push(tmp5);
-    const copied5 = path.join(tmp5, "references");
-    await fs.cp(refsDir, copied5, { recursive: true });
-    const namingMd = path.join(copied5, "naming.md");
+    const badReport = path.join(tmp, "bad-lang-and-orphan.json");
     await fs.writeFile(
-      namingMd,
-      (await fs.readFile(namingMd, "utf8")).replace(
-        "| `book-types` | `all-series` |",
-        "| `book-types` | `light-novel-only` |",
-      ),
-      "utf8",
+      badReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            id: "ln-1",
+            format: "epub",
+            language: "zh-CN",
+            isbn: { disposition: "retained", value: "9789861745121" },
+            source: { path: deletedSrc, sha256: srcSha },
+            final: { path: finalOut, sha256: finalSha },
+            originalDisposition: "deleted-after-verification",
+          },
+        ],
+      }),
     );
-    await expect(readNamingRules(copied5)).rejects.toMatchObject({
-      code: "RULE_TABLE_INVALID",
-    });
+    const badRes = await runDeliveryCli(["audit", "--input", badReport]);
+    expect(badRes.rc).toBe(1);
+    const badCodes = new Set(
+      (badRes.payload.issues as Array<{ code: string }>).map((i) => i.code),
+    );
+    expect(badCodes.has("CHINESE_LANGUAGE_SCRIPT_MISSING")).toBe(true);
+    expect(badCodes.has("ORPHANED_CONVERSION_LOCK")).toBe(true);
 
-    const tmp6 = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-rules-6-"));
-    tempDirs.push(tmp6);
-    const copied6 = path.join(tmp6, "references");
-    await fs.cp(refsDir, copied6, { recursive: true });
-    const qualityMd = path.join(copied6, "quality.md");
+    // Removing the orphaned lock and using explicit zh-Hans-CN passes cleanly and renders ISBN disposition in Markdown.
+    await fs.rm(orphanedLock);
+    const goodReport = path.join(tmp, "good-lang-clean.json");
+    const reportMd = path.join(tmp, "audit.md");
     await fs.writeFile(
-      qualityMd,
-      (await fs.readFile(qualityMd, "utf8")).replace(
-        "| `deleted-after-verification` | `replacement-workflows` |",
-        "| `deleted-after-verification` | `never` |",
-      ),
-      "utf8",
+      goodReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            id: "ln-1",
+            format: "epub",
+            language: "zh-Hans-CN",
+            isbn: { disposition: "retained", value: "9789861745121" },
+            source: { path: deletedSrc, sha256: srcSha },
+            final: { path: finalOut, sha256: finalSha },
+            originalDisposition: "deleted-after-verification",
+          },
+        ],
+      }),
     );
-    await expect(readDeliveryRules(copied6)).rejects.toMatchObject({
-      code: "RULE_TABLE_INVALID",
-    });
-
-    const tmp7 = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-rules-7-"));
-    tempDirs.push(tmp7);
-    const copied7 = path.join(tmp7, "references");
-    await fs.cp(refsDir, copied7, { recursive: true });
-    const bibMd = path.join(copied7, "bibliography.md");
-    await fs.writeFile(
-      bibMd,
-      (await fs.readFile(bibMd, "utf8")).replace(
-        "| `other` | `en` | `none` |",
-        "| `other` | `zh-cn` | `none` |",
-      ),
-      "utf8",
+    const goodRes = await runDeliveryCli([
+      "audit",
+      "--input",
+      goodReport,
+      "--report-md",
+      reportMd,
+    ]);
+    expect(goodRes.rc, JSON.stringify(goodRes.payload)).toBe(0);
+    expect(goodRes.payload.ok).toBe(true);
+    const md = await fs.readFile(reportMd, "utf8");
+    expect(md).toContain(
+      "| `ln-1` | epub | — | retained | deleted-after-verification |",
     );
-    await expect(readBibliographyRules(copied7)).rejects.toMatchObject({
-      code: "RULE_TABLE_INVALID",
-    });
-
-    const tmp8 = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-rules-8-"));
-    tempDirs.push(tmp8);
-    const copied8 = path.join(tmp8, "references");
-    await fs.cp(refsDir, copied8, { recursive: true });
-    const bibMd2 = path.join(copied8, "bibliography.md");
-    await fs.writeFile(
-      bibMd2,
-      (await fs.readFile(bibMd2, "utf8")).replace(
-        "| `title` | `zh-cn` | `zhconvert:china` |",
-        "| `title` | `zh-Hant` | `zhconvert:taiwan` |",
-      ),
-      "utf8",
-    );
-    await expect(readBibliographyRules(copied8)).rejects.toMatchObject({
-      code: "RULE_TABLE_INVALID",
-    });
   });
 });
 

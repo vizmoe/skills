@@ -19,12 +19,17 @@ import re
 import shutil
 import stat
 import sys
+import tarfile
 import unicodedata
+import zipfile
+
+sys.dont_write_bytecode = True
 
 import yaml
 
-from music_rules import (RuleError, check_tags, inspect_audio, inspect_cover, read_sidecar_policy,
-                         read_staging_policy, read_vocabulary, read_whitelist, render_path, sanitize_component)
+from music_rules import (RuleError, check_tags, inspect_audio, inspect_cover, load_policies,
+                         positive_number, read_sidecar_policy, read_staging_policy, read_vocabulary,
+                         read_whitelist, render_path, sanitize_component)
 
 
 class GuardError(ValueError):
@@ -218,7 +223,7 @@ def validate_target_name(root: Path, value: str) -> tuple[str, ...]:
         except RuleError:
             normalized = None
         if normalized != component:
-            raise GuardError("INVALID_TARGET_NAME", value, "Apply paths.md display and filename rules first.")
+            raise GuardError("INVALID_TARGET_NAME", value, "Apply canonical display and filename rules first.")
         if len(os.fsencode(component)) > fs_limit(root, "PC_NAME_MAX", 255):
             raise GuardError("NAME_TOO_LONG", value, "A target component is too long; do not truncate it.")
     if len(os.fsencode(str(root.joinpath(*components)))) >= fs_limit(root, "PC_PATH_MAX", 4096):
@@ -763,6 +768,83 @@ def staging_audit(root: Path, state_dirs: list[str] | None = None) -> dict:
     }
 
 
+DISC_SUBDIR_RE = re.compile(r"^(?:cd|disc|disk)\s*\d+$", re.IGNORECASE)
+
+
+def _album_source_dir(root: Path, source_rel: str) -> Path | None:
+    try:
+        candidate = (root.joinpath(*parts(source_rel))).parent
+    except GuardError:
+        return None
+    if candidate == root or not candidate.is_dir():
+        return None
+    if DISC_SUBDIR_RE.fullmatch(candidate.name) and candidate.parent != root:
+        return candidate.parent
+    return candidate
+
+
+def _scan_album_disc_layout(album_dir: Path, root: Path, state_dirs: list[str] | None) -> tuple[int, int]:
+    """Count distinct audio-disc directories and excluded VIDEO_TS/BDMV bonus directories under an album dir."""
+    audio_dirs: set[Path] = set()
+    video_dirs: set[Path] = set()
+    queue: list[tuple[Path, int]] = [(album_dir, 0)]
+    while queue:
+        current, depth = queue.pop()
+        if depth > 2:
+            continue
+        try:
+            if not stat.S_ISDIR(current.lstat().st_mode):
+                continue
+            entries = sorted(os.scandir(current), key=lambda e: e.name)
+        except OSError:
+            continue
+        has_audio = False
+        for entry in entries:
+            child = current / entry.name
+            rel = child.relative_to(root).as_posix()
+            if is_protected(rel, state_dirs):
+                continue
+            try:
+                mode = child.lstat().st_mode
+            except OSError:
+                continue
+            if stat.S_ISLNK(mode):
+                continue
+            if stat.S_ISDIR(mode):
+                if entry.name.lower() in ("video_ts", "bdmv"):
+                    video_dirs.add(child)
+                elif depth < 2:
+                    queue.append((child, depth + 1))
+            elif stat.S_ISREG(mode) and child.suffix.lower() in AUDIO_EXTS:
+                has_audio = True
+        if has_audio:
+            audio_dirs.add(current)
+    return len(audio_dirs), len(video_dirs)
+
+
+def _check_video_bonus_disctotal(root: Path, tracks: list[dict], state_dirs: list[str] | None) -> None:
+    layout_cache: dict[Path, tuple[int, int]] = {}
+    for track in tracks:
+        if track.get("kind") != "album":
+            continue
+        album_dir = _album_source_dir(root, track["source"])
+        if album_dir is None:
+            continue
+        if album_dir not in layout_cache:
+            layout_cache[album_dir] = _scan_album_disc_layout(album_dir, root, state_dirs)
+        audio_disc_count, video_bonus_count = layout_cache[album_dir]
+        if video_bonus_count <= 0 or audio_disc_count <= 0:
+            continue
+        disc_total = positive_number(track["tags"], "DISCTOTAL")
+        if audio_disc_count < disc_total <= audio_disc_count + video_bonus_count:
+            raise GuardError(
+                "VIDEO_BONUS_COUNTED_IN_DISCTOTAL",
+                track["source"],
+                f"DISCTOTAL={disc_total} appears to include {video_bonus_count} excluded VIDEO_TS/BDMV bonus disc(s) "
+                f"alongside {audio_disc_count} audio disc(s); exclude video discs and renumber audio discs continuously.",
+            )
+
+
 def render_paths(root: Path, request: dict, state_dirs: list[str] | None = None) -> dict:
     if not isinstance(request, dict) or set(request) != {"tracks"} or not isinstance(request["tracks"], list) or not request["tracks"]:
         raise GuardError("INVALID_RENDER_INPUT", "", "Expected a nonempty tracks list.")
@@ -777,6 +859,7 @@ def render_paths(root: Path, request: dict, state_dirs: list[str] | None = None)
         reject_state_path(target, state_dirs)
         validate_target_name(root, target)
         entries.append({"source": track["source"], "source_sha256": track["source_sha256"], "target": target, "operation": track["operation"]})
+    _check_video_bonus_disctotal(root, request["tracks"], state_dirs)
     result = {"schema_version": 1, "entries": entries}
     validate_plan_shape(result)
     return result
@@ -880,6 +963,283 @@ def check_sidecars(root: Path, plan: dict, state_dirs: list[str] | None = None,
     }
 
 
+CUE_FILE_RE = re.compile(r'^\s*FILE\s+(?:"([^"]+)"|(\S+))\s+\S+', re.IGNORECASE)
+CUE_TRACK_RE = re.compile(r"^\s*TRACK\s+(\d+)\s+(\S+)", re.IGNORECASE)
+CUE_INDEX_RE = re.compile(r"^\s*INDEX\s+(\d+)\s+(\d+):(\d{2}):(\d{2})\s*$", re.IGNORECASE)
+VIDEO_BONUS_DIRS = frozenset({"video_ts", "bdmv", "audio_ts"})
+VIDEO_BONUS_EXTS = frozenset({".vob", ".ifo", ".bup", ".m2ts", ".bdmv", ".clpi", ".mpls", ".iso", ".mkv", ".mp4", ".avi", ".mov", ".wmv"})
+AUDIO_EXTS = frozenset({".flac", ".wav", ".aif", ".aiff", ".aifc", ".alac", ".m4a", ".mp3", ".ogg", ".opus", ".ape", ".wv", ".tta", ".tak", ".ofr", ".wma", ".dsf", ".dff"})
+
+
+def _decode_cue_text(raw: bytes) -> tuple[str, str]:
+    for encoding in ("utf-8-sig", "utf-16", "cp932", "gb18030"):
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    raise GuardError("CUE_ENCODING_ERROR", "", "Could not decode CUE file as UTF-8, UTF-16, CP932, or GB18030.")
+
+
+def _validate_cue_target(root: Path, cue_dir: Path, raw_target: str, state_dirs: list[str] | None,
+                         issues: list[dict]) -> dict:
+    normalized = raw_target.replace("\\", "/")
+    seg_list = [p for p in normalized.split("/") if p != ""]
+    if (not raw_target.strip() or "\x00" in raw_target or normalized.startswith("/")
+            or PureWindowsPath(raw_target).drive or "\\" in raw_target
+            or any(seg in {".", ".."} for seg in seg_list)):
+        issues.append({"code": "CUE_PATH_ESCAPE", "path": raw_target, "detail": "CUE FILE target escapes or uses unsafe path syntax."})
+        return {"raw": raw_target, "resolved": None, "exists": False}
+    candidate = (cue_dir / normalized)
+    try:
+        resolved = candidate.resolve(strict=False)
+        rel = resolved.relative_to(root).as_posix()
+    except ValueError:
+        issues.append({"code": "CUE_PATH_ESCAPE", "path": raw_target, "detail": "CUE FILE target resolves outside authorized root."})
+        return {"raw": raw_target, "resolved": None, "exists": False}
+    if is_protected(rel, state_dirs):
+        issues.append({"code": "CUE_STATE_ESCAPE", "path": rel, "detail": "CUE FILE target points inside protected state directory."})
+        return {"raw": raw_target, "resolved": rel, "exists": False}
+    if not candidate.exists():
+        issues.append({"code": "CUE_MISSING_SOURCE", "path": rel, "detail": "CUE FILE target does not exist."})
+        return {"raw": raw_target, "resolved": rel, "exists": False}
+    try:
+        source_path(root, rel)
+    except GuardError as error:
+        issues.append(error.issue)
+        return {"raw": raw_target, "resolved": rel, "exists": False}
+    return {"raw": raw_target, "resolved": rel, "exists": True}
+
+
+def check_cue(root: Path, cue_rel: str, state_dirs: list[str] | None = None) -> dict:
+    """Validate CUE sheet encoding, FILE target safety/existence, and TRACK/INDEX monotonicity."""
+    reject_state_path(cue_rel, state_dirs)
+    cue_file = source_path(root, cue_rel)
+    text, encoding = _decode_cue_text(cue_file.read_bytes())
+    issues: list[dict] = []
+    files: list[dict] = []
+    tracks: list[dict] = []
+    current_file: str | None = None
+    last_frames: int | None = None
+    current_track: dict | None = None
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if m := CUE_FILE_RE.match(line):
+            target = m.group(1) or m.group(2) or ""
+            info = _validate_cue_target(root, cue_file.parent, target, state_dirs, issues)
+            files.append(info)
+            current_file = info["resolved"] or target
+            last_frames = None
+        elif m := CUE_TRACK_RE.match(line):
+            current_track = {"number": int(m.group(1)), "mode": m.group(2).upper(), "file": current_file, "indexes": {}}
+            tracks.append(current_track)
+        elif m := CUE_INDEX_RE.match(line):
+            idx_num, mins, secs, frames = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            if secs >= 60 or frames >= 75:
+                issues.append({"code": "CUE_INVALID_INDEX", "path": cue_rel, "line": lineno, "detail": f"Invalid MSF time: {mins:02d}:{secs:02d}:{frames:02d}"})
+                continue
+            total_frames = (mins * 60 + secs) * 75 + frames
+            if last_frames is not None and total_frames < last_frames:
+                issues.append({"code": "CUE_NON_MONOTONIC_INDEX", "path": cue_rel, "line": lineno, "detail": "CUE index timestamp goes backwards."})
+            last_frames = total_frames
+            if current_track is not None:
+                current_track["indexes"][f"{idx_num:02d}"] = f"{mins:02d}:{secs:02d}:{frames:02d}"
+    if not files:
+        issues.append({"code": "CUE_NO_FILES", "path": cue_rel, "detail": "CUE sheet declares no FILE entries."})
+    if not any(t["mode"] == "AUDIO" for t in tracks):
+        issues.append({"code": "CUE_NO_AUDIO_TRACKS", "path": cue_rel, "detail": "CUE sheet declares no AUDIO tracks."})
+    return {
+        "schema_version": 1,
+        "ok": not issues,
+        "scope": "cue_preflight_only",
+        "cue": cue_rel,
+        "encoding": encoding,
+        "files": files,
+        "tracks": tracks,
+        "issues": issues,
+    }
+
+
+def _classify_archive_member(name: str, sidecar_policy) -> str:
+    lower_parts = [p.lower() for p in name.split("/") if p]
+    if any(p in VIDEO_BONUS_DIRS for p in lower_parts):
+        return "video_bonus"
+    ext = Path(name).suffix.lower()
+    if ext in AUDIO_EXTS:
+        return "audio"
+    if ext in VIDEO_BONUS_EXTS:
+        return "video_bonus"
+    if ext and sidecar_policy.lookup(ext) is not None:
+        return "sidecar"
+    return "other"
+
+
+def _check_archive_member_name(name: str, issues: list[dict]) -> bool:
+    if (not name or "\x00" in name or name.startswith(("/", "\\"))
+            or PureWindowsPath(name).drive or "\\" in name):
+        issues.append({"code": "ARCHIVE_PATH_ESCAPE", "path": name, "detail": "Unsafe absolute or drive-qualified archive member path."})
+        return False
+    segs = [p for p in name.rstrip("/").split("/") if p]
+    if any(seg in {".", ".."} for seg in segs):
+        issues.append({"code": "ARCHIVE_PATH_ESCAPE", "path": name, "detail": "Archive member contains dot traversal segment."})
+        return False
+    return True
+
+
+def check_archive(root: Path, archive_rel: str) -> dict:
+    """Read-only archive safety inspection (traversal, links, encryption, and member classification)."""
+    archive_file = source_path(root, archive_rel)
+    sidecar_policy = read_sidecar_policy()
+    issues: list[dict] = []
+    categories: dict[str, list[str]] = {"audio": [], "video_bonus": [], "sidecar": [], "other": []}
+    member_count = 0
+    fmt = "unknown"
+    if zipfile.is_zipfile(archive_file):
+        fmt = "zip"
+        with zipfile.ZipFile(archive_file, "r") as zf:
+            for info in zf.infolist():
+                member_count += 1
+                if info.flag_bits & 0x1:
+                    issues.append({"code": "ARCHIVE_ENCRYPTED", "path": info.filename, "detail": "Encrypted archive member requires manual handling."})
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if mode and stat.S_ISLNK(mode):
+                    issues.append({"code": "ARCHIVE_UNSAFE_MEMBER", "path": info.filename, "detail": "Archive contains a symbolic link."})
+                if not _check_archive_member_name(info.filename, issues) or info.is_dir():
+                    continue
+                categories[_classify_archive_member(info.filename, sidecar_policy)].append(info.filename)
+    elif tarfile.is_tarfile(archive_file):
+        fmt = "tar"
+        with tarfile.open(archive_file, "r:*") as tf:
+            for member in tf.getmembers():
+                member_count += 1
+                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                    issues.append({"code": "ARCHIVE_UNSAFE_MEMBER", "path": member.name, "detail": "Archive contains a link or special device entry."})
+                if not _check_archive_member_name(member.name, issues) or member.isdir():
+                    continue
+                categories[_classify_archive_member(member.name, sidecar_policy)].append(member.name)
+    else:
+        issues.append({"code": "UNSUPPORTED_OR_ENCRYPTED_ARCHIVE", "path": archive_rel, "detail": "Only unencrypted ZIP and TAR archives are directly inspectable by stdlib preflight."})
+    return {
+        "schema_version": 1,
+        "ok": not issues,
+        "scope": "archive_preflight_only",
+        "archive": archive_rel,
+        "format": fmt,
+        "member_count": member_count,
+        "categories": {k: sorted(v) for k, v in categories.items()},
+        "issues": issues,
+    }
+
+
+def check_readback(root: Path, request: dict, state_dirs: list[str] | None = None) -> dict:
+    """Verify written audio tags and embedded front cover directly from the audio file on disk."""
+    allowed_keys = {"audio", "kind", "expected_tags", "omissions", "require_cover", "expected_cover_sha256"}
+    required_keys = {"audio", "kind", "expected_tags"}
+    if not isinstance(request, dict) or not required_keys <= set(request) or set(request) - allowed_keys:
+        raise GuardError("INVALID_READBACK_INPUT", "", "Expected audio, kind, expected_tags, and optional omissions/require_cover/expected_cover_sha256.")
+    audio_rel = request["audio"]
+    reject_state_path(audio_rel, state_dirs)
+    audio_file = source_path(root, audio_rel)
+    info = inspect_audio(audio_file)
+    issues: list[dict] = list(info["issues"])
+    actual_tags: dict[str, list[str]] = {}
+    for raw_key, values in info["tags"].items():
+        actual_tags[raw_key.upper()] = list(values)
+    tag_check = check_tags(actual_tags, request["kind"], omissions=request.get("omissions"))
+    issues.extend(tag_check["issues"])
+    expected_tags = request["expected_tags"]
+    if not isinstance(expected_tags, dict):
+        raise GuardError("INVALID_READBACK_INPUT", audio_rel, "expected_tags must be an object mapping tag keys to value lists.")
+    expected_norm = {k.upper(): v for k, v in expected_tags.items()}
+    for key, expected_vals in expected_norm.items():
+        if actual_tags.get(key) != expected_vals:
+            issues.append({"code": "READBACK_TAG_MISMATCH", "field": key, "expected": expected_vals, "actual": actual_tags.get(key)})
+    for key in sorted(set(actual_tags) - set(expected_norm)):
+        issues.append({"code": "READBACK_UNEXPECTED_TAG", "field": key, "actual": actual_tags[key]})
+    front_covers = [pic for pic in info["pictures"] if pic.get("type") in (3, None)]
+    if len(front_covers) > 1:
+        issues.append({"code": "READBACK_MULTIPLE_COVERS", "count": len(front_covers)})
+    if request.get("require_cover", False) and not front_covers:
+        issues.append({"code": "READBACK_MISSING_COVER"})
+    expected_sha = request.get("expected_cover_sha256")
+    if expected_sha is not None:
+        if not front_covers or front_covers[0].get("sha256") != expected_sha:
+            issues.append({"code": "READBACK_COVER_SHA_MISMATCH", "expected": expected_sha, "actual": front_covers[0].get("sha256") if front_covers else None})
+    return {
+        "schema_version": 1,
+        "ok": not issues,
+        "scope": "audio_readback_only",
+        "audio": audio_rel,
+        "tag_format": info["tag_format"],
+        "policy_action": info["policy_action"],
+        "actual_tags": actual_tags,
+        "picture_count": len(info["pictures"]),
+        "issues": issues,
+    }
+
+
+GUARD_SCHEMAS: dict[str, dict] = {
+    "inventory": {"flags": ["--root <abs-dir>", "[--hash]", "[--include-state]", "[--state-dir <rel>]"]},
+    "check-paths": {
+        "flags": ["--root <abs-dir>", "--plan <file.json>", "[--state-dir <rel>]"],
+        "input_schema": {
+            "schema_version": 1,
+            "entries": [{"source": "rel/source", "source_sha256": "<64-hex>", "target": "rel/target", "operation": "create|keep"}],
+        },
+        "notes": "Use operation='create' for rendered canonical targets (including 0101/0201 multi-disc prefixes); 'keep' requires target == source.",
+    },
+    "render-paths": {
+        "flags": ["--root <abs-dir>", "--input <file.json>", "[--state-dir <rel>]"],
+        "input_schema": {"tracks": [{"source": "rel/source", "source_sha256": "<64-hex>", "kind": "album|singleton", "tags": {"TITLE": ["..."]}, "extension": ".flac", "operation": "create|keep", "omissions": {}}]},
+        "notes": "Emits canonical album/singleton targets (0101/0201 when DISCTOTAL > 1) and rejects VIDEO_TS/BDMV discs counted in DISCTOTAL.",
+    },
+    "check-tags": {
+        "flags": ["--input <file.json>"],
+        "input_schema": {"kind": "album|singleton", "tags": {"TITLE": ["..."]}, "omissions": {"COUNTRY": "reason", "GENRE": "reason"}},
+    },
+    "check-sidecars": {
+        "flags": ["--root <abs-dir>", "--input <file.json|->", "[--state-dir <rel>]"],
+        "input_schema": {
+            "schema_version": 1,
+            "album_id": "id",
+            "online_metadata_verified": True,
+            "online_cover_verified": True,
+            "cover_source": "online|embedded|local_scan_front|local_scan_crop|missing",
+            "entries": [{"path": "rel/sidecar", "sha256": "<64-hex>", "action": "clean|preserve"}],
+        },
+    },
+    "check-cue": {"flags": ["--root <abs-dir>", "--cue <rel/sheet.cue>", "[--state-dir <rel>]"]},
+    "check-archive": {"flags": ["--root <abs-dir>", "--archive <rel/archive.zip|tar>"]} ,
+    "check-readback": {
+        "flags": ["--root <abs-dir>", "--input <file.json|->", "[--state-dir <rel>]"],
+        "input_schema": {"audio": "rel/track.flac", "kind": "album|singleton", "expected_tags": {"TITLE": ["..."]}, "omissions": {}, "require_cover": True, "expected_cover_sha256": "<64-hex>"},
+    },
+    "history": {"flags": ["--root <abs-dir>", "[--state-dir <rel>]"]},
+    "staging-audit": {"flags": ["--root <abs-dir>", "[--state-dir <rel>]"]},
+    "cover-info": {"flags": ["--root <abs-dir>", "--image <rel/image>", "[--crop L,T,R,B]"]},
+    "audio-info": {"flags": ["--root <abs-dir>", "--audio <rel/audio>"]},
+    "schema": {"flags": ["[command]"]},
+}
+
+
+def guard_schema(target: str | None = None) -> dict:
+    if target is not None:
+        if target not in GUARD_SCHEMAS:
+            raise GuardError("UNKNOWN_SCHEMA_TARGET", "", f"Unknown subcommand for schema: {target}")
+        return {"ok": True, "command": target, "schema": GUARD_SCHEMAS[target]}
+    policies = load_policies()
+    return {
+        "ok": True,
+        "schema_version": 1,
+        "commands": GUARD_SCHEMAS,
+        "policies": {
+            "whitelist": policies["whitelist"],
+            "input_tag_aliases": policies["input_tag_aliases"],
+            "vocabulary": policies["vocabulary"],
+            "staging_policy": policies["staging_policy"],
+            "sidecar_policy": policies["sidecar_policy"],
+        },
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -909,7 +1269,18 @@ def _build_parser() -> argparse.ArgumentParser:
     audio = commands.add_parser("audio-info", help="Inspect audio container, codec, native tags, embedded CUE, and embedded pictures.")
     audio.add_argument("--root", required=True)
     audio.add_argument("--audio", required=True, help="Root-relative audio file; state candidates may be inspected.")
-    for command in (scan, check, resume, staging, sidecars, render):
+    cue = commands.add_parser("check-cue", help="Validate CUE sheet encoding, FILE targets, and TRACK/INDEX monotonicity.")
+    cue.add_argument("--root", required=True)
+    cue.add_argument("--cue", required=True, help="Root-relative CUE file.")
+    archive = commands.add_parser("check-archive", help="Read-only safety inspection of ZIP/TAR archive members.")
+    archive.add_argument("--root", required=True)
+    archive.add_argument("--archive", required=True, help="Root-relative archive file.")
+    readback = commands.add_parser("check-readback", help="Verify written audio tags and embedded cover directly from disk.")
+    readback.add_argument("--root", required=True)
+    readback.add_argument("--input", required=True, help="UTF-8 JSON readback spec path, or - for stdin.")
+    schema_cmd = commands.add_parser("schema", help="Print machine-readable CLI schemas and active policy tables.")
+    schema_cmd.add_argument("target", nargs="?", default=None, help="Optional subcommand name.")
+    for command in (scan, check, resume, staging, sidecars, render, cue, readback):
         command.add_argument("--state-dir", action="append", default=[], help="Additional protected root-relative state directory; repeat for previous locations.")
     return parser
 
@@ -942,6 +1313,10 @@ def _dispatch_command(args: argparse.Namespace) -> dict:
         "cover-info": lambda: inspect_cover(source_path(root, args.image), crop=_parse_crop_arg(args.crop)),
         "audio-info": lambda: inspect_audio(source_path(root, args.audio)),
         "check-tags": lambda: _check_tags_request(args.input),
+        "check-cue": lambda: check_cue(root, args.cue, args.state_dir),
+        "check-archive": lambda: check_archive(root, args.archive),
+        "check-readback": lambda: check_readback(root, _read_json_source(args.input), args.state_dir),
+        "schema": lambda: guard_schema(args.target),
     }
     return handlers[args.command]()
 

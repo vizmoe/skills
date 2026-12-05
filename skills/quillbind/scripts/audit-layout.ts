@@ -1,5 +1,5 @@
 import { object, strings } from "./tag-vocabulary.ts";
-import type { ImageLayoutRules } from "./skill-rules.ts";
+import type { ImageLayoutRules } from "./rules.ts";
 import {
   formatUnknownValue,
   readEvidenceJson,

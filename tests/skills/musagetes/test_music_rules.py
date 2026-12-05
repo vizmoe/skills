@@ -38,21 +38,19 @@ def jpeg_header(width, height, marker=0xC0):
 
 
 class VocabularyTests(unittest.TestCase):
-    """The reference tables, not a second copy in code, decide the accepted status values."""
+    """The policy store, not a hardcoded second copy in code, decides the accepted status values."""
 
     def setUp(self):
-        self.references = Path(rules.__file__).resolve().parents[1] / 'references'
+        self.policies_path = Path(rules.__file__).resolve().with_name('policies.json')
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
 
-    def rewritten(self, name, *replacements):
-        path = self.directory / name
-        text = (self.references / name).read_text()
-        for old, new in replacements:
-            self.assertIn(old, text)
-            text = text.replace(old, new)
-        path.write_text(text)
+    def rewritten(self, mutator):
+        data = json.loads(self.policies_path.read_text(encoding='utf-8'))
+        mutator(data)
+        path = self.directory / 'policies.json'
+        path.write_text(json.dumps(data), encoding='utf-8')
         return path
 
     def validate(self, vocabulary, **updates):
@@ -72,8 +70,8 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual(vocabulary.disposition, frozenset({'PRESERVED'}))
 
     def test_a_status_added_to_the_table_is_accepted_by_history_validation(self):
-        delivery = self.rewritten('delivery.md', ('| 处置 | `PRESERVED` |', '| 执行 | `DEFERRED` | 临时测试状态 |\n| 处置 | `PRESERVED` |'))
-        vocabulary = rules.read_vocabulary(delivery)
+        path = self.rewritten(lambda d: d['vocabulary']['execution'].append('DEFERRED'))
+        vocabulary = rules.read_vocabulary(path)
         self.assertIn('DEFERRED', vocabulary.execution)
         self.assertNotIn('DEFERRED', rules.read_vocabulary().execution)
         self.validate(vocabulary, status='DEFERRED')
@@ -82,51 +80,48 @@ class VocabularyTests(unittest.TestCase):
             self.validate(default_vocabulary, status='DEFERRED')
 
     def test_the_documented_phase_order_decides_the_terminal_phase(self):
-        execution = self.rewritten('execution.md', ('`PLANNED → STAGED → VERIFIED → COMMITTED → FINALIZED`',
-                                                    '`PLANNED → STAGED → VERIFIED → FINALIZED → COMMITTED`'))
-        vocabulary = rules.read_vocabulary(None, execution)
+        path = self.rewritten(lambda d: d['vocabulary'].__setitem__(
+            'phases', ['PLANNED', 'STAGED', 'VERIFIED', 'FINALIZED', 'COMMITTED']))
+        vocabulary = rules.read_vocabulary(path)
         self.validate(vocabulary, phase='COMMITTED')
         with self.assertRaisesRegex(guard.GuardError, 'COMMITTED'):
             self.validate(vocabulary, phase='FINALIZED')
 
     def test_a_missing_status_dimension_fails(self):
-        delivery = self.rewritten('delivery.md', ('| 处置 | `PRESERVED` |', 'Removed disposition row:'))
+        path = self.rewritten(lambda d: d['vocabulary'].__setitem__('disposition', []))
         with self.assertRaises(rules.RuleError):
-            rules.read_vocabulary(delivery)
+            rules.read_vocabulary(path)
 
     def test_duplicate_transaction_phases_fail(self):
-        execution = self.rewritten('execution.md', ('PLANNED → STAGED', 'PLANNED → PLANNED → STAGED'))
+        path = self.rewritten(lambda d: d['vocabulary'].__setitem__(
+            'phases', ['PLANNED', 'PLANNED', 'STAGED', 'VERIFIED', 'COMMITTED', 'FINALIZED']))
         with self.assertRaises(rules.RuleError):
-            rules.read_vocabulary(None, execution)
+            rules.read_vocabulary(path)
 
     def test_dropping_a_value_the_helpers_branch_on_fails_loudly(self):
-        for row in ('| 执行 | `COMPLETED` |', '| 执行 | `SKIPPED` |', '| 匹配 | `FULL` |',
-                    '| 匹配 | `PARTIAL_MATCH` |', '| 匹配 | `UNCONFIRMED` |'):
-            with self.subTest(row=row):
-                text = (self.references / 'delivery.md').read_text()
-                start = text.index(row)
-                removed = text[:start] + text[text.index('\n', start) + 1:]
-                path = self.directory / 'dropped.md'
-                path.write_text(removed)
+        for dim, val in (('execution', 'COMPLETED'), ('execution', 'SKIPPED'),
+                         ('match', 'FULL'), ('match', 'PARTIAL_MATCH'), ('match', 'UNCONFIRMED')):
+            with self.subTest(dim=dim, val=val):
+                path = self.rewritten(lambda d, k=dim, v=val: d['vocabulary'][k].remove(v))
                 with self.assertRaisesRegex(rules.RuleError, 'must declare'):
                     rules.read_vocabulary(path)
 
     def test_an_unparsable_status_table_fails(self):
         cases = {
-            'unknown dimension': ('| 执行 | `COMPLETED` |', '| 阶段 | `COMPLETED` |'),
-            'unquoted value': ('| 执行 | `FAILED` |', '| 执行 | FAILED |'),
-            'duplicate value': ('| 处置 | `PRESERVED` |', '| 执行 | `PRESERVED` |\n| 处置 | `PRESERVED` |'),
+            'missing vocabulary': lambda d: d.pop('vocabulary'),
+            'invalid lowercase value': lambda d: d['vocabulary']['execution'].append('failed'),
+            'duplicate value': lambda d: d['vocabulary']['execution'].append('PRESERVED'),
         }
-        for label, (old, new) in cases.items():
+        for label, mutator in cases.items():
             with self.subTest(case=label):
-                delivery = self.rewritten('delivery.md', (old, new))
+                path = self.rewritten(mutator)
                 with self.assertRaises(rules.RuleError):
-                    rules.read_vocabulary(delivery)
+                    rules.read_vocabulary(path)
 
     def test_a_missing_phase_sequence_fails(self):
-        execution = self.rewritten('execution.md', ('`PLANNED → STAGED → VERIFIED → COMMITTED → FINALIZED`', 'the documented order'))
+        path = self.rewritten(lambda d: d['vocabulary'].__setitem__('phases', []))
         with self.assertRaisesRegex(rules.RuleError, 'must declare'):
-            rules.read_vocabulary(None, execution)
+            rules.read_vocabulary(path)
 
     def test_history_validation_rejects_values_outside_the_tables(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -153,10 +148,10 @@ class MetadataTests(unittest.TestCase):
     def test_fields_come_from_the_authoritative_tables(self):
         original = rules.read_whitelist()
         with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / 'fields.md'
-            text = (Path(rules.__file__).resolve().parents[1] / 'references/metadata-whitelist.md').read_text()
-            text = text.replace('## 表演类 credit 成对规则', '| `TEST_NEW_FIELD` | Temporary test field |\n\n## 表演类 credit 成对规则')
-            path.write_text(text)
+            path = Path(temp) / 'policies.json'
+            data = json.loads(rules.POLICIES_PATH.read_text(encoding='utf-8'))
+            data['whitelist']['optional'].append('TEST_NEW_FIELD')
+            path.write_text(json.dumps(data), encoding='utf-8')
             updated = rules.read_whitelist(path)
         self.assertEqual(updated.allowed - original.allowed, {'TEST_NEW_FIELD'})
         tags = album_tags() | {'TEST_NEW_FIELD': ['value']}
@@ -167,11 +162,15 @@ class MetadataTests(unittest.TestCase):
 
     def test_malformed_and_duplicate_tables_fail_closed(self):
         with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / 'broken.md'
-            for text in ['# Missing tables', '## 必填白名单\n| `X` |', '## 必填白名单\n| `X` | unknown | value |',
-                         '## 必填白名单\n| `X` | 所有音轨 | value |\n| `X` | 所有音轨 | value |']:
-                path.write_text(text)
-                with self.subTest(text=text), self.assertRaises(rules.RuleError):
+            path = Path(temp) / 'broken.json'
+            for payload in [
+                {},
+                {'whitelist': {'common_required': ['X'], 'album_required': [], 'optional': ['Z']}},
+                {'whitelist': {'common_required': ['X'], 'album_required': ['X'], 'optional': ['Z']}},
+                {'whitelist': {'common_required': ['X'], 'album_required': ['Y'], 'optional': ['Z'], 'omittable': ['Y']}},
+            ]:
+                path.write_text(json.dumps(payload), encoding='utf-8')
+                with self.subTest(payload=payload), self.assertRaises(rules.RuleError):
                     rules.read_whitelist(path)
 
     def test_unexplained_missing_fields_still_need_an_omission_record(self):
@@ -229,10 +228,10 @@ class MetadataTests(unittest.TestCase):
     def test_omission_permissions_come_from_table_not_field_names(self):
         original = rules.read_whitelist()
         with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / 'fields.md'
-            text = (Path(rules.__file__).resolve().parents[1] / 'references/metadata-whitelist.md').read_text()
-            text = text.replace('| `COUNTRY` / 国家或地区 | 所有音轨；可记录缺失 |', '| `COUNTRY` / 国家或地区 | 所有音轨 |')
-            path.write_text(text)
+            path = Path(temp) / 'policies.json'
+            data = json.loads(rules.POLICIES_PATH.read_text(encoding='utf-8'))
+            data['whitelist']['omittable'] = ['GENRE']
+            path.write_text(json.dumps(data), encoding='utf-8')
             updated = rules.read_whitelist(path)
         self.assertEqual(original.omittable - updated.omittable, {'COUNTRY'})
         tags = album_tags()

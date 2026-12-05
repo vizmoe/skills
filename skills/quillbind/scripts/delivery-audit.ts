@@ -1,21 +1,23 @@
 #!/usr/bin/env node
+import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { digestFile, object, readInput } from "./tag-vocabulary.ts";
 import {
-  readBibliographyRules,
-  readBilingualTranslationRules,
-  readDeliveryRules,
-  readImageLayoutRules,
-  readOrganizationRules,
-  readPdfRules,
+  BIBLIOGRAPHY_RULES,
+  BILINGUAL_TRANSLATION_RULES,
+  DELIVERY_RULES,
+  IMAGE_LAYOUT_RULES,
+  ORGANIZATION_RULES,
+  PDF_RULES,
   type BibliographyRules,
   type BilingualTranslationRules,
   type DeliveryStatusRule,
   type ImageLayoutRules,
   type OrganizationRules,
   type PdfRules,
-} from "./skill-rules.ts";
+} from "./rules.ts";
+import { deliveryAuditSchema } from "./schemas.ts";
 import {
   check,
   formatUnknownValue,
@@ -235,12 +237,28 @@ async function auditItemFileChain(
       issues.push({ code: "INVALID_FILE_REF", item: label, role: "source" });
     }
     if (!inPlace) {
-      if (await lstatIfExists(path.resolve(sourcePath))) {
+      const resolvedSource = path.resolve(sourcePath);
+      if (await lstatIfExists(resolvedSource)) {
         issues.push({
           code: "ORIGINAL_NOT_DELETED",
           item: label,
           path: sourcePath,
         });
+      }
+      const sourceDir = path.dirname(resolvedSource);
+      const lockPrefix = `${path.basename(resolvedSource)}.`;
+      const siblings = await fs.readdir(sourceDir).catch(() => []);
+      for (const entry of siblings) {
+        if (
+          entry.startsWith(lockPrefix) &&
+          entry.endsWith(".conversion.lock.json")
+        ) {
+          issues.push({
+            code: "ORPHANED_CONVERSION_LOCK",
+            item: label,
+            path: path.join(sourceDir, entry),
+          });
+        }
       }
     } else if (backupObj && typeof backupObj.path === "string") {
       if (await lstatIfExists(path.resolve(backupObj.path))) {
@@ -333,23 +351,13 @@ async function auditDeliveryItem(
 }
 
 async function auditDelivery(reportPath: string, beforePath?: string) {
-  const [
-    bibRules,
-    deliveryRules,
-    pdfRules,
-    translationRules,
-    imageLayoutRules,
-    orgRules,
-    reportInput,
-  ] = await Promise.all([
-    readBibliographyRules(),
-    readDeliveryRules(),
-    readPdfRules(),
-    readBilingualTranslationRules(),
-    readImageLayoutRules(),
-    readOrganizationRules(),
-    readInput(reportPath),
-  ]);
+  const bibRules = BIBLIOGRAPHY_RULES;
+  const deliveryRules = DELIVERY_RULES;
+  const pdfRules = PDF_RULES;
+  const translationRules = BILINGUAL_TRANSLATION_RULES;
+  const imageLayoutRules = IMAGE_LAYOUT_RULES;
+  const orgRules = ORGANIZATION_RULES;
+  const reportInput = await readInput(reportPath);
   const report = reportInput.value;
   check(
     object(report) &&
@@ -428,7 +436,11 @@ function formatDeliveryMarkdown(
     const id = typeof item.id === "string" ? item.id : `item-${idx + 1}`;
     const format = typeof item.format === "string" ? item.format : "—";
     const isbn =
-      typeof item.isbnDisposition === "string" ? item.isbnDisposition : "—";
+      object(item.isbn) && typeof item.isbn.disposition === "string"
+        ? item.isbn.disposition
+        : typeof item.isbnDisposition === "string"
+          ? item.isbnDisposition
+          : "—";
     const anthology =
       object(item.anthologyScreening) &&
       typeof item.anthologyScreening.disposition === "string"
@@ -495,15 +507,21 @@ async function run(): Promise<void> {
       output: { type: "string" },
       "report-md": { type: "string" },
       path: { type: "string", multiple: true },
+      schema: { type: "boolean" },
       help: { type: "boolean" },
     },
   });
+  if (values.schema) {
+    process.stdout.write(JSON.stringify(deliveryAuditSchema(), null, 2) + "\n");
+    return;
+  }
   if (values.help || !positionals.length) {
     process.stdout.write(
       [
         "delivery-audit.ts snapshot --path FILE_OR_DIR [--path ...] [--output SNAPSHOT.json]",
         "delivery-audit.ts verify-naming --plan NAMING_PLAN.json [--directory TARGET_DIR] [--output AUDIT.json]",
         "delivery-audit.ts audit --input REPORT.json [--before SNAPSHOT.json] [--output AUDIT.json] [--report-md REPORT.md]",
+        "delivery-audit.ts --schema",
         "Read-only verification helper; never opens a Calibre database or modifies ebooks.",
         "",
       ].join("\n"),
@@ -513,8 +531,10 @@ async function run(): Promise<void> {
   if (positionals[0] === "snapshot") {
     const paths = values.path ?? [];
     check(paths.length > 0, "Supply at least one --path to snapshot");
-    const { protectedSidecars } = await readDeliveryRules();
-    const entries = await snapshotSidecars(paths, protectedSidecars);
+    const entries = await snapshotSidecars(
+      paths,
+      DELIVERY_RULES.protectedSidecars,
+    );
     await writeExclusiveJson(values.output, {
       schemaVersion: 1,
       operation: "calibre-sidecar-snapshot",

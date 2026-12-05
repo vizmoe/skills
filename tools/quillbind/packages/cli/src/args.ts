@@ -247,6 +247,26 @@ export function validateCrossCommandFlags(
     );
   const isEpubTranslate =
     command === "epub" && (subcommand ?? "").startsWith("translate-");
+  const supportsZhconvertGlossary =
+    isEpubTranslate ||
+    command === "build" ||
+    command === "preview" ||
+    (command === "epub" && subcommand === "convert") ||
+    (command === "pdf" && subcommand === "build-epub") ||
+    (command === "metadata" && subcommand === "zhconvert");
+  if (values.glossary !== undefined && !supportsZhconvertGlossary)
+    fail(
+      "ARGUMENT_CONFLICT",
+      "--glossary is supported by epub translate-*, build, preview, epub convert, pdf build-epub and metadata zhconvert only",
+    );
+  if (
+    values["keep-vertical"] !== undefined &&
+    !(command === "epub" && subcommand === "convert")
+  )
+    fail(
+      "ARGUMENT_CONFLICT",
+      "--keep-vertical is supported by epub convert only",
+    );
   if (
     !isEpubTranslate &&
     [
@@ -256,7 +276,6 @@ export function validateCrossCommandFlags(
       values["only-docs"],
       values["exclude-docs"],
       values["auto-classify"],
-      values.glossary,
       values.translations,
       values.style,
     ].some((value) => value !== undefined)

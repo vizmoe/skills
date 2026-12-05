@@ -1,5 +1,5 @@
 import { object, strings } from "./tag-vocabulary.ts";
-import type { OrganizationRules } from "./organization-rules.ts";
+import type { OrganizationRules } from "./rules.ts";
 import { formatUnknownValue, type AuditIssue } from "./audit-shared.ts";
 
 const SPLITTABLE_BOOK_FORMATS = new Set(["epub", "mobi", "azw3"]);
@@ -44,8 +44,23 @@ export function auditReportOrganizationActions(
   }
 
   const executedSet = new Set<string>();
+  let lastOrder = 0;
+  let lastAction = "";
   for (const action of report.actionsExecuted) {
-    if (defaultActions.has(action)) {
+    const rule = defaultActions.get(action);
+    if (rule) {
+      if (rule.order <= lastOrder) {
+        issues.push({
+          code: "ORGANIZATION_ACTION_ORDER_INVALID",
+          action,
+          order: rule.order,
+          previousAction: lastAction,
+          previousOrder: lastOrder,
+        });
+      } else {
+        lastOrder = rule.order;
+        lastAction = action;
+      }
       executedSet.add(action);
     } else if (Object.hasOwn(orgRules.optInActions, action)) {
       executedSet.add(action);

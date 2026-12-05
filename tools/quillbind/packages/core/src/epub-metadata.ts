@@ -293,6 +293,18 @@ export function applyBookWalkerMetadata(
   const protectedStructure = structure(document);
   const identifiers = elements(document, "identifier", NS.dc).map(serialize);
   const selected = lock.metadata;
+  const existingLanguages = elements(metadata, "language", NS.dc)
+    .map((node) => (node.textContent ?? "").trim())
+    .filter(Boolean);
+  if (
+    selected.language === "ja" &&
+    existingLanguages.some((lang) => /^zh(?:-|$)/iu.test(lang))
+  ) {
+    fail(
+      "BOOKWALKER_LANGUAGE_MISMATCH",
+      "Japanese-only BookWalker lock cannot be applied via epub enrich to a Chinese (zh*) EPUB; use OPF-only metadata bibliography-clean instead",
+    );
+  }
   const ctx: MetadataApplyContext = {
     document,
     metadata,

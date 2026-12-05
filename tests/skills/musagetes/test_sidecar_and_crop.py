@@ -27,16 +27,16 @@ def encode_image(width: int, height: int, fmt: str = "PNG", **save_kwargs) -> by
 
 class SidecarPolicyTableTests(unittest.TestCase):
     def setUp(self):
-        self.references = Path(rules.__file__).resolve().parents[1] / "references"
+        self.policies_path = rules.POLICIES_PATH
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
 
-    def rewritten_delivery(self, old: str, new: str) -> Path:
-        text = (self.references / "delivery.md").read_text(encoding="utf-8")
-        self.assertIn(old, text)
-        path = self.directory / "delivery.md"
-        path.write_text(text.replace(old, new, 1), encoding="utf-8")
+    def rewritten_policies(self, mutator) -> Path:
+        data = json.loads(self.policies_path.read_text(encoding="utf-8"))
+        mutator(data)
+        path = self.directory / "policies.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
         return path
 
     def test_documented_sidecar_policy_parses_cleanly(self):
@@ -55,20 +55,20 @@ class SidecarPolicyTableTests(unittest.TestCase):
         self.assertIsNone(policy.lookup(".rar"))
 
     def test_sidecar_extension_added_to_table_is_executed_immediately(self):
-        path = self.rewritten_delivery("| `playlist` | `.m3u, .m3u8` |", "| `playlist` | `.m3u, .m3u8, .pls` |")
+        path = self.rewritten_policies(lambda d: d["sidecar_policy"]["playlist"]["extensions"].append(".pls"))
         updated = rules.read_sidecar_policy(path)
         self.assertEqual(updated.lookup(".pls").category, "playlist")
         self.assertIsNone(rules.read_sidecar_policy().lookup(".pls"))
 
     def test_malformed_or_overlapping_sidecar_policy_fails_closed(self):
         cases = {
-            "duplicate extension": ("| `playlist` | `.m3u, .m3u8` |", "| `playlist` | `.m3u, .cue` |"),
-            "invalid action": ("| `cue` | `.cue` | `clean` | `preserve` |", "| `cue` | `.cue` | `delete` | `preserve` |"),
-            "missing category": ("| `cue` | `.cue` | `clean` | `preserve` |", ""),
+            "duplicate extension": lambda d: d["sidecar_policy"]["playlist"]["extensions"].append(".cue"),
+            "invalid action": lambda d: d["sidecar_policy"]["cue"].__setitem__("when_online_verified", "delete"),
+            "missing category": lambda d: d["sidecar_policy"].pop("cue"),
         }
-        for label, (old, new) in cases.items():
+        for label, mutator in cases.items():
             with self.subTest(case=label):
-                path = self.rewritten_delivery(old, new)
+                path = self.rewritten_policies(mutator)
                 with self.assertRaises(rules.RuleError) as ctx:
                     rules.read_sidecar_policy(path)
                 self.assertEqual(ctx.exception.issue["code"], "INVALID_SIDECAR_POLICY")

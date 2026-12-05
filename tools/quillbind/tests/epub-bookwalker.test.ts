@@ -210,3 +210,24 @@ it("exposes EPUB enrichment in the CLI with required source-lock and output argu
     ).code,
   ).toBe("ARGUMENT_CONFLICT");
 });
+
+it("blocks applying a Japanese-only BookWalker lock via epub enrich to a Chinese EPUB", async () => {
+  const { bytes } = await fixture();
+  const jpOnlyLock = await collectBookWalker(
+    {
+      kind: selection.kind,
+      language: "ja",
+      japaneseUrl: selection.japaneseUrl,
+      number: selection.number,
+      matchEvidence: selection.matchEvidence,
+    },
+    { online: true, fetcher: bookwalkerFetcher },
+  );
+  let caught: unknown;
+  try {
+    applyBookWalkerMetadata(bytes, jpOnlyLock);
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toMatchObject({ code: "BOOKWALKER_LANGUAGE_MISMATCH" });
+});

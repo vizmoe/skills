@@ -68,6 +68,7 @@ interface LoadedVocabulary {
   version: string;
   canonical: Set<string>;
   aliases: Map<string, string>;
+  migrations: Map<string, string>;
   source: { path: string; sha256: string };
   key: (value: string) => string;
   workKinds: Record<
@@ -79,40 +80,29 @@ interface LoadedVocabulary {
 export async function loadTagVocabulary(
   vocabularyFile?: string,
 ): Promise<LoadedVocabulary> {
-  const [loader, rulesLoader] = await Promise.all([
-    import(
-      pathToFileURL(
-        path.resolve(
-          repoRoot,
-          "../../skills/quillbind/scripts/tag-vocabulary.ts",
-        ),
-      ).href
-    ) as Promise<{
-      key: (value: string) => string;
-      loadVocabulary: (file?: string) => Promise<{
-        schemaVersion: number;
-        version: string;
-        canonical: Set<string>;
-        aliases: Map<string, string>;
-        source: { path: string; sha256: string };
-      }>;
-    }>,
-    import(
-      pathToFileURL(
-        path.resolve(repoRoot, "../../skills/quillbind/scripts/skill-rules.ts"),
-      ).href
-    ) as Promise<{
-      readWorkTypeTagRules: () => Promise<LoadedVocabulary["workKinds"]>;
-    }>,
-  ]);
-  const [loaded, workKinds] = await Promise.all([
-    loader.loadVocabulary(vocabularyFile),
-    rulesLoader.readWorkTypeTagRules(),
-  ]);
+  const loader = (await import(
+    pathToFileURL(
+      path.resolve(
+        repoRoot,
+        "../../skills/quillbind/scripts/tag-vocabulary.ts",
+      ),
+    ).href
+  )) as {
+    key: (value: string) => string;
+    loadVocabulary: (file?: string) => Promise<{
+      schemaVersion: number;
+      version: string;
+      canonical: Set<string>;
+      aliases: Map<string, string>;
+      migrations: Map<string, string>;
+      workKinds: LoadedVocabulary["workKinds"];
+      source: { path: string; sha256: string };
+    }>;
+  };
+  const loaded = await loader.loadVocabulary(vocabularyFile);
   return {
     ...loaded,
     key: loader.key,
-    workKinds,
   };
 }
 
@@ -313,8 +303,10 @@ function normalizeOriginalTags(
   const proposed: string[] = [];
   const changes: TagChange[] = [];
   for (const original of originalTags) {
+    const normalizedKey = vocabulary.key(original);
+    const migrated = vocabulary.migrations.get(normalizedKey);
     const normalized =
-      vocabulary.aliases.get(vocabulary.key(original)) ?? original;
+      vocabulary.aliases.get(normalizedKey) ?? migrated ?? original;
     if (
       decision.remove.includes(original) ||
       rule?.forbidden.includes(normalized)
@@ -335,7 +327,7 @@ function normalizeOriginalTags(
       changes.push({
         from: original,
         to: normalized,
-        reason: "vocabulary normalization",
+        reason: migrated ? "vocabulary migration" : "vocabulary normalization",
       });
   }
   return { proposed, changes };

@@ -9,8 +9,9 @@ import {
   requireValue,
   strings,
   type Vocabulary,
+  type WorkKindRule,
 } from "./tag-vocabulary.ts";
-import { readWorkTypeTagRules, type WorkKindRule } from "./skill-rules.ts";
+import { tagsSchema } from "./schemas.ts";
 
 interface BookInventoryItem {
   id: number;
@@ -191,7 +192,9 @@ function normalizeExistingTags(
   const proposed: string[] = [];
   const changes: TagChange[] = [];
   for (const original of bookTags) {
-    const tag = vocabulary.aliases.get(key(original)) ?? original;
+    const normalizedKey = key(original);
+    const migrated = vocabulary.migrations.get(normalizedKey);
+    const tag = vocabulary.aliases.get(normalizedKey) ?? migrated ?? original;
     if (decision?.remove?.includes(original) || rule?.forbidden.includes(tag)) {
       changes.push({
         from: original,
@@ -209,7 +212,7 @@ function normalizeExistingTags(
       changes.push({
         from: original,
         to: tag,
-        reason: "vocabulary normalization",
+        reason: migrated ? "vocabulary migration" : "vocabulary normalization",
       });
     }
   }
@@ -324,12 +327,17 @@ async function run(): Promise<void> {
       vocabulary: { type: "string" },
       decisions: { type: "string" },
       output: { type: "string" },
+      schema: { type: "boolean" },
       help: { type: "boolean" },
     },
   });
+  if (values.schema) {
+    process.stdout.write(JSON.stringify(tagsSchema(), null, 2) + "\n");
+    return;
+  }
   if (values.help) {
     console.log(
-      "tags.ts audit --input INVENTORY.json [--vocabulary CURRENT.json] [--decisions DECISIONS.json] [--output NEW.json]\nRead-only inputs; JSON proposals only. Never opens or writes a Calibre library.",
+      "tags.ts audit --input INVENTORY.json [--vocabulary CURRENT.json] [--decisions DECISIONS.json] [--output NEW.json]\ntags.ts --schema\nRead-only inputs; JSON proposals only. Never opens or writes a Calibre library.",
     );
     return;
   }
@@ -337,10 +345,8 @@ async function run(): Promise<void> {
     positionals.length === 1 && positionals[0] === "audit" && values.input,
     "Use audit --input INVENTORY.json; see --help",
   );
-  const [vocabulary, kinds] = await Promise.all([
-    loadVocabulary(values.vocabulary),
-    readWorkTypeTagRules(),
-  ]);
+  const vocabulary = await loadVocabulary(values.vocabulary);
+  const kinds = vocabulary.workKinds;
   const inventory = await readInput(values.input);
   const decisions = values.decisions
     ? await readInput(values.decisions)

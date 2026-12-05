@@ -7,16 +7,51 @@ import re
 import runpy
 import sys
 
+sys.dont_write_bytecode = True
 
-def recording_fields():
-    text = (Path(__file__).resolve().parent.parent / 'references/search.md').read_text(encoding='utf-8')
-    rows = re.findall(r'^\| `musicbrainz-recording` \| `([^`]+)` \|$', text, re.M)
-    if len(rows) != 1 or 'dur' not in rows[0].split():
+
+def recording_fields(path=None):
+    target = path or Path(__file__).resolve().with_name('policies.json')
+    raw = json.loads(target.read_text(encoding='utf-8'))
+    fields = raw.get('musicbrainz_recording_fields') if isinstance(raw, dict) else None
+    if not isinstance(fields, list) or 'dur' not in fields:
         raise ValueError('Recording field table is missing or malformed.')
-    fields = rows[0].split()
-    if len(fields) != len(set(fields)) or any(not re.fullmatch('[a-z]+', field) for field in fields):
+    if len(fields) != len(set(fields)) or any(not isinstance(field, str) or not re.fullmatch('[a-z]+', field) for field in fields):
         raise ValueError('Invalid or duplicate recording fields.')
     return set(fields)
+
+
+def dual_source_families(path=None):
+    target = path or Path(__file__).resolve().with_name('policies.json')
+    raw = json.loads(target.read_text(encoding='utf-8'))
+    families = raw.get('dual_source_families') if isinstance(raw, dict) else None
+    if not isinstance(families, dict) or not families:
+        raise ValueError('dual_source_families is missing in policies.json.')
+    return families
+
+
+SCHEMA = {
+    'schema_version': 1,
+    'script': 'search-ledger.py',
+    'flags': ['--input <file.json|->', '[--require-dual-source]', '--schema'],
+    'input': {
+        'routes': [{
+            'id': 'unique route id',
+            'source': 'musicbrainz-recording|musicbrainz-release|apple-music|itunes-search|...',
+            'required': True,
+            'attempts': [{
+                'query': 'actual query string',
+                'syntax_valid': True,
+                'response_valid': True,
+                'http_status': '200 or null (XOR transport_error)',
+                'transport_error': 'timeout|connection|tls|unknown or null',
+                'result_count': 'nonnegative int or null',
+                'pages_complete': True,
+                'duration_unit': 'ms (required when dur: used in musicbrainz-recording)',
+            }],
+        }],
+    },
+}
 
 
 def query_fields(query):
@@ -112,14 +147,26 @@ def _audit_route(route, seen, allowed, outcomes, errors):
     latest = attempts[-1] if attempts else {'status': 'NOT_RUN', 'fields': []}
     attempt_errors = sum(item['status'] in errors for item in attempts)
     return {
-        'entry': {'id': identity, 'required': route['required'], **latest},
+        'entry': {'id': identity, 'source': source, 'required': route['required'], **latest},
         'complete': latest['status'] in {'HIT', 'ZERO'},
         'latest_error': int(latest['status'] in errors),
         'attempt_errors': attempt_errors,
     }
 
 
-def audit(data):
+def _missing_dual_sources(required_entries, families):
+    covered = set()
+    for item in required_entries:
+        if item['status'] not in {'HIT', 'ZERO'}:
+            continue
+        src = item['source'].lower()
+        for family, prefixes in families.items():
+            if any(src.startswith(prefix) for prefix in prefixes):
+                covered.add(family)
+    return sorted(set(families) - covered)
+
+
+def audit(data, *, require_dual_source=False):
     if not isinstance(data, dict) or not isinstance(data.get('routes'), list) or not data['routes']:
         raise ValueError('Expected a nonempty routes list.')
     allowed = recording_fields()
@@ -137,20 +184,30 @@ def audit(data):
         error_count += outcome['latest_error']
         (completed if outcome['complete'] else pending).append(entry['id'])
     required = [item for item in results if item['required']]
-    coverage_complete = bool(required) and all(item['status'] in {'HIT', 'ZERO'} for item in required)
-    return {'scope': 'search_coverage_only', 'routes': results, 'completed_routes': completed,
-            'pending': pending, 'coverage_complete': coverage_complete,
-            'no_results': coverage_complete and all(item['status'] == 'ZERO' for item in results),
-            'error_count': error_count, 'attempt_error_count': attempt_error_count}
+    missing_sources = _missing_dual_sources(required, dual_source_families()) if require_dual_source else []
+    coverage_complete = bool(required) and all(item['status'] in {'HIT', 'ZERO'} for item in required) and not missing_sources
+    output = {'scope': 'search_coverage_only', 'routes': results, 'completed_routes': completed,
+              'pending': pending, 'coverage_complete': coverage_complete,
+              'no_results': coverage_complete and all(item['status'] == 'ZERO' for item in results),
+              'error_count': error_count, 'attempt_error_count': attempt_error_count}
+    if require_dual_source:
+        output['missing_sources'] = missing_sources
+    return output
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--input', required=True, help='JSON path or - for stdin')
-    args = parser.parse_args()
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument('--input', help='JSON path or - for stdin')
+    group.add_argument('--schema', action='store_true', help='Print machine-readable input schema and exit.')
+    parser.add_argument('--require-dual-source', action='store_true', help='Require completed routes covering both MusicBrainz and Apple/iTunes.')
+    args = parser.parse_args(argv)
+    if args.schema:
+        print(json.dumps(SCHEMA, ensure_ascii=False, indent=2))
+        return 0
     try:
         raw = sys.stdin.read() if args.input == '-' else Path(args.input).read_text(encoding='utf-8')
-        result = audit(json.loads(raw))
+        result = audit(json.loads(raw), require_dual_source=args.require_dual_source)
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result['coverage_complete'] else 1
     except (ValueError, OSError) as error:

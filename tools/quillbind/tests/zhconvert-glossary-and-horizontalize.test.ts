@@ -442,5 +442,31 @@ describe("Vertical-to-horizontal EPUB conversion and integrated China ZhConvert"
     expect(text).toContain("克劳德·定制");
     expect(text).toContain("软体专名");
     expect(text).toContain("「星辰之書」");
+
+    // Verify CLI epub convert --to china --glossary replays offline cleanly
+    const glossaryPath = path.join(dir, "glossary.json");
+    await fs.writeFile(glossaryPath, JSON.stringify(glossary));
+    const cliOut = path.join(dir, "cn-horizontal-cli.epub");
+    const cliRes = await run(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        path.join(repoRoot, "packages/cli/src/index.ts"),
+        "epub",
+        "convert",
+        src,
+        "--to",
+        "china",
+        "--glossary",
+        glossaryPath,
+        "--output",
+        cliOut,
+        "--json",
+      ],
+      { cwd: repoRoot },
+    );
+    expect(cliRes.exitCode, cliRes.stdout + cliRes.stderr).toBe(0);
+    expect(JSON.parse(cliRes.stdout).status).toBe("pass");
   }, 90_000);
 });

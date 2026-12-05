@@ -39,12 +39,10 @@ class ReportAuditTests(unittest.TestCase):
                 'outputs': outputs if outputs is not None else [file_id], 'evidence': 'synthetic verified operation'}
 
     def test_documented_output_keys_are_the_emitted_keys(self):
-        text = (SCRIPTS.parent / 'references/reporting.md').read_text(encoding='utf-8')
-        section = text.split('## 只读报告审计', 1)[1]
-        documented = re.findall(r'^\| `([a-z_]+)` \| [^|]+ \| [^|]+ \|$', section.split('输出 `categories`', 1)[1], re.M)
+        expected = report.schema()['output_categories']
         self.file('one')
         emitted = report.audit(self.root, self.request)
-        self.assertEqual(documented, list(emitted['categories']))
+        self.assertEqual(expected, list(emitted['categories']))
         self.assertEqual(set(emitted['counts']), set(emitted['categories']))
 
     def test_audio_attachments_and_nine_cover_gaps_have_independent_counts(self):

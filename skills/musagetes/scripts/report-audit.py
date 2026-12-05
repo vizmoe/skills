@@ -8,9 +8,11 @@ from pathlib import Path
 import re
 import sys
 
+sys.dont_write_bytecode = True
+
 from library_guard import (GuardError, collision_key, fingerprint, parts, root_path,
                            source_path, unique_object)
-from music_rules import read_vocabulary
+from music_rules import read_report_categories, read_vocabulary
 
 
 def require(condition, detail):
@@ -162,8 +164,7 @@ def audit(root: Path, request: dict) -> dict:
     cues = latest(request['cues'], files, ('missing_source', 'duplicate', 'resolved', 'pending'), False)
     issues = []
     actual = _verify_actual_files(root, files, issues)
-    categories = {key: [] for key in ('unidentified_audio', 'partial_matches', 'missing_cover', 'unknown_cover',
-                  'cue_missing_source', 'cue_duplicates', 'cue_other', 'evidence_files', 'published', 'cleaned_duplicates')}
+    categories = {key: [] for key in read_report_categories()}
     published, _, pub_superseded, pub_accounted = _apply_completed_outcomes(publications, 'published', actual, issues)
     _, cleaned, clean_superseded, clean_accounted = _apply_completed_outcomes(cleanups, 'removed', actual, issues)
     categories['cleaned_duplicates'].extend(cleaned)
@@ -224,12 +225,34 @@ def format_markdown(result: dict) -> str:
     return '\n'.join(lines)
 
 
-def main():
+def schema():
+    return {
+        'schema_version': 1,
+        'script': 'report-audit.py',
+        'flags': ['--root <abs-dir>', '--input <file.json|->', '[--report-md <new-file.md>]', '--schema'],
+        'output_categories': list(read_report_categories()),
+        'input': {
+            'groups': [{'id': 'group-id', 'cover': 'present|missing|unknown|not_applicable'}],
+            'files': [{'id': 'file-id', 'group': 'group-id', 'path': 'rel/path', 'sha256': '<64-hex>', 'kind': 'audio|cue|evidence', 'match_status': 'FULL|PARTIAL_MATCH|UNCONFIRMED|null'}],
+            'publications': [{'file_id': 'file-id', 'sequence': 1, 'status': 'published|pending', 'outputs': ['file-id'], 'evidence': 'ref'}],
+            'cleanups': [{'file_id': 'file-id', 'sequence': 1, 'status': 'removed|pending|preserved', 'outputs': ['file-id'], 'evidence': 'ref'}],
+            'cues': [{'file_id': 'file-id', 'sequence': 1, 'status': 'missing_source|duplicate|resolved|pending', 'evidence': 'ref'}],
+        },
+    }
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', required=True)
-    parser.add_argument('--input', required=True)
+    parser.add_argument('--root')
+    parser.add_argument('--input')
     parser.add_argument('--report-md', help='Optional new path to write a human-readable Markdown summary.')
-    args = parser.parse_args()
+    parser.add_argument('--schema', action='store_true', help='Print machine-readable input/output schema and exit.')
+    args = parser.parse_args(argv)
+    if args.schema:
+        print(json.dumps(schema(), ensure_ascii=False, indent=2))
+        return 0
+    if not args.root or not args.input:
+        parser.error('--root and --input are required unless --schema is used.')
     try:
         raw = sys.stdin.read() if args.input == '-' else Path(args.input).read_text(encoding='utf-8')
         result = audit(root_path(args.root), json.loads(raw, object_pairs_hook=unique_object))

@@ -50,18 +50,16 @@ class StagingAuditTests(unittest.TestCase):
         self.assertIn('quarantine', policy.state_staging_dirs)
         self.assertIn('.staging', policy.bypass_dirs)
 
-        custom = self.root / 'execution-custom.md'
-        custom.write_text(
-            '# Execution\n\n## 事务与恢复\n\n### Staging 生命周期与退场\n\n'
-            '| 残留规则类型 | 匹配模式 | 检查范围 |\n'
-            '| --- | --- | --- |\n'
-            '| `suffix` | `.scratch` | `root` |\n'
-            '| `infix` | `.wip.` | `root` |\n'
-            '| `suffix` | `.rawpcm` | `staging` |\n'
-            '| `staging_dir` | `workstage` | `state` |\n'
-            '| `bypass_dir` | `.workstage` | `root_top` |\n',
-            encoding='utf-8',
-        )
+        custom = self.root / 'policies-custom.json'
+        custom.write_text(json.dumps({
+            'staging_policy': {
+                'root_temp_suffixes': ['.scratch'],
+                'root_temp_infixes': ['.wip.'],
+                'staging_temp_suffixes': ['.rawpcm'],
+                'state_staging_dirs': ['workstage'],
+                'bypass_dirs': ['.workstage'],
+            },
+        }), encoding='utf-8')
         parsed = rules.read_staging_policy(custom)
         self.assertEqual(parsed.root_temp_suffixes, frozenset({'.scratch'}))
         self.assertEqual(parsed.root_temp_infixes, frozenset({'.wip.'}))
@@ -69,8 +67,8 @@ class StagingAuditTests(unittest.TestCase):
         self.assertEqual(parsed.state_staging_dirs, frozenset({'workstage'}))
         self.assertEqual(parsed.bypass_dirs, frozenset({'.workstage'}))
 
-        broken = self.root / 'execution-broken.md'
-        broken.write_text('# Execution\n\n### Staging 生命周期与退场\n\nno table here\n', encoding='utf-8')
+        broken = self.root / 'policies-broken.json'
+        broken.write_text(json.dumps({'staging_policy': {'root_temp_suffixes': ['.tmp']}}), encoding='utf-8')
         with self.assertRaises(rules.RuleError) as ctx:
             rules.read_staging_policy(broken)
         self.assertEqual(ctx.exception.issue['code'], 'INVALID_STAGING_POLICY')

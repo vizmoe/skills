@@ -13,7 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / 'skills/musagetes/scripts/source-throttle.py'
-REFERENCE = ROOT / 'skills/musagetes/references/requests.md'
+POLICIES = ROOT / 'skills/musagetes/scripts/policies.json'
 MB = 'https://musicbrainz.org/ws/2/release/?query=album'
 ITUNES = 'https://itunes.apple.com/search?term=album&country=JP'
 
@@ -173,31 +173,39 @@ class SourceThrottleTests(unittest.TestCase):
 
     def test_reference_tables_are_the_policy_source(self):
         with tempfile.TemporaryDirectory() as directory:
-            reference = Path(directory) / 'requests.md'
-            text = REFERENCE.read_text()
-            changed = text.replace('| `itunes.apple.com` | 3.1 |', '| `itunes.apple.com` | 5 |')
-            self.assertNotEqual(text, changed)
-            reference.write_text(changed)
-            policy = self.throttle.read_policy(reference)
+            path = Path(directory) / 'policies.json'
+            data = json.loads(POLICIES.read_text(encoding='utf-8'))
+            for entry in data['request_policy']['hosts']:
+                if 'itunes.apple.com' in entry['aliases']:
+                    entry['min_interval'] = 5.0
+            path.write_text(json.dumps(data), encoding='utf-8')
+            policy = self.throttle.read_policy(path)
             result = self.throttle.evaluate({'operation': 'observe', 'url': ITUNES,
                 'now': 1000, 'attempt': 1, 'status': 200}, policy=policy)
             self.assertEqual(result['wait_seconds'], 5)
 
     def test_malformed_policy_rows_fail_instead_of_silently_losing_a_service_floor(self):
-        original = REFERENCE.read_text()
-        for replacement in ('| itunes.apple.com | 3.1 |', '| `itunes.apple.com` | invalid |'):
-            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / 'requests.md'
-                path.write_text(original.replace('| `itunes.apple.com` | 3.1 |', replacement))
+        original = json.loads(POLICIES.read_text(encoding='utf-8'))
+        cases = [
+            lambda d: d['request_policy']['hosts'].__setitem__(1, {'aliases': [], 'min_interval': 3.1}),
+            lambda d: d['request_policy']['hosts'].__setitem__(1, {'aliases': ['itunes.apple.com'], 'min_interval': 'invalid'}),
+        ]
+        for mutator in cases:
+            with tempfile.TemporaryDirectory() as directory:
+                data = copy.deepcopy(original)
+                mutator(data)
+                path = Path(directory) / 'policies.json'
+                path.write_text(json.dumps(data), encoding='utf-8')
                 with self.assertRaises(ValueError):
                     self.throttle.read_policy(path)
 
     def test_policy_changes_to_response_classes_and_retry_budget_are_executed(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'requests.md'
-            path.write_text(REFERENCE.read_text()
-                .replace('`408, 500, 502, 504, timeout, connection`', '`408, 409, 500, 502, 504, timeout, connection`')
-                .replace('| `max_attempts` | 3 |', '| `max_attempts` | 2 |'))
+            path = Path(directory) / 'policies.json'
+            data = json.loads(POLICIES.read_text(encoding='utf-8'))
+            data['request_policy']['outcomes']['transient'].append('409')
+            data['request_policy']['settings']['max_attempts'] = 2
+            path.write_text(json.dumps(data), encoding='utf-8')
             policy = self.throttle.read_policy(path)
             data = {'operation': 'observe', 'url': MB, 'now': 1000, 'attempt': 1, 'status': 409}
             self.assertEqual(self.throttle.evaluate(data, policy=policy)['action'], 'retry')

@@ -9,9 +9,7 @@ import { json, readJson } from "./json.js";
 
 export function aceExecutable() {
   try {
-    return createRequire(import.meta.url).resolve(
-      "@daisy/ace/bin/ace-puppeteer.js",
-    );
+    return createRequire(import.meta.url).resolve("@daisy/ace-cli/bin/ace.js");
   } catch {
     fail(
       "ENVIRONMENT_ERROR",

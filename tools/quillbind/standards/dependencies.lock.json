@@ -190,7 +190,7 @@
       }
     },
     {
-      "name": "@daisy/ace",
+      "name": "@daisy/ace-cli",
       "version": "1.4.6",
       "license": "MIT",
       "engines": {
@@ -198,7 +198,7 @@
         "yarn": "^1.22.0",
         "npm": ">=10.0.0"
       },
-      "integrity": "sha512-OrhSMV+cUPJTMb3L+lc8CmUqfVzKkIQWI0wezr7D5qC0IhogWglG+/XrajS2P0UXsMlc/XVEaJmWWczApDc8lA==",
+      "integrity": "sha512-NUQxrSxRCGymqeGDs2UypEFayQABMp6DxM2ZCoXvigbieUJmnw2SR+BdjVvBoBIEuinfZNIDJ6u4Al6zLjov8w==",
       "publishedAt": "2026-04-24T17:34:27.666Z",
       "repository": {
         "type": "git",

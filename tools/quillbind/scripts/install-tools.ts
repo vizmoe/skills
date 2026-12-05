@@ -3,7 +3,7 @@ import { readJson, json } from "../packages/core/src/json.js";
 import { repoRoot } from "../packages/core/src/runtime.js";
 import { run } from "../packages/core/src/process.js";
 import { fail } from "../packages/core/src/errors.js";
-import { installPinnedTools } from "./tool-cache.ts";
+import { ensurePinnedBrowser, installPinnedTools } from "./tool-cache.ts";
 const lock = await readJson<{
   epubcheck: { version: string; url: string; sha256: string };
   java: {
@@ -26,28 +26,8 @@ const tools = await installPinnedTools({
 });
 for (const url of tools.downloaded) console.log(`Downloaded ${url}`);
 for (const name of tools.pruned) console.log(`Pruned ${name}`);
-const browsers =
-  process.env.PLAYWRIGHT_BROWSERS_PATH ??
-  path.join(repoRoot, ".cache/ms-playwright");
-const browserInstall = await run(
-  process.execPath,
-  [
-    path.join(repoRoot, "node_modules/@playwright/test/cli.js"),
-    "install",
-    "chromium",
-  ],
-  { timeout: 600000, env: { PLAYWRIGHT_BROWSERS_PATH: browsers } },
-);
-process.stdout.write(browserInstall.stdout);
-process.stderr.write(browserInstall.stderr);
-if (browserInstall.exitCode !== 0)
-  fail("BROWSER_INSTALL", "Playwright browser installation failed");
-await json(path.join(directory, "installed.json"), {
-  ...(await readJson<Record<string, unknown>>(
-    path.join(directory, "installed.json"),
-  )),
-  playwrightBrowsersPath: browsers,
-});
+const defaultBrowsersDir = path.join(repoRoot, ".cache/ms-playwright");
+const browsers = process.env.PLAYWRIGHT_BROWSERS_PATH ?? defaultBrowsersDir;
 const browserInfo = await run(
   process.execPath,
   [
@@ -58,8 +38,33 @@ const browserInfo = await run(
   { env: { PLAYWRIGHT_BROWSERS_PATH: browsers } },
 );
 if (browserInfo.exitCode !== 0) fail("BROWSER_INSTALL", browserInfo.stderr);
-await json(
-  path.join(directory, "browser.json"),
-  JSON.parse(browserInfo.stdout),
-);
-console.log("EPUBCheck hash verified; pinned Playwright Chromium installed.");
+const defaultExecutablePath = (
+  JSON.parse(browserInfo.stdout) as { executablePath: string }
+).executablePath;
+const browser = await ensurePinnedBrowser({
+  browsersDir: browsers,
+  defaultExecutablePath,
+  pruneBrowsers: !process.env.PLAYWRIGHT_BROWSERS_PATH,
+  runInstall: async (args) => {
+    const browserInstall = await run(
+      process.execPath,
+      [path.join(repoRoot, "node_modules/@playwright/test/cli.js"), ...args],
+      { timeout: 600000, env: { PLAYWRIGHT_BROWSERS_PATH: browsers } },
+    );
+    process.stdout.write(browserInstall.stdout);
+    process.stderr.write(browserInstall.stderr);
+    if (browserInstall.exitCode !== 0)
+      fail("BROWSER_INSTALL", "Playwright browser installation failed");
+  },
+});
+for (const name of browser.pruned) console.log(`Pruned browser ${name}`);
+await json(path.join(directory, "installed.json"), {
+  ...(await readJson<Record<string, unknown>>(
+    path.join(directory, "installed.json"),
+  )),
+  playwrightBrowsersPath: browsers,
+});
+await json(path.join(directory, "browser.json"), {
+  executablePath: browser.executablePath,
+});
+console.log("EPUBCheck hash verified; pinned Playwright Chromium ready.");

@@ -83,17 +83,6 @@
       }
     },
     {
-      "name": "mdast-util-to-string",
-      "version": "4.0.0",
-      "license": "MIT",
-      "integrity": "sha512-0H44vDimn51F0YwvxSJSm0eCDOJTRlmN0R1yBh4HLj9wiV1Dn0QoXGbvFAWj2hSItVTlCmBF1hqKlIyUBVFLPg==",
-      "publishedAt": "2023-07-07T16:19:50.488Z",
-      "repository": {
-        "type": "git",
-        "url": "git+https://github.com/syntax-tree/mdast-util-to-string.git"
-      }
-    },
-    {
       "name": "saxes",
       "version": "6.0.0",
       "license": "ISC",
@@ -324,18 +313,6 @@
         "url": "https://github.com/DefinitelyTyped/DefinitelyTyped.git",
         "type": "git",
         "directory": "types/node"
-      }
-    },
-    {
-      "name": "@types/mdast",
-      "version": "4.0.4",
-      "license": "MIT",
-      "integrity": "sha512-kGaNbPh1k7AFzgpud/gMdvIm5xuECykRR+JnWKQno9TAXVa6WIVCGTPvYGekIDL4uwCZQSYbUxNBSb1aUo79oA==",
-      "publishedAt": "2024-05-14T07:35:37.616Z",
-      "repository": {
-        "url": "https://github.com/DefinitelyTyped/DefinitelyTyped.git",
-        "type": "git",
-        "directory": "types/mdast"
       }
     },
     {

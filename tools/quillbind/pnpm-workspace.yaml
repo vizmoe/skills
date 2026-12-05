@@ -9,6 +9,8 @@ storeDir: .cache/pnpm-store
 overrides:
   # Fix GHSA-x5fp-wj9c-mxmx and GHSA-4mjr-xmp4-gh2g in Ace's HTTP dependencies.
   qs@6.15.3: 6.16.0
+  # math.ts only uses TeX input + MathML serialization; output fonts (50 MiB) are never loaded.
+  "@mathjax/mathjax-newcm-font": "-"
 minimumReleaseAgeExclude:
   - "@playwright/test@1.63.0"
   - playwright-core@1.63.0

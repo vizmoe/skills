@@ -12,13 +12,13 @@ RUN pnpm install --frozen-lockfile
 COPY tools/quillbind/scripts/install-manga-ci.ts tools/quillbind/scripts/download-manga-package.ts scripts/
 COPY tools/quillbind/standards/manga-tools.lock.json standards/manga-tools.lock.json
 RUN node scripts/install-manga-ci.ts
-COPY tools/quillbind/scripts/install-tools.ts scripts/
-COPY tools/quillbind/packages/core/src/ packages/core/src/
-COPY tools/quillbind/standards/tools.lock.json standards/tools.lock.json
-RUN node --import tsx scripts/install-tools.ts
 COPY tools/quillbind/scripts/install-qa-fonts.ts scripts/
 COPY tools/quillbind/standards/qa-fonts.lock.json standards/qa-fonts.lock.json
 RUN node scripts/install-qa-fonts.ts /usr/local/share/fonts/quillbind
+COPY tools/quillbind/scripts/install-tools.ts tools/quillbind/scripts/tool-cache.ts scripts/
+COPY tools/quillbind/packages/core/src/errors.ts tools/quillbind/packages/core/src/files.ts tools/quillbind/packages/core/src/hash.ts tools/quillbind/packages/core/src/json.ts tools/quillbind/packages/core/src/paths.ts tools/quillbind/packages/core/src/process.ts tools/quillbind/packages/core/src/runtime.ts tools/quillbind/packages/core/src/zip.ts packages/core/src/
+COPY tools/quillbind/standards/tools.lock.json standards/tools.lock.json
+RUN node --import tsx scripts/install-tools.ts
 COPY tools/quillbind/ ./
 COPY LICENSE /app/LICENSE
 COPY skills/quillbind/ /app/skills/quillbind/

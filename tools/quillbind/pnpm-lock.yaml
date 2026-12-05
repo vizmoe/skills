@@ -6,6 +6,7 @@ settings:
 
 overrides:
   qs@6.15.3: 6.16.0
+  '@mathjax/mathjax-newcm-font': '-'
 
 importers:
 
@@ -17,9 +18,6 @@ importers:
       '@playwright/test':
         specifier: 1.63.0
         version: 1.63.0
-      '@types/mdast':
-        specifier: 4.0.4
-        version: 4.0.4
       '@types/node':
         specifier: 26.4.1
         version: 26.4.1
@@ -92,9 +90,6 @@ importers:
       github-slugger:
         specifier: 2.0.0
         version: 2.0.0
-      mdast-util-to-string:
-        specifier: 4.0.0
-        version: 4.0.0
       postcss:
         specifier: 8.5.28
         version: 8.5.28
@@ -659,9 +654,6 @@ packages:
 
   '@keyv/serialize@1.1.1':
     resolution: {integrity: sha512-dXn3FZhPv0US+7dtJsIi2R+c7qWYiReoEh5zUntWCf4oSpMNib8FDhSoed6m3QyZdx5hK7iLFkYk3rNxwt8vTA==}
-
-  '@mathjax/mathjax-newcm-font@4.1.3':
-    resolution: {integrity: sha512-gzAB3dFHilHX1l5x2xUqRL+1jDQt3Fyza1DkEMVXWC4E8SvsGdlgEza47HYi2WhVcgfkvf4zgUGzuhbq3Pjlew==}
 
   '@mathjax/src@4.1.3':
     resolution: {integrity: sha512-rIrWquuBSoJuoMBdC/1qD+AUHTorlccPicoVy6P2xbUgnuDBpCcpbHtOAsB8L3hdCHtNBg92lF8e3Fz+pkcQbw==}
@@ -3918,11 +3910,8 @@ snapshots:
 
   '@keyv/serialize@1.1.1': {}
 
-  '@mathjax/mathjax-newcm-font@4.1.3': {}
-
   '@mathjax/src@4.1.3':
     dependencies:
-      '@mathjax/mathjax-newcm-font': 4.1.3
       mhchemparser: 4.2.1
       mj-context-menu: 1.0.0
       speech-rule-engine: 5.0.0-rc.4

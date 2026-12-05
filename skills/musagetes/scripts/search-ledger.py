@@ -4,16 +4,58 @@ import argparse
 import json
 from pathlib import Path
 import re
-import runpy
 import sys
 
 sys.dont_write_bytecode = True
 
+_POLICIES_CACHE = {}
+
+
+def _load_policies(path=None):
+    target = (path or Path(__file__).resolve().with_name('policies.json')).resolve()
+    st = target.stat()
+    key = (target, st.st_mtime_ns, st.st_size)
+    if key not in _POLICIES_CACHE:
+        raw = json.loads(target.read_text(encoding='utf-8'))
+        if not isinstance(raw, dict):
+            raise ValueError('Policies file must be a JSON object.')
+        _POLICIES_CACHE[key] = raw
+    return _POLICIES_CACHE[key]
+
+
+def _expand_response_keys(item):
+    if re.fullmatch(r'\d{3}-\d{3}', item):
+        start, end = map(int, item.split('-'))
+        if not 100 <= start <= end <= 599:
+            raise ValueError('Invalid HTTP status range in request policy.')
+        return [str(code) for code in range(start, end + 1)]
+    if not re.fullmatch(r'[1-5]\d{2}|timeout|connection|tls|unknown', item):
+        raise ValueError('Invalid response in request policy.')
+    return [item]
+
+
+def request_outcomes(path=None):
+    raw_outcomes = (_load_policies(path).get('request_policy') or {}).get('outcomes')
+    if not isinstance(raw_outcomes, dict) or not raw_outcomes:
+        raise ValueError('Missing request_policy.outcomes in policies.json.')
+    outcomes = {}
+    for category, specs in raw_outcomes.items():
+        if category not in {'success', 'throttle', 'transient', 'block', 'stop'}:
+            raise ValueError('Unknown response category in request policy.')
+        if not isinstance(specs, list) or not specs:
+            raise ValueError('Outcome specifications must be nonempty lists.')
+        for item in specs:
+            if not isinstance(item, str):
+                raise ValueError('Outcome spec must be a string.')
+            for key in _expand_response_keys(item.strip()):
+                if key in outcomes:
+                    raise ValueError('Duplicate response in request policy.')
+                outcomes[key] = category
+    return outcomes
+
 
 def recording_fields(path=None):
-    target = path or Path(__file__).resolve().with_name('policies.json')
-    raw = json.loads(target.read_text(encoding='utf-8'))
-    fields = raw.get('musicbrainz_recording_fields') if isinstance(raw, dict) else None
+    fields = _load_policies(path).get('musicbrainz_recording_fields')
     if not isinstance(fields, list) or 'dur' not in fields:
         raise ValueError('Recording field table is missing or malformed.')
     if len(fields) != len(set(fields)) or any(not isinstance(field, str) or not re.fullmatch('[a-z]+', field) for field in fields):
@@ -22,9 +64,7 @@ def recording_fields(path=None):
 
 
 def dual_source_families(path=None):
-    target = path or Path(__file__).resolve().with_name('policies.json')
-    raw = json.loads(target.read_text(encoding='utf-8'))
-    families = raw.get('dual_source_families') if isinstance(raw, dict) else None
+    families = _load_policies(path).get('dual_source_families')
     if not isinstance(families, dict) or not families:
         raise ValueError('dual_source_families is missing in policies.json.')
     return families
@@ -81,7 +121,7 @@ def _validate_attempt_response(attempt, outcomes):
     if (status is None) == (transport is None):
         raise ValueError('Each attempt needs exactly one of http_status or transport_error.')
     if transport is not None and (not isinstance(transport, str) or transport.isdigit() or transport not in outcomes):
-        raise ValueError('transport_error must be a transport error declared in requests.md.')
+        raise ValueError('transport_error must be a transport error declared in policies.json.')
     return status, transport
 
 
@@ -170,9 +210,7 @@ def audit(data, *, require_dual_source=False):
     if not isinstance(data, dict) or not isinstance(data.get('routes'), list) or not data['routes']:
         raise ValueError('Expected a nonempty routes list.')
     allowed = recording_fields()
-    # Reuse the scheduler's parsed response policy rather than a second status list.
-    scheduler = runpy.run_path(str(Path(__file__).with_name('source-throttle.py')))
-    outcomes = scheduler['read_policy']()['outcomes']
+    outcomes = request_outcomes()
     completed, pending, results, seen = [], [], [], set()
     errors = {'INVALID_QUERY', 'TEMPORARY_FAILURE', 'FAILED'}
     error_count = attempt_error_count = 0

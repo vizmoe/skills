@@ -6,12 +6,15 @@ import argparse
 import copy
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+import fcntl
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
 import sys
+import tempfile
 import time
 from urllib.parse import urlsplit
 
@@ -61,9 +64,16 @@ def _validate_policy_settings(hosts, outcomes, settings):
         raise ValueError('Invalid backoff/recovery factor or jitter ratio.')
 
 
+_POLICY_CACHE = {}
+
+
 def read_policy(path=None):
-    """Read service floors, response classes and tuning from policies.json."""
-    target = path or Path(__file__).resolve().with_name('policies.json')
+    """Read service floors, response classes and tuning from policies.json (cached by stat)."""
+    target = (path or Path(__file__).resolve().with_name('policies.json')).resolve()
+    st = target.stat()
+    cache_key = (target, st.st_mtime_ns, st.st_size)
+    if cache_key in _POLICY_CACHE:
+        return _POLICY_CACHE[cache_key]
     raw_root = json.loads(target.read_text(encoding='utf-8'))
     raw = raw_root.get('request_policy') if isinstance(raw_root, dict) else None
     if not isinstance(raw, dict):
@@ -101,24 +111,28 @@ def read_policy(path=None):
         raise ValueError('request_policy.settings must be an object.')
     settings = dict(raw_settings)
     _validate_policy_settings(hosts, outcomes, settings)
-    return {'hosts': hosts, 'outcomes': outcomes, 'settings': settings}
+    result = {'hosts': hosts, 'outcomes': outcomes, 'settings': settings}
+    _POLICY_CACHE[cache_key] = result
+    return result
 
 
 SCHEMA = {
     'schema_version': 1,
     'script': 'source-throttle.py',
+    'flags': ['--input <file.json|->', '[--state-file <path>]', '--schema'],
     'input': {
-        'operation': 'check|observe',
+        'operation': 'check|reserve|observe',
         'url': 'https://...',
         'attempt': 'positive integer',
         'now': 'optional epoch seconds',
         'minimum_interval': 'optional nonnegative seconds',
-        'state': 'null or prior {schema_version: 1, sources: {...}}',
+        'state': 'null or prior {schema_version: 1, sources: {...}} (auto-loaded/saved when --state-file is set)',
         'status': 'HTTP status int (observe only, XOR error)',
         'error': 'timeout|connection|tls|unknown (observe only, XOR status)',
         'headers': 'optional {header: string}',
         'cache_available': 'optional bool (required true for 304)',
     },
+    'notes': 'For multi-album parallel subagents sharing one host pacing ledger, pass --state-file <path> and use operation="reserve" before each HTTP request (atomic flock + slot reservation) followed by operation="observe".',
 }
 
 
@@ -180,9 +194,9 @@ def _parse_headers(raw_headers):
 
 
 def _validate_operation_payload(operation, data):
-    if operation == 'check':
+    if operation in {'check', 'reserve'}:
         if 'status' in data or 'error' in data:
-            raise ValueError('check cannot include a response.')
+            raise ValueError(f'{operation} cannot include a response.')
         return
     if ('status' in data) == ('error' in data):
         raise ValueError('observe requires exactly one of status or error.')
@@ -200,8 +214,8 @@ def _parse_evaluate_input(data):
     if not isinstance(data, dict) or set(data) - allowed:
         raise ValueError('Expected a scheduling event with documented input keys.')
     operation = data.get('operation')
-    if not isinstance(operation, str) or operation not in {'check', 'observe'}:
-        raise ValueError('operation must be check or observe.')
+    if not isinstance(operation, str) or operation not in {'check', 'reserve', 'observe'}:
+        raise ValueError('operation must be check, reserve or observe.')
     url = data.get('url')
     if not isinstance(url, str):
         raise ValueError('url must be an HTTP(S) URL.')
@@ -234,6 +248,28 @@ def _decide_check(ctx, attempt, config):
         return _build_decision(ctx, 'defer', 'source_cooldown')
     action, reason = ('wait', 'source_pacing') if wait > 0 else ('ready', 'source_available')
     return _build_decision(ctx, action, reason)
+
+
+def _decide_reserve(ctx, attempt, config):
+    if attempt > config['max_attempts']:
+        return _build_decision(ctx, 'stop', 'attempts_exhausted')
+    slot = max(ctx.now, ctx.source['not_before'])
+    wait = slot - ctx.now
+    if wait > config['max_inline_wait']:
+        return _build_decision(ctx, 'defer', 'source_cooldown')
+    ctx.source['updated_at'] = max(ctx.source['updated_at'], ctx.now)
+    ctx.source['not_before'] = slot + ctx.source['interval']
+    action = 'wait' if wait > 0 else 'ready'
+    return {
+        'scope': 'request_scheduling_only',
+        'action': action,
+        'reason': 'slot_reserved',
+        'source': ctx.source_key,
+        'wait_seconds': wait,
+        'not_before': slot,
+        'next_not_before': ctx.source['not_before'],
+        'state': ctx.state,
+    }
 
 
 def _update_source_on_observe(source, category, config, jitter):
@@ -276,7 +312,7 @@ def _decide_observe(ctx, attempt, category, retry_seconds, config):
     return _build_decision(ctx, 'stop', 'response_requires_review', **details)
 
 
-def evaluate(data, *, policy=None, jitter=random.random):
+def evaluate(data, *, policy=None, jitter=random.random, allow_out_of_order=False):
     operation, host, now, attempt, minimum, lowered = _parse_evaluate_input(data)
     policy = policy or read_policy()
     config = policy['settings']
@@ -285,8 +321,9 @@ def evaluate(data, *, policy=None, jitter=random.random):
     source = state['sources'].setdefault(source_key, {
         'minimum_interval': floor, 'interval': floor, 'successes': 0, 'failures': 0,
         'not_before': 0, 'updated_at': 0, 'blocked': False})
-    if now < source['updated_at']:
+    if now < source['updated_at'] and not allow_out_of_order:
         raise ValueError('now predates the latest source observation; reconcile the clock/state first.')
+    effective_now = max(now, source['updated_at'])
     source['minimum_interval'] = max(source['minimum_interval'], floor, minimum)
     source['interval'] = max(source['interval'], source['minimum_interval'])
     if source['not_before']:
@@ -296,14 +333,50 @@ def evaluate(data, *, policy=None, jitter=random.random):
         return _build_decision(ctx, 'blocked', 'source_access_blocked')
     if operation == 'check':
         return _decide_check(ctx, attempt, config)
+    if operation == 'reserve':
+        return _decide_reserve(ctx, attempt, config)
     category = policy['outcomes'].get(str(data.get('status', data.get('error'))), 'stop')
     if data.get('status') == 304 and not data.get('cache_available', False):
         category = 'stop'
     retry_seconds = retry_after(lowered, now)
-    source['updated_at'] = now
+    source['updated_at'] = effective_now
     delay = _update_source_on_observe(source, category, config, jitter)
-    source['not_before'] = max(source['not_before'], now + delay, now + (retry_seconds or 0))
+    source['not_before'] = max(source['not_before'], now + delay, now + (retry_seconds or 0), effective_now)
     return _decide_observe(ctx, attempt, category, retry_seconds, config)
+
+
+def evaluate_locked(state_file: Path, data: dict, *, policy=None, jitter=random.random):
+    """Atomically read, update, and persist shared pacing state under an exclusive advisory file lock."""
+    target = Path(state_file).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.with_name(target.name + '.lock')
+    with lock_path.open('a+', encoding='utf-8') as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            current_state = None
+            if target.exists():
+                text = target.read_text(encoding='utf-8').strip()
+                if text:
+                    current_state = json.loads(text)
+            payload = dict(data)
+            if payload.get('state') is None:
+                payload['state'] = current_state
+            output = evaluate(payload, policy=policy, jitter=jitter, allow_out_of_order=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f'.{target.name}.', suffix='.tmp', dir=str(target.parent))
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                    json.dump(output['state'], handle, ensure_ascii=False, allow_nan=False)
+                    handle.flush()
+                os.replace(tmp_name, target)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            return output
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 def main(argv=None):
@@ -311,13 +384,16 @@ def main(argv=None):
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--input', help='JSON event path, or - for stdin')
     group.add_argument('--schema', action='store_true', help='Print machine-readable input schema and exit.')
+    parser.add_argument('--state-file', type=Path, default=None,
+                        help='Optional shared state JSON file updated atomically under flock (enables concurrent parallel subagents).')
     args = parser.parse_args(argv)
     if args.schema:
         print(json.dumps(SCHEMA, ensure_ascii=False, indent=2))
         return 0
     try:
         raw = sys.stdin.read() if args.input == '-' else Path(args.input).read_text(encoding='utf-8')
-        output = evaluate(json.loads(raw))
+        payload = json.loads(raw)
+        output = evaluate_locked(args.state_file, payload) if args.state_file else evaluate(payload)
         print(json.dumps(output, ensure_ascii=False, allow_nan=False))
         return 0
     except (OSError, ValueError, OverflowError) as error:

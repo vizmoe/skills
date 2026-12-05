@@ -518,11 +518,12 @@ export async function checkEpubConformance(
   const external = await run(
     await javaExecutable(),
     [
-      "-XX:TieredStopAtLevel=1",
+      "-XX:+UseSerialGC",
       "-Djava.awt.headless=true",
       "-jar",
       jar,
       path.resolve(file),
+      "-q",
       "--json",
       reportPath,
     ],

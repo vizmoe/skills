@@ -6,7 +6,11 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { sha256 } from "../packages/core/src/hash.js";
 import { packArchive } from "../packages/core/src/zip.js";
-import { installPinnedTools } from "../scripts/tool-cache.ts";
+import {
+  ensurePinnedBrowser,
+  installPinnedTools,
+  resolveTargetBrowserExecutable,
+} from "../scripts/tool-cache.ts";
 
 const exec = promisify(execFile);
 const roots: string[] = [];
@@ -152,4 +156,95 @@ it("rejects a download whose hash differs from the lock and leaves no partial ar
     }),
   ).rejects.toMatchObject({ code: "TOOL_INTEGRITY" });
   expect(await fs.readdir(directory)).toEqual([]);
+});
+
+it("installs headless-shell only on macOS, skips existing binaries on Linux, and prunes unused Chromium dirs", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-browsers-"));
+  roots.push(root);
+  const macDefault = path.join(
+    root,
+    "chromium-1243/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+  );
+  const macSpec = resolveTargetBrowserExecutable(macDefault, "darwin");
+  expect(macSpec.onlyShell).toBe(true);
+  expect(macSpec.installArgs).toEqual(["install", "--only-shell", "chromium"]);
+  expect(macSpec.executablePath).toBe(
+    path.join(
+      root,
+      "chromium_headless_shell-1243/chrome-headless-shell-mac-arm64/chrome-headless-shell",
+    ),
+  );
+
+  // Seed stale full chromium + old headless shell + ffmpeg (must keep ffmpeg)
+  await fs.mkdir(path.join(root, "chromium-1243"), { recursive: true });
+  await fs.mkdir(path.join(root, "chromium_headless_shell-1100"), {
+    recursive: true,
+  });
+  await fs.mkdir(path.join(root, "ffmpeg-1011"), { recursive: true });
+  const installCalls: string[][] = [];
+  const first = await ensurePinnedBrowser({
+    browsersDir: root,
+    defaultExecutablePath: macDefault,
+    platform: "darwin",
+    pruneBrowsers: true,
+    runInstall: async (args) => {
+      installCalls.push(args);
+      await fs.mkdir(path.dirname(macSpec.executablePath), { recursive: true });
+      await fs.writeFile(macSpec.executablePath, "#!/bin/sh\n");
+    },
+  });
+  expect(first.installed).toBe(true);
+  expect(installCalls).toEqual([["install", "--only-shell", "chromium"]]);
+  expect(first.pruned).toEqual([
+    "chromium-1243",
+    "chromium_headless_shell-1100",
+  ]);
+  expect((await fs.readdir(root)).sort()).toEqual([
+    "chromium_headless_shell-1243",
+    "ffmpeg-1011",
+  ]);
+
+  // Second run skips install completely when binary already exists.
+  installCalls.length = 0;
+  const second = await ensurePinnedBrowser({
+    browsersDir: root,
+    defaultExecutablePath: macDefault,
+    platform: "darwin",
+    pruneBrowsers: true,
+    runInstall: async (args) => {
+      installCalls.push(args);
+    },
+  });
+  expect(second).toEqual({
+    executablePath: macSpec.executablePath,
+    installed: false,
+    pruned: [],
+  });
+  expect(installCalls).toEqual([]);
+
+  // Linux keeps full Chromium and skips install when already present (e.g. Docker /ms-playwright).
+  const linuxRoot = await fs.mkdtemp(
+    path.join(os.tmpdir(), "quillbind-browsers-linux-"),
+  );
+  roots.push(linuxRoot);
+  const linuxDefault = path.join(
+    linuxRoot,
+    "chromium-1243/chrome-linux-arm64/chrome",
+  );
+  await fs.mkdir(path.dirname(linuxDefault), { recursive: true });
+  await fs.writeFile(linuxDefault, "#!/bin/sh\n");
+  const linuxRes = await ensurePinnedBrowser({
+    browsersDir: linuxRoot,
+    defaultExecutablePath: linuxDefault,
+    platform: "linux",
+    pruneBrowsers: false,
+    runInstall: async () => {
+      throw new Error("should not reinstall existing Linux Chromium");
+    },
+  });
+  expect(linuxRes).toEqual({
+    executablePath: linuxDefault,
+    installed: false,
+    pruned: [],
+  });
 });

@@ -77,7 +77,7 @@ assert.equal(
   "Browser runtime version drifted",
 );
 assert.equal(
-  core.dependencies?.["@daisy/ace"],
+  core.dependencies?.["@daisy/ace-cli"],
   tools.ace,
   "Ace version drifted",
 );

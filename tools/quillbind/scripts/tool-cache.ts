@@ -150,3 +150,103 @@ export async function installPinnedTools(options: {
   );
   return { downloaded, pruned };
 }
+
+export interface TargetBrowserSpec {
+  executablePath: string;
+  revision: string | null;
+  installArgs: string[];
+  onlyShell: boolean;
+}
+
+/**
+ * macOS runs exclusively on chrome-headless-shell (saving ~359 MiB full Chromium);
+ * Linux keeps full Chromium because visual regression baselines require it.
+ */
+export function resolveTargetBrowserExecutable(
+  defaultExecutablePath: string,
+  platform: NodeJS.Platform = process.platform,
+): TargetBrowserSpec {
+  const normalized = defaultExecutablePath.split(path.sep).join("/");
+  if (platform === "darwin") {
+    const match = /\/chromium-(\d+)\/chrome-mac-([^/]+)\//u.exec(normalized);
+    if (match) {
+      const revision = match[1]!;
+      const arch = match[2]!;
+      const browsersRoot = normalized.slice(0, match.index);
+      return {
+        executablePath: path.join(
+          browsersRoot,
+          `chromium_headless_shell-${revision}`,
+          `chrome-headless-shell-mac-${arch}`,
+          "chrome-headless-shell",
+        ),
+        revision,
+        installArgs: ["install", "--only-shell", "chromium"],
+        onlyShell: true,
+      };
+    }
+  }
+  const revision = /\/chromium-(\d+)\//u.exec(normalized)?.[1] ?? null;
+  return {
+    executablePath: defaultExecutablePath,
+    revision,
+    installArgs: ["install", "chromium"],
+    onlyShell: false,
+  };
+}
+
+function isStaleBrowserDir(
+  name: string,
+  revision: string | null,
+  onlyShell: boolean,
+): boolean {
+  if (!revision) return false;
+  if (/^chromium-\d+$/u.test(name)) {
+    return onlyShell || name !== `chromium-${revision}`;
+  }
+  if (/^chromium_headless_shell-\d+$/u.test(name)) {
+    return name !== `chromium_headless_shell-${revision}`;
+  }
+  return false;
+}
+
+/** Ensure the pinned Playwright browser exists, skipping install when present and pruning unused revisions. */
+export async function ensurePinnedBrowser(options: {
+  browsersDir: string;
+  defaultExecutablePath: string;
+  platform?: NodeJS.Platform;
+  pruneBrowsers?: boolean;
+  runInstall: (args: string[]) => Promise<void>;
+}): Promise<{ executablePath: string; installed: boolean; pruned: string[] }> {
+  const spec = resolveTargetBrowserExecutable(
+    options.defaultExecutablePath,
+    options.platform ?? process.platform,
+  );
+  let installed = false;
+  if (!(await exists(spec.executablePath))) {
+    await options.runInstall(spec.installArgs);
+    if (!(await exists(spec.executablePath))) {
+      fail(
+        "BROWSER_INSTALL",
+        `Expected pinned Chromium binary missing after install: ${spec.executablePath}`,
+      );
+    }
+    installed = true;
+  }
+  const pruned: string[] = [];
+  if (options.pruneBrowsers && (await exists(options.browsersDir))) {
+    const entries = (await fs.readdir(options.browsersDir))
+      .filter((name) => isStaleBrowserDir(name, spec.revision, spec.onlyShell))
+      .sort();
+    await Promise.all(
+      entries.map((name) =>
+        fs.rm(path.join(options.browsersDir, name), {
+          recursive: true,
+          force: true,
+        }),
+      ),
+    );
+    pruned.push(...entries);
+  }
+  return { executablePath: spec.executablePath, installed, pruned };
+}

@@ -104,38 +104,63 @@ export function normalizeZhconvertGlossary(
   };
 }
 
-/**
- * Parse a ZhConvert custom glossary from either JSON (`{ preReplace?, postReplace?, protect? }`)
- * or plain text (`#` comments, optional `[pre]`/`[post]`/`[protect]` section headers, default `[post]`,
- * `source=target` rules for pre/post and one term per line for protect).
- */
-export function parseZhconvertGlossaryText(
-  raw: string,
-  filePath?: string,
-): ZhconvertGlossary {
-  const trimmed = raw.trim();
-  const looksJson =
-    trimmed.startsWith("{") ||
-    (filePath !== undefined && filePath.toLowerCase().endsWith(".json"));
-  if (looksJson) {
-    let parsedRaw: unknown;
-    try {
-      parsedRaw = JSON.parse(raw);
-    } catch {
-      fail("ZHCONVERT_GLOSSARY_INVALID", "Invalid ZhConvert glossary JSON");
-    }
-    const parsed = glossaryJsonSchema.safeParse(parsedRaw);
-    if (!parsed.success) {
-      fail(
-        "ZHCONVERT_GLOSSARY_INVALID",
-        "ZhConvert glossary JSON must only contain preReplace, postReplace, or protect",
-        parsed.error.issues,
-      );
-    }
-    normalizeZhconvertGlossary(parsed.data);
-    return parsed.data;
+function parseZhconvertGlossaryJson(raw: string): ZhconvertGlossary {
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(raw);
+  } catch {
+    fail("ZHCONVERT_GLOSSARY_INVALID", "Invalid ZhConvert glossary JSON");
   }
+  const parsed = glossaryJsonSchema.safeParse(parsedRaw);
+  if (!parsed.success) {
+    fail(
+      "ZHCONVERT_GLOSSARY_INVALID",
+      "ZhConvert glossary JSON must only contain preReplace, postReplace, or protect",
+      parsed.error.issues,
+    );
+  }
+  normalizeZhconvertGlossary(parsed.data);
+  return parsed.data;
+}
 
+function parseGlossaryRuleLine(
+  line: string,
+  lineNumber: number,
+  section: "pre" | "post",
+): [string, string] {
+  const eq = line.indexOf("=");
+  if (eq <= 0) {
+    fail(
+      "ZHCONVERT_GLOSSARY_INVALID",
+      `Glossary line ${lineNumber} in [${section}] must have "source=target" format`,
+    );
+  }
+  const key = line.slice(0, eq).trim();
+  const value = line.slice(eq + 1).trim();
+  if (!key) {
+    fail(
+      "ZHCONVERT_GLOSSARY_INVALID",
+      `Glossary line ${lineNumber} has an empty source key`,
+    );
+  }
+  return [key, value];
+}
+
+function buildGlossaryFromParts(
+  preReplace: Record<string, string>,
+  postReplace: Record<string, string>,
+  protect: string[],
+): ZhconvertGlossary {
+  const glossary: ZhconvertGlossary = {
+    ...(Object.keys(preReplace).length ? { preReplace } : {}),
+    ...(Object.keys(postReplace).length ? { postReplace } : {}),
+    ...(protect.length ? { protect } : {}),
+  };
+  normalizeZhconvertGlossary(glossary);
+  return glossary;
+}
+
+function parseZhconvertGlossaryPlainText(raw: string): ZhconvertGlossary {
   const preReplace: Record<string, string> = {};
   const postReplace: Record<string, string> = {};
   const protect: string[] = [];
@@ -153,32 +178,30 @@ export function parseZhconvertGlossaryText(
       protect.push(clean);
       continue;
     }
-    const eq = line.indexOf("=");
-    if (eq <= 0) {
-      fail(
-        "ZHCONVERT_GLOSSARY_INVALID",
-        `Glossary line ${index + 1} in [${section}] must have "source=target" format`,
-      );
-    }
-    const key = line.slice(0, eq).trim();
-    const value = line.slice(eq + 1).trim();
-    if (!key) {
-      fail(
-        "ZHCONVERT_GLOSSARY_INVALID",
-        `Glossary line ${index + 1} has an empty source key`,
-      );
-    }
+    const [key, value] = parseGlossaryRuleLine(line, index + 1, section);
     const targetMap = section === "pre" ? preReplace : postReplace;
     targetMap[key] = value;
   }
 
-  const glossary: ZhconvertGlossary = {
-    ...(Object.keys(preReplace).length ? { preReplace } : {}),
-    ...(Object.keys(postReplace).length ? { postReplace } : {}),
-    ...(protect.length ? { protect } : {}),
-  };
-  normalizeZhconvertGlossary(glossary);
-  return glossary;
+  return buildGlossaryFromParts(preReplace, postReplace, protect);
+}
+
+/**
+ * Parse a ZhConvert custom glossary from either JSON (`{ preReplace?, postReplace?, protect? }`)
+ * or plain text (`#` comments, optional `[pre]`/`[post]`/`[protect]` section headers, default `[post]`,
+ * `source=target` rules for pre/post and one term per line for protect).
+ */
+export function parseZhconvertGlossaryText(
+  raw: string,
+  filePath?: string,
+): ZhconvertGlossary {
+  const trimmed = raw.trim();
+  const looksJson =
+    trimmed.startsWith("{") ||
+    (filePath?.toLowerCase().endsWith(".json") ?? false);
+  return looksJson
+    ? parseZhconvertGlossaryJson(raw)
+    : parseZhconvertGlossaryPlainText(raw);
 }
 
 export async function readZhconvertGlossaryFile(

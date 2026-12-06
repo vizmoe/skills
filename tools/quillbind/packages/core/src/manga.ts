@@ -23,7 +23,7 @@ export type EncodedPageEvidence = Awaited<
   page: string;
 };
 
-async function pathExists(target: string): Promise<boolean> {
+function pathExists(target: string): Promise<boolean> {
   return fs.lstat(target).then(
     () => true,
     (error: NodeJS.ErrnoException) => {
@@ -56,7 +56,7 @@ async function assertOutputOutsideSource(input: string, output: string) {
     );
 }
 
-async function openMangaLock(lockfile: string) {
+function openMangaLock(lockfile: string) {
   return fs.open(lockfile, "wx").catch((error: NodeJS.ErrnoException) => {
     if (error.code === "EEXIST")
       fail("MANGA_BUSY", "Another manga operation owns the output lock");
@@ -87,6 +87,20 @@ interface EncodedPageSlot {
   evidence: EncodedPageEvidence;
 }
 
+function collectEncodedSlots(
+  slots: (EncodedPageSlot | undefined)[],
+  encodedBytes: number,
+): EncodeState {
+  const entries = new Map<string, Uint8Array>();
+  const pages: EncodedPageEvidence[] = [];
+  for (const slot of slots) {
+    if (!slot) continue;
+    entries.set(slot.page, slot.bytes);
+    pages.push(slot.evidence);
+  }
+  return { entries, pages, encodedBytes };
+}
+
 async function encodeMangaPages(
   scanPages: Scan[],
   temporary: string,
@@ -106,27 +120,27 @@ async function encodeMangaPages(
     ? AbortSignal.any([signal, batchAbort.signal])
     : batchAbort.signal;
   let firstError: Error | undefined;
-  const worker = async () => {
-    while (nextIndex < scanPages.length) {
-      checkAbort(workerSignal);
-      const index = nextIndex++;
-      const scan = scanPages[index]!;
-      const directory = path.join(temporary, String(index));
-      await fs.mkdir(directory);
-      const result = await encodePage(scan, directory, codec, workerSignal);
-      // Release raw scan bytes once encoded to keep peak memory bounded on large volumes.
-      scanPages[index] = { name: scan.name, bytes: Buffer.alloc(0) };
-      encodedBytes += result.bytes.length;
-      if (encodedBytes > mangaLimits.totalBytes)
-        fail("MANGA_LIMIT", "Encoded pages exceed the CBZ byte limit");
-      const page = `${String(index + 1).padStart(5, "0")}.jxl`;
-      slots[index] = {
-        page,
-        bytes: result.bytes,
-        evidence: { ...result.evidence, page },
-      };
-      await fs.rm(directory, { recursive: true });
-    }
+  const worker = async (): Promise<void> => {
+    if (nextIndex >= scanPages.length) return;
+    checkAbort(workerSignal);
+    const index = nextIndex++;
+    const scan = scanPages[index]!;
+    const directory = path.join(temporary, String(index));
+    await fs.mkdir(directory);
+    const result = await encodePage(scan, directory, codec, workerSignal);
+    // Release raw scan bytes once encoded to keep peak memory bounded on large volumes.
+    scanPages[index] = { name: scan.name, bytes: Buffer.alloc(0) };
+    encodedBytes += result.bytes.length;
+    if (encodedBytes > mangaLimits.totalBytes)
+      fail("MANGA_LIMIT", "Encoded pages exceed the CBZ byte limit");
+    const page = `${String(index + 1).padStart(5, "0")}.jxl`;
+    slots[index] = {
+      page,
+      bytes: result.bytes,
+      evidence: { ...result.evidence, page },
+    };
+    await fs.rm(directory, { recursive: true });
+    await worker();
   };
   const settled = await Promise.allSettled(
     Array.from({ length: concurrency }, () =>
@@ -142,14 +156,7 @@ async function encodeMangaPages(
   for (const outcome of settled) {
     if (outcome.status === "rejected") throw outcome.reason;
   }
-  const entries = new Map<string, Uint8Array>();
-  const pages: EncodedPageEvidence[] = [];
-  for (const slot of slots) {
-    if (!slot) continue;
-    entries.set(slot.page, slot.bytes);
-    pages.push(slot.evidence);
-  }
-  return { entries, pages, encodedBytes };
+  return collectEncodedSlots(slots, encodedBytes);
 }
 
 function verifyMangaArchive(entries: Map<string, Uint8Array>, bytes: Buffer) {

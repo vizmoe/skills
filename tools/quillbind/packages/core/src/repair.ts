@@ -93,6 +93,25 @@ function applyNcxIdentifierRepairs(
   }
 }
 
+function stripMetadataAttributes(metadata: Element) {
+  for (const a of Array.from(metadata.attributes)) {
+    if (a.name !== "xmlns" && !a.name.startsWith("xmlns:"))
+      metadata.removeAttribute(a.name);
+  }
+}
+
+function addMissingDiscoveryMeta(
+  packageDoc: XmlDocument,
+  addMeta: (key: string, value: string) => void,
+) {
+  const existing = new Set(
+    elements(packageDoc, "meta", NS.opf).map((m) => attr(m, "property")),
+  );
+  for (const [key, value] of Object.entries(discoveryDefaults)) {
+    if (!existing.has(key)) addMeta(key, value);
+  }
+}
+
 function applyPackageLevelRepairs(
   info: EpubInspection,
   entries: Map<string, Buffer>,
@@ -109,16 +128,10 @@ function applyPackageLevelRepairs(
   };
   if (has("epub3-package"))
     packageDoc.documentElement!.setAttribute("version", "3.0");
-  if (has("metadata-attr")) {
-    for (const a of Array.from(metadata.attributes)) {
-      if (a.name !== "xmlns" && !a.name.startsWith("xmlns:"))
-        metadata.removeAttribute(a.name);
-    }
-  }
-  if (has("opf2-guide")) {
+  if (has("metadata-attr")) stripMetadataAttributes(metadata);
+  if (has("opf2-guide"))
     for (const guide of elements(packageDoc, "guide", NS.opf))
       removeNode(guide);
-  }
   if (has("identifier-reference"))
     packageDoc.documentElement!.setAttribute(
       "unique-identifier",
@@ -132,16 +145,8 @@ function applyPackageLevelRepairs(
       "xml:lang",
       info.language,
     );
-  if (has("accessibility-discovery")) {
-    for (const [key, value] of Object.entries(discoveryDefaults)) {
-      if (
-        !elements(packageDoc, "meta", NS.opf).some(
-          (m) => attr(m, "property") === key,
-        )
-      )
-        addMeta(key, value);
-    }
-  }
+  if (has("accessibility-discovery"))
+    addMissingDiscoveryMeta(packageDoc, addMeta);
 }
 
 function applyManifestRepairs(
@@ -564,6 +569,13 @@ export function applyRepair(
     inspected: inspectedAfter,
   };
 }
+function unwrapSettled<T>(res: PromiseSettledResult<T>): Promise<T> {
+  return Promise.resolve().then(() => {
+    if (res.status === "rejected") throw res.reason;
+    return res.value;
+  });
+}
+
 export async function repairEpub(
   file: string,
   options: {
@@ -595,7 +607,7 @@ export async function repairEpub(
         "Required toolchain is unavailable",
         environment.checks,
       );
-    const applied = await summary.check("content-integrity", async () => {
+    const applied = await summary.check("content-integrity", () => {
       const applied = applyRepair(bytes);
       const hasScriptedPreserve = applied.plan.actions.some(
         (a) => a.ruleId === "scripted-notes-preserve",
@@ -609,7 +621,7 @@ export async function repairEpub(
           "Semantic issues remain; release is blocked",
           unresolved,
         );
-      return applied;
+      return Promise.resolve(applied);
     });
     const hasScriptedPreserve = applied.plan.actions.some(
       (a) => a.ruleId === "scripted-notes-preserve",
@@ -633,12 +645,8 @@ export async function repairEpub(
             sharedBrowser: options.sharedBrowser,
           }),
         ]);
-      const unwrap = async <T>(res: PromiseSettledResult<T>): Promise<T> => {
-        if (res.status === "rejected") throw res.reason;
-        return res.value;
-      };
       const conformance = await summary.check("conformance", () =>
-        unwrap(confOut),
+        unwrapSettled(confOut),
       );
       if (conformance.status === "fail")
         fail("VALIDATION_FAILED", "EPUB 3.4 validation failed", conformance);
@@ -647,7 +655,7 @@ export async function repairEpub(
           Awaited<ReturnType<typeof compatibilityLint>>
         >,
       ) => {
-        const lint = await unwrap(res);
+        const lint = await unwrapSettled(res);
         return {
           ...lint,
           status: "pass" as const,
@@ -664,11 +672,15 @@ export async function repairEpub(
         advisory(appleOut),
       );
       const kindle = await summary.check("kindle", () => advisory(kindleOut));
-      await summary.check("accessibility", async () => ({
-        status: "pass" as const,
-        message: "Scripted note dependencies preserved; run epub check-notes",
-      }));
-      const browser = await summary.check("browser", () => unwrap(browserOut));
+      await summary.check("accessibility", () =>
+        Promise.resolve({
+          status: "pass" as const,
+          message: "Scripted note dependencies preserved; run epub check-notes",
+        }),
+      );
+      const browser = await summary.check("browser", () =>
+        unwrapSettled(browserOut),
+      );
       if (browser.status === "fail")
         fail("QA_FAILED", "Scripted-note EPUB failed browser QA", browser);
       gates = {
@@ -688,12 +700,12 @@ export async function repairEpub(
         sharedBrowser: options.sharedBrowser,
       });
     }
-    const equal = await summary.check("reproducibility", async () => {
+    const equal = await summary.check("reproducibility", () => {
       const again = applyRepair(applied.bytes);
       const equal = again.bytes.equals(applied.bytes);
       if (!equal)
         fail("REPAIR_NOT_IDEMPOTENT", "A second repair changed bytes");
-      return equal;
+      return Promise.resolve(equal);
     });
     await fs.link(candidate, output);
     const report = {

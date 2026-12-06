@@ -54,6 +54,13 @@ function normalizeDate(value?: string): string | undefined {
   return m[0];
 }
 
+const KINDLE_STYLE_IDS = new Map<string, string>([
+  ["styles/reading.css", "reading-css"],
+  ["styles/base.css", "base-css"],
+  ["styles/theme.css", "theme-css"],
+  ["styles/frontmatter.css", "frontmatter-css"],
+]);
+
 function buildKindleOpf(options: {
   bytes: Uint8Array;
   header: MobiHeader;
@@ -129,16 +136,7 @@ function buildKindleOpf(options: {
       .filter((k) => k.startsWith("OEBPS/styles/") && k.endsWith(".css"))
       .map((k, i) => {
         const rel = k.slice("OEBPS/".length);
-        const id =
-          rel === "styles/reading.css"
-            ? "reading-css"
-            : rel === "styles/base.css"
-              ? "base-css"
-              : rel === "styles/theme.css"
-                ? "theme-css"
-                : rel === "styles/frontmatter.css"
-                  ? "frontmatter-css"
-                  : `css-${i + 1}`;
+        const id = KINDLE_STYLE_IDS.get(rel) ?? `css-${i + 1}`;
         return `<item id="${id}" href="${escapeXml(rel)}" media-type="text/css"/>`;
       }),
     ...chapterFiles.map(

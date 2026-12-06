@@ -47,6 +47,13 @@ type DoctorReport = {
 
 let cachedPassingDoctor: { key: string; report: DoctorReport } | undefined;
 
+async function checkEpubcheck(epubcheckPath: string): Promise<DoctorCheck> {
+  return {
+    tool: "epubcheck",
+    status: (await exists(epubcheckPath)) ? "pass" : "fail",
+  };
+}
+
 export async function doctor(): Promise<DoctorReport> {
   const envKey = `${process.platform}:${process.env.CODEX_SANDBOX ?? ""}`;
   if (cachedPassingDoctor?.key === envKey) return cachedPassingDoctor.report;
@@ -86,10 +93,7 @@ export async function doctor(): Promise<DoctorReport> {
           return { tool: "java", status: "fail", detail: String(error) };
         }
       })(),
-      (async (): Promise<DoctorCheck> => ({
-        tool: "epubcheck",
-        status: (await exists(epubcheckPath)) ? "pass" : "fail",
-      }))(),
+      checkEpubcheck(epubcheckPath),
       (async (): Promise<DoctorCheck> => {
         try {
           return {
@@ -125,9 +129,11 @@ export async function doctor(): Promise<DoctorReport> {
   return report;
 }
 
-async function unwrapSettled<T>(outcome: PromiseSettledResult<T>): Promise<T> {
-  if (outcome.status === "rejected") throw outcome.reason;
-  return outcome.value;
+function unwrapSettled<T>(outcome: PromiseSettledResult<T>): Promise<T> {
+  return Promise.resolve().then(() => {
+    if (outcome.status === "rejected") throw outcome.reason;
+    return outcome.value;
+  });
 }
 
 export async function releaseGates(
@@ -160,10 +166,12 @@ export async function releaseGates(
     }
   }
   if (internal.status === "fail" || !inspection) {
-    const failed = await check("conformance", async () => ({
-      status: "fail" as const,
-      internal,
-    }));
+    const failed = await check("conformance", () =>
+      Promise.resolve({
+        status: "fail" as const,
+        internal,
+      }),
+    );
     fail("VALIDATION_FAILED", "EPUB validation failed", failed);
   }
   // Internal structural/safety validation passed; run the independent external gates concurrently.

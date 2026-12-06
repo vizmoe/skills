@@ -722,5 +722,5 @@ export function cleanText(value: string, label?: RegExp): string {
   return isPlaceholder(text) ? "" : text;
 }
 
-export const comparable = fold;
+export { fold as comparable } from "./normalize-credits.js";
 export const containsHan = (value: string) => han.test(value);

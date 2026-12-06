@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { inspectBytes } from "../epub.js";
+import { inspectBytes, type EpubInspection } from "../epub.js";
 import { checkAbort, fail } from "../errors.js";
 import { exists, readSourceFile } from "../files.js";
 import { sha256 } from "../hash.js";
@@ -17,7 +17,7 @@ import {
   translationVerificationFileSchema,
   type TranslationStyle,
 } from "../bilingual-model.js";
-import { renderBilingualEpub } from "./render.js";
+import { renderBilingualEpub, type BilingualRenderResult } from "./render.js";
 
 const BLOCKING_TRANSLATION_INTERNAL_CODES = new Set([
   "DUPLICATE_ID",
@@ -37,6 +37,145 @@ const BLOCKING_TRANSLATION_INTERNAL_CODES = new Set([
   "OCF_ROOTFILE",
   "OPF_MISSING",
 ]);
+
+async function assertReleaseEnvironment(reportsDir: string): Promise<void> {
+  const env = await doctor();
+  await json(path.join(reportsDir, "environment.json"), env);
+  if (env.status === "fail") {
+    fail("ENVIRONMENT_ERROR", "Required toolchain is unavailable", env.checks);
+  }
+}
+
+function validateRenderedBilingualEpub(first: BilingualRenderResult): {
+  outInfo: EpubInspection;
+  sourceFindings: ReturnType<typeof validateInternal>["diagnostics"];
+} {
+  const outInfo = inspectBytes(first.bytes, true);
+  if (first.bilingualStylesheet) {
+    const cssBytes = outInfo.entries.get(first.bilingualStylesheet)?.bytes;
+    const cssCheck = lintCss(
+      cssBytes?.toString("utf8") ?? "",
+      first.bilingualStylesheet,
+    );
+    if (cssCheck.status !== "pass") {
+      const messages = cssCheck.diagnostics.map((d) => d.message).join("; ");
+      fail(
+        "BILINGUAL_CSS_INVALID",
+        `Generated bilingual stylesheet failed lintCss: ${messages}`,
+        cssCheck.diagnostics,
+      );
+    }
+  }
+  const internal =
+    outInfo.version === "3.0"
+      ? validateInternal(outInfo)
+      : { status: "pass" as const, diagnostics: [] };
+  const blockingInternal = internal.diagnostics.filter((d) =>
+    BLOCKING_TRANSLATION_INTERNAL_CODES.has(d.code),
+  );
+  if (blockingInternal.length > 0) {
+    const details = blockingInternal
+      .map((d) => `${d.code}: ${d.message}`)
+      .join("; ");
+    fail(
+      "EPUB_VALIDATION_FAILED",
+      `Translated EPUB structural validation failed: ${details}`,
+      blockingInternal,
+    );
+  }
+  const sourceFindings = internal.diagnostics.filter(
+    (d) => !BLOCKING_TRANSLATION_INTERNAL_CODES.has(d.code),
+  );
+  return { outInfo, sourceFindings };
+}
+
+async function runBilingualBuildGates(options: {
+  release: boolean;
+  candidate: string;
+  resolvedSource: string;
+  resolvedOutput: string;
+  reportsDir: string;
+  outInfo: EpubInspection;
+  byteLength: number;
+  outputSha256: string;
+  sourceFindings: ReturnType<typeof validateInternal>["diagnostics"];
+  signal?: AbortSignal;
+}): Promise<{
+  validationReport: unknown;
+  qaSummary?: unknown;
+  releaseReport?: unknown;
+}> {
+  if (options.release) {
+    const reporter = new ReleaseReporter(
+      options.reportsDir,
+      "convert",
+      options.resolvedSource,
+    );
+    const releaseReport = await releaseGates(
+      options.candidate,
+      options.reportsDir,
+      {
+        signal: options.signal,
+        reporter,
+        inspection: options.outInfo,
+        byteLength: options.byteLength,
+      },
+    );
+    await reporter.finish({
+      path: options.resolvedOutput,
+      sha256: options.outputSha256,
+      size: options.byteLength,
+      mediaType: "application/epub+zip",
+    });
+    return {
+      validationReport: { status: "pass", mode: "release-gates" },
+      releaseReport,
+    };
+  }
+
+  const [epubcheck, qaReport] = await Promise.all([
+    checkEpubConformance(options.candidate, {
+      reports: options.reportsDir,
+      signal: options.signal,
+    }),
+    runInspectedQa(options.candidate, options.outInfo, {
+      coverage: "stratified",
+      screenshots: "failures-only",
+      preserveSourceStyles: true,
+      reports: path.join(options.reportsDir, "qa"),
+      signal: options.signal,
+    }),
+  ]);
+  if (epubcheck.status !== "pass") {
+    fail(
+      "EPUBCHECK_FAILED",
+      "EPUBCheck 3.4 reported errors or warnings on translated EPUB",
+      epubcheck,
+    );
+  }
+  if (qaReport.status !== "pass") {
+    fail(
+      "QA_FAILED",
+      "Translated EPUB failed browser QA",
+      qaReport.diagnostics,
+    );
+  }
+  return {
+    qaSummary: {
+      status: qaReport.status,
+      cases: qaReport.cases.length,
+      coverage: qaReport.coverage.strategy,
+    },
+    validationReport: {
+      status: "pass",
+      internal: "pass",
+      epubcheck: epubcheck.status,
+      ...(options.sourceFindings.length > 0
+        ? { sourceFindings: options.sourceFindings }
+        : {}),
+    },
+  };
+}
 
 export async function buildBilingualEpub(
   sourceFile: string,
@@ -89,15 +228,7 @@ export async function buildBilingualEpub(
   const candidate = `${resolvedOutput}.${randomUUID()}.candidate.epub`;
   try {
     if (options.release) {
-      const env = await doctor();
-      await json(path.join(reportsDir, "environment.json"), env);
-      if (env.status === "fail") {
-        fail(
-          "ENVIRONMENT_ERROR",
-          "Required toolchain is unavailable",
-          env.checks,
-        );
-      }
+      await assertReleaseEnvironment(reportsDir);
     }
 
     const first = renderBilingualEpub(sourceBytes, plan, merged, {
@@ -122,102 +253,20 @@ export async function buildBilingualEpub(
     await fs.writeFile(candidate, first.bytes, { flag: "wx" });
     checkAbort(options.signal);
 
-    const outInfo = inspectBytes(first.bytes, true);
-    if (first.bilingualStylesheet) {
-      const cssBytes = outInfo.entries.get(first.bilingualStylesheet)?.bytes;
-      const cssCheck = lintCss(
-        cssBytes?.toString("utf8") ?? "",
-        first.bilingualStylesheet,
-      );
-      if (cssCheck.status !== "pass") {
-        fail(
-          "BILINGUAL_CSS_INVALID",
-          `Generated bilingual stylesheet failed lintCss: ${cssCheck.diagnostics.map((d) => d.message).join("; ")}`,
-          cssCheck.diagnostics,
-        );
-      }
-    }
-    const internal =
-      outInfo.version === "3.0"
-        ? validateInternal(outInfo)
-        : { status: "pass" as const, diagnostics: [] };
-    const blockingInternal = internal.diagnostics.filter((d) =>
-      BLOCKING_TRANSLATION_INTERNAL_CODES.has(d.code),
-    );
-    if (blockingInternal.length > 0) {
-      fail(
-        "EPUB_VALIDATION_FAILED",
-        `Translated EPUB structural validation failed: ${blockingInternal.map((d) => `${d.code}: ${d.message}`).join("; ")}`,
-        blockingInternal,
-      );
-    }
-
-    let validationReport: unknown;
-    let qaSummary: unknown;
-    let releaseReport: unknown;
-
-    if (options.release) {
-      const reporter = new ReleaseReporter(
-        reportsDir,
-        "convert",
+    const { outInfo, sourceFindings } = validateRenderedBilingualEpub(first);
+    const { validationReport, qaSummary, releaseReport } =
+      await runBilingualBuildGates({
+        release: Boolean(options.release),
+        candidate,
         resolvedSource,
-      );
-      releaseReport = await releaseGates(candidate, reportsDir, {
-        signal: options.signal,
-        reporter,
-        inspection: outInfo,
+        resolvedOutput,
+        reportsDir,
+        outInfo,
         byteLength: first.bytes.length,
+        outputSha256: firstSha,
+        sourceFindings,
+        signal: options.signal,
       });
-      validationReport = { status: "pass", mode: "release-gates" };
-      await reporter.finish({
-        path: resolvedOutput,
-        sha256: firstSha,
-        size: first.bytes.length,
-        mediaType: "application/epub+zip",
-      });
-    } else {
-      const [epubcheck, qaReport] = await Promise.all([
-        checkEpubConformance(candidate, {
-          reports: reportsDir,
-          signal: options.signal,
-        }),
-        runInspectedQa(candidate, outInfo, {
-          coverage: "stratified",
-          screenshots: "failures-only",
-          preserveSourceStyles: true,
-          reports: path.join(reportsDir, "qa"),
-          signal: options.signal,
-        }),
-      ]);
-      if (epubcheck.status !== "pass") {
-        fail(
-          "EPUBCHECK_FAILED",
-          "EPUBCheck 3.4 reported errors or warnings on translated EPUB",
-          epubcheck,
-        );
-      }
-      if (qaReport.status !== "pass") {
-        fail(
-          "QA_FAILED",
-          "Translated EPUB failed browser QA",
-          qaReport.diagnostics,
-        );
-      }
-      qaSummary = {
-        status: qaReport.status,
-        cases: qaReport.cases.length,
-        coverage: qaReport.coverage.strategy,
-      };
-      const sourceFindings = internal.diagnostics.filter(
-        (d) => !BLOCKING_TRANSLATION_INTERNAL_CODES.has(d.code),
-      );
-      validationReport = {
-        status: "pass",
-        internal: blockingInternal.length === 0 ? "pass" : "fail",
-        epubcheck: epubcheck.status,
-        ...(sourceFindings.length > 0 ? { sourceFindings } : {}),
-      };
-    }
 
     checkAbort(options.signal);
     await fs.link(candidate, resolvedOutput);

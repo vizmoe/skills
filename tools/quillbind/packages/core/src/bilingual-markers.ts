@@ -7,9 +7,9 @@ export const INLINE_MARKER_WORDLESS_MAX_CHARS = 400;
 const MARKER_RE = /⟦[^⟦⟧\s]{1,32}⟧/gu;
 const TAG_CLEAN_RE = /[^a-z0-9]+/gu;
 const COMBINING_MARKS_RE = /[\p{Mn}\p{Mc}\u200c\u200d]/gu;
-const TOKEN_GLUE = "[0-9A-Za-z_./:#?=&%~@+\\-]";
+const TOKEN_GLUE = String.raw`[0-9A-Za-z_./:#?=&%~@+\-]`;
 const PROSE_WORD_RE = new RegExp(
-  `(?<!${TOKEN_GLUE})[\\p{L}]{4,}(?!${TOKEN_GLUE})`,
+  String.raw`(?<!${TOKEN_GLUE})[\p{L}]{4,}(?!${TOKEN_GLUE})`,
   "u",
 );
 
@@ -127,7 +127,7 @@ export function splitOnMarkers(
 ): MarkerTextSegment[] {
   if (!issued.length) return text ? [{ kind: "text", value: text }] : [];
   const escaped = issued
-    .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`))
     .join("|");
   const pattern = new RegExp(escaped, "gu");
   const segments: MarkerTextSegment[] = [];

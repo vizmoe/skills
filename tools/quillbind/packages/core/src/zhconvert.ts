@@ -437,6 +437,36 @@ export class ZhconvertSession {
     this.revision = revision;
     unpackFramedBatch(data.text, batch, pieces, outputs, nonce);
   }
+  private async runTranslationBatches(
+    batches: readonly ConversionBatch[],
+    pieces: ConversionPiece[],
+    pieceOutputs: string[],
+    nonce: string,
+  ): Promise<void> {
+    let nextBatch = 0;
+    const concurrency = Math.min(2, batches.length);
+    let firstError: Error | undefined;
+    const runBatchWorker = async (): Promise<void> => {
+      if (nextBatch >= batches.length || firstError !== undefined) return;
+      checkAbort(this.options.signal);
+      const batch = batches[nextBatch++]!;
+      await this.translateBatch(batch, pieces, pieceOutputs, nonce);
+      return runBatchWorker();
+    };
+    const settledBatches = await Promise.allSettled(
+      Array.from({ length: concurrency }, () =>
+        runBatchWorker().catch((error: unknown) => {
+          const err = error instanceof Error ? error : new Error(String(error));
+          firstError ??= err;
+          throw err;
+        }),
+      ),
+    );
+    if (firstError !== undefined) throw firstError;
+    for (const outcome of settledBatches) {
+      if (outcome.status === "rejected") throw outcome.reason;
+    }
+  }
   async translate(values: readonly string[]): Promise<string[]> {
     checkAbort(this.options.signal);
     this.hydrateFromLocked(values);
@@ -469,30 +499,7 @@ export class ZhconvertSession {
         limit,
         this.form("").length,
       );
-      let nextBatch = 0;
-      const concurrency = Math.min(2, batches.length);
-      let firstError: Error | undefined;
-      const runBatchWorker = async () => {
-        while (nextBatch < batches.length && firstError === undefined) {
-          checkAbort(this.options.signal);
-          const batch = batches[nextBatch++]!;
-          await this.translateBatch(batch, pieces, pieceOutputs, nonce);
-        }
-      };
-      const settledBatches = await Promise.allSettled(
-        Array.from({ length: concurrency }, () =>
-          runBatchWorker().catch((error: unknown) => {
-            const err =
-              error instanceof Error ? error : new Error(String(error));
-            firstError ??= err;
-            throw err;
-          }),
-        ),
-      );
-      if (firstError !== undefined) throw firstError;
-      for (const outcome of settledBatches) {
-        if (outcome.status === "rejected") throw outcome.reason;
-      }
+      await this.runTranslationBatches(batches, pieces, pieceOutputs, nonce);
       const outputs = missing.map(() => "");
       for (let i = 0; i < pieces.length; i++) {
         outputs[pieces[i]!.index] += pieceOutputs[i]!;

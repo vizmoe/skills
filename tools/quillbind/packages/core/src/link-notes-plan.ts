@@ -67,6 +67,12 @@ function normSpace(text: string): string {
   return text.replace(/\s+/gu, " ").trim();
 }
 
+function validNoteNumber(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const n = Number(raw);
+  return n >= 1 && n <= 999 ? String(n) : null;
+}
+
 function parseNoteParagraphKey(text: string): string | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
@@ -74,32 +80,55 @@ function parseNoteParagraphKey(text: string): string | null {
     /^(?:\((\d{1,3})\)|（(\d{1,3})）|\[(\d{1,3})\])(?:\s+|$|[^\d])/u.exec(
       trimmed,
     );
-  if (wrapped) {
-    const digits = wrapped[1] ?? wrapped[2] ?? wrapped[3]!;
-    const n = Number(digits);
-    if (n >= 1 && n <= 999) return String(n);
-  }
-  const dotted = /^(\d{1,3})\.\s+\S/u.exec(trimmed);
-  if (dotted) {
-    const n = Number(dotted[1]);
-    if (n >= 1 && n <= 999) return String(n);
-  }
-  const spaced = /^(\d{1,3})\s+(?=[^\d\s])/u.exec(trimmed);
-  if (spaced) {
-    const n = Number(spaced[1]);
-    if (n >= 1 && n <= 999) return String(n);
-  }
-  const circled = /^([①-⑳])/u.exec(trimmed);
-  if (circled) {
-    const idx = CIRCLED_NUMBERS.indexOf(circled[1]!);
-    if (idx >= 0) return String(idx + 1);
-  }
-  return null;
+  const wrappedKey = validNoteNumber(
+    wrapped?.[1] ?? wrapped?.[2] ?? wrapped?.[3],
+  );
+  if (wrappedKey) return wrappedKey;
+  const dottedKey = validNoteNumber(/^(\d{1,3})\.\s+\S/u.exec(trimmed)?.[1]);
+  if (dottedKey) return dottedKey;
+  const spacedKey = validNoteNumber(
+    /^(\d{1,3})\s+(?=[^\d\s])/u.exec(trimmed)?.[1],
+  );
+  if (spacedKey) return spacedKey;
+  const circled = /^([①-⑳])/u.exec(trimmed)?.[1];
+  const idx = circled ? CIRCLED_NUMBERS.indexOf(circled) : -1;
+  return idx >= 0 ? String(idx + 1) : null;
 }
 
 function headingLevel(el: Element): number {
   const match = /^h([1-6])$/iu.exec(el.localName ?? el.nodeName);
   return match ? Number(match[1]) : 0;
+}
+
+function isFootnotesSection(el: Element): boolean {
+  const tag = (el.localName ?? el.nodeName).toLowerCase();
+  return (
+    tag === "section" &&
+    (attr(el, "class").split(/\s+/u).includes("footnotes") ||
+      attr(el, "epub:type").split(/\s+/u).includes("footnotes"))
+  );
+}
+
+function shouldStopNoteSection(el: Element, stopLevel: number): boolean {
+  const lvl = headingLevel(el);
+  return (lvl > 0 && lvl <= stopLevel) || isFootnotesSection(el);
+}
+
+function appendNoteParagraph(
+  el: Element,
+  defs: Map<string, NoteDefinitionGroup>,
+  current: NoteDefinitionGroup | null,
+): NoteDefinitionGroup | null {
+  const text = (el.textContent ?? "").trim();
+  if (!text) return current;
+  const key = parseNoteParagraphKey(text);
+  if (key && !defs.has(key)) {
+    const group: NoteDefinitionGroup = { key, paragraphs: [el] };
+    defs.set(key, group);
+    return group;
+  }
+  current?.paragraphs.push(el);
+  return current;
 }
 
 /** Collect numbered note definition paragraph groups following a heading up to the next peer/higher heading. */
@@ -109,35 +138,13 @@ function collectNoteDefinitionsAfterHeading(
 ): Map<string, NoteDefinitionGroup> {
   const defs = new Map<string, NoteDefinitionGroup>();
   let current: NoteDefinitionGroup | null = null;
-  let cur: Node | null = startHeading.nextSibling;
-
-  while (cur) {
-    if (cur.nodeType === 1) {
-      const el = cur as Element;
-      const tag = (el.localName ?? el.nodeName).toLowerCase();
-      const lvl = headingLevel(el);
-      if (lvl > 0 && lvl <= stopLevel) break;
-      if (
-        tag === "section" &&
-        (attr(el, "class").split(/\s+/u).includes("footnotes") ||
-          attr(el, "epub:type").split(/\s+/u).includes("footnotes"))
-      ) {
-        break;
-      }
-      if (tag === "p") {
-        const text = (el.textContent ?? "").trim();
-        if (text) {
-          const key = parseNoteParagraphKey(text);
-          if (key && !defs.has(key)) {
-            current = { key, paragraphs: [el] };
-            defs.set(key, current);
-          } else if (current) {
-            current.paragraphs.push(el);
-          }
-        }
-      }
+  for (let cur = startHeading.nextSibling; cur; cur = cur.nextSibling) {
+    if (cur.nodeType !== 1) continue;
+    const el = cur as Element;
+    if (shouldStopNoteSection(el, stopLevel)) break;
+    if ((el.localName ?? el.nodeName).toLowerCase() === "p") {
+      current = appendNoteParagraph(el, defs, current);
     }
-    cur = cur.nextSibling;
   }
   return defs;
 }
@@ -147,7 +154,7 @@ function findAllUnlinkedSups(doc: Document): Element[] {
   for (const sup of elements(doc, "sup", NS.xhtml)) {
     let linked = false;
     let cur: Node | null = sup.parentNode;
-    while (cur && cur.nodeType === 1) {
+    while (cur?.nodeType === 1) {
       const p = cur as Element;
       const tag = (p.localName ?? p.nodeName).toLowerCase();
       if (tag === "a" || tag === "aside") {
@@ -161,170 +168,259 @@ function findAllUnlinkedSups(doc: Document): Element[] {
   return out;
 }
 
+function resolveCalloutByIndex(
+  pair: EpubLinkNotePair,
+  index: number,
+  sups: readonly Element[],
+): Element {
+  const calloutIndex = pair.calloutIndex!;
+  const chosenSup = sups[calloutIndex];
+  if (!chosenSup) {
+    fail(
+      "LINK_NOTES_PLAN_INVALID",
+      `Plan pair[${index}] calloutIndex ${calloutIndex} out of range (0..${Math.max(0, sups.length - 1)}) in ${pair.sourceDoc}`,
+    );
+  }
+  const actualLabel = (chosenSup.textContent ?? "").trim();
+  if (pair.calloutLabel && actualLabel !== pair.calloutLabel.trim()) {
+    fail(
+      "LINK_NOTES_PLAN_INVALID",
+      `Plan pair[${index}] calloutIndex ${calloutIndex} has label "${actualLabel}", expected "${pair.calloutLabel}"`,
+    );
+  }
+  return chosenSup;
+}
+
+function matchesLabelAndContext(
+  sup: Element,
+  expectedLabel: string,
+  expectedContext: string | undefined,
+  usedSups: ReadonlySet<Element>,
+): boolean {
+  if (usedSups.has(sup)) return false;
+  if ((sup.textContent ?? "").trim() !== expectedLabel) return false;
+  if (!expectedContext) return true;
+  const parentText = normSpace(sup.parentNode?.textContent ?? "");
+  return parentText.includes(expectedContext);
+}
+
+function resolveCalloutByLabel(
+  pair: EpubLinkNotePair,
+  index: number,
+  sups: readonly Element[],
+  usedSups: ReadonlySet<Element>,
+): Element {
+  const expectedLabel = pair.calloutLabel!.trim();
+  const expectedContext = pair.calloutContext
+    ? normSpace(pair.calloutContext)
+    : undefined;
+  const matches = sups.filter((sup) =>
+    matchesLabelAndContext(sup, expectedLabel, expectedContext, usedSups),
+  );
+  const occ = (pair.calloutOccurrence ?? 1) - 1;
+  const chosenSup = matches[occ];
+  if (!chosenSup) {
+    fail(
+      "LINK_NOTES_PLAN_INVALID",
+      `Plan pair[${index}] could not match callout "${pair.calloutLabel}" (context="${pair.calloutContext ?? ""}", occurrence=${pair.calloutOccurrence ?? 1}) in ${pair.sourceDoc}`,
+    );
+  }
+  return chosenSup;
+}
+
+function resolvePlanCallout(
+  pair: EpubLinkNotePair,
+  index: number,
+  srcDoc: Document,
+  usedSups: ReadonlySet<Element>,
+): Element {
+  const sups = findAllUnlinkedSups(srcDoc);
+  let chosenSup: Element;
+  if (pair.calloutIndex !== undefined) {
+    chosenSup = resolveCalloutByIndex(pair, index, sups);
+  } else if (pair.calloutLabel) {
+    chosenSup = resolveCalloutByLabel(pair, index, sups, usedSups);
+  } else {
+    fail(
+      "LINK_NOTES_PLAN_INVALID",
+      `Plan pair[${index}] must specify either calloutIndex or calloutLabel`,
+    );
+  }
+  if (usedSups.has(chosenSup)) {
+    fail(
+      "LINK_NOTES_PLAN_INVALID",
+      `Plan pair[${index}] references an already-bound callout in ${pair.sourceDoc}`,
+    );
+  }
+  return chosenSup;
+}
+
+function findTargetStartIndex(
+  pair: EpubLinkNotePair,
+  allPs: readonly Element[],
+): number {
+  if (pair.targetParagraphIndex !== undefined) {
+    return pair.targetParagraphIndex;
+  }
+  if (!pair.targetTextPrefix) return -1;
+  const needle = normSpace(pair.targetTextPrefix);
+  const prefixMatch = allPs.findIndex((p) =>
+    normSpace(p.textContent ?? "").startsWith(needle),
+  );
+  if (prefixMatch >= 0) return prefixMatch;
+  return allPs.findIndex((p) =>
+    normSpace(p.textContent ?? "").includes(needle),
+  );
+}
+
+function findTargetEndIndex(
+  pair: EpubLinkNotePair,
+  allPs: readonly Element[],
+  startIdx: number,
+): number {
+  if (pair.targetEndParagraphIndex !== undefined) {
+    return pair.targetEndParagraphIndex;
+  }
+  if (!pair.targetEndTextPrefix) return startIdx;
+  const endNeedle = normSpace(pair.targetEndTextPrefix);
+  const foundEnd = allPs.findIndex(
+    (p, idx) =>
+      idx >= startIdx && normSpace(p.textContent ?? "").includes(endNeedle),
+  );
+  return foundEnd >= startIdx ? foundEnd : startIdx;
+}
+
+function resolvePlanTargetSpan(
+  pair: EpubLinkNotePair,
+  index: number,
+  tgtDoc: Document,
+): Element[] {
+  const allPs = elements(tgtDoc, "p", NS.xhtml);
+  const startIdx = findTargetStartIndex(pair, allPs);
+  if (startIdx < 0 || startIdx >= allPs.length) {
+    fail(
+      "LINK_NOTES_PLAN_INVALID",
+      `Plan pair[${index}] could not resolve target paragraph in ${pair.targetDoc}`,
+    );
+  }
+  const endIdx = findTargetEndIndex(pair, allPs, startIdx);
+  if (endIdx < startIdx || endIdx >= allPs.length) {
+    fail(
+      "LINK_NOTES_PLAN_INVALID",
+      `Plan pair[${index}] invalid target paragraph span ${startIdx}..${endIdx} in ${pair.targetDoc}`,
+    );
+  }
+  return allPs.slice(startIdx, endIdx + 1);
+}
+
+function resolveExplicitPair(
+  info: EpubInspection,
+  pair: EpubLinkNotePair,
+  index: number,
+  usedSups: Set<Element>,
+): ResolvedBinding {
+  const srcDoc = info.documents.get(pair.sourceDoc);
+  if (!srcDoc) {
+    fail(
+      "LINK_NOTES_PLAN_INVALID",
+      `Plan pair[${index}] sourceDoc not found: ${pair.sourceDoc}`,
+    );
+  }
+  const tgtDoc = info.documents.get(pair.targetDoc);
+  if (!tgtDoc) {
+    fail(
+      "LINK_NOTES_PLAN_INVALID",
+      `Plan pair[${index}] targetDoc not found: ${pair.targetDoc}`,
+    );
+  }
+  const chosenSup = resolvePlanCallout(pair, index, srcDoc, usedSups);
+  usedSups.add(chosenSup);
+  const targetParagraphs = resolvePlanTargetSpan(pair, index, tgtDoc);
+  const displayLabel =
+    (chosenSup.textContent ?? "").trim() || String(index + 1);
+  const keySlug =
+    displayLabel.replaceAll(/[^A-Za-z0-9]+/gu, "").slice(0, 12) ||
+    `plan-${index + 1}`;
+  return {
+    sourceDoc: pair.sourceDoc,
+    sourceSup: chosenSup,
+    displayLabel,
+    key: keySlug,
+    targetDoc: pair.targetDoc,
+    targetParagraphs,
+    strategy: "explicit-plan",
+  };
+}
+
 function resolveExplicitPlanBindings(
   info: EpubInspection,
   plan: EpubLinkNotesPlan,
 ): ResolvedBinding[] {
-  const bindings: ResolvedBinding[] = [];
   const usedSups = new Set<Element>();
-
-  for (let i = 0; i < plan.pairs.length; i++) {
-    const pair = plan.pairs[i]!;
-    const srcDoc = info.documents.get(pair.sourceDoc);
-    if (!srcDoc) {
-      fail(
-        "LINK_NOTES_PLAN_INVALID",
-        `Plan pair[${i}] sourceDoc not found: ${pair.sourceDoc}`,
-      );
-    }
-    const tgtDoc = info.documents.get(pair.targetDoc);
-    if (!tgtDoc) {
-      fail(
-        "LINK_NOTES_PLAN_INVALID",
-        `Plan pair[${i}] targetDoc not found: ${pair.targetDoc}`,
-      );
-    }
-
-    const sups = findAllUnlinkedSups(srcDoc);
-    let chosenSup: Element | undefined;
-    if (pair.calloutIndex !== undefined) {
-      chosenSup = sups[pair.calloutIndex];
-      if (!chosenSup) {
-        fail(
-          "LINK_NOTES_PLAN_INVALID",
-          `Plan pair[${i}] calloutIndex ${pair.calloutIndex} out of range (0..${Math.max(0, sups.length - 1)}) in ${pair.sourceDoc}`,
-        );
-      }
-      if (
-        pair.calloutLabel &&
-        (chosenSup.textContent ?? "").trim() !== pair.calloutLabel.trim()
-      ) {
-        fail(
-          "LINK_NOTES_PLAN_INVALID",
-          `Plan pair[${i}] calloutIndex ${pair.calloutIndex} has label "${(chosenSup.textContent ?? "").trim()}", expected "${pair.calloutLabel}"`,
-        );
-      }
-    } else if (pair.calloutLabel) {
-      const matches = sups.filter((sup) => {
-        if (usedSups.has(sup)) return false;
-        if ((sup.textContent ?? "").trim() !== pair.calloutLabel!.trim()) {
-          return false;
-        }
-        if (!pair.calloutContext) return true;
-        const parentText = normSpace(sup.parentNode?.textContent ?? "");
-        return parentText.includes(normSpace(pair.calloutContext));
-      });
-      const occ = (pair.calloutOccurrence ?? 1) - 1;
-      chosenSup = matches[occ];
-      if (!chosenSup) {
-        fail(
-          "LINK_NOTES_PLAN_INVALID",
-          `Plan pair[${i}] could not match callout "${pair.calloutLabel}" (context="${pair.calloutContext ?? ""}", occurrence=${pair.calloutOccurrence ?? 1}) in ${pair.sourceDoc}`,
-        );
-      }
-    } else {
-      fail(
-        "LINK_NOTES_PLAN_INVALID",
-        `Plan pair[${i}] must specify either calloutIndex or calloutLabel`,
-      );
-    }
-    if (usedSups.has(chosenSup)) {
-      fail(
-        "LINK_NOTES_PLAN_INVALID",
-        `Plan pair[${i}] references an already-bound callout in ${pair.sourceDoc}`,
-      );
-    }
-    usedSups.add(chosenSup);
-
-    const allPs = elements(tgtDoc, "p", NS.xhtml);
-    let startIdx = -1;
-    if (pair.targetParagraphIndex !== undefined) {
-      startIdx = pair.targetParagraphIndex;
-    } else if (pair.targetTextPrefix) {
-      const needle = normSpace(pair.targetTextPrefix);
-      startIdx = allPs.findIndex((p) =>
-        normSpace(p.textContent ?? "").startsWith(needle),
-      );
-      if (startIdx < 0) {
-        startIdx = allPs.findIndex((p) =>
-          normSpace(p.textContent ?? "").includes(needle),
-        );
-      }
-    }
-    if (startIdx < 0 || startIdx >= allPs.length) {
-      fail(
-        "LINK_NOTES_PLAN_INVALID",
-        `Plan pair[${i}] could not resolve target paragraph in ${pair.targetDoc}`,
-      );
-    }
-
-    let endIdx = startIdx;
-    if (pair.targetEndParagraphIndex !== undefined) {
-      endIdx = pair.targetEndParagraphIndex;
-    } else if (pair.targetEndTextPrefix) {
-      const endNeedle = normSpace(pair.targetEndTextPrefix);
-      const foundEnd = allPs.findIndex(
-        (p, idx) =>
-          idx >= startIdx && normSpace(p.textContent ?? "").includes(endNeedle),
-      );
-      if (foundEnd >= startIdx) endIdx = foundEnd;
-    }
-    if (endIdx < startIdx || endIdx >= allPs.length) {
-      fail(
-        "LINK_NOTES_PLAN_INVALID",
-        `Plan pair[${i}] invalid target paragraph span ${startIdx}..${endIdx} in ${pair.targetDoc}`,
-      );
-    }
-
-    const displayLabel = (chosenSup.textContent ?? "").trim() || String(i + 1);
-    const keySlug =
-      displayLabel.replace(/[^A-Za-z0-9]+/gu, "").slice(0, 12) ||
-      `plan-${i + 1}`;
-    bindings.push({
-      sourceDoc: pair.sourceDoc,
-      sourceSup: chosenSup,
-      displayLabel,
-      key: keySlug,
-      targetDoc: pair.targetDoc,
-      targetParagraphs: allPs.slice(startIdx, endIdx + 1),
-      strategy: "explicit-plan",
-    });
-  }
-
-  return bindings;
+  return plan.pairs.map((pair, i) =>
+    resolveExplicitPair(info, pair, i, usedSups),
+  );
 }
 
-/** Auto-detect chapter-end, book-end per-chapter grouped, and book-end global sequential note links. */
-export function buildNoteLinkPlan(
-  info: EpubInspection,
-  explicitPlan?: EpubLinkNotesPlan,
-): LinkNotesPlanSummary {
-  const bindings: ResolvedBinding[] = [];
-  const unmatchedCallouts: UnmatchedCalloutReport[] = [];
-  const usedSups = new Set<Element>();
+interface PlanBuildState {
+  bindings: ResolvedBinding[];
+  unmatchedCallouts: UnmatchedCalloutReport[];
+  usedSups: Set<Element>;
+  handledBodyDocs: Set<string>;
+}
 
-  if (explicitPlan) {
-    const planBindings = resolveExplicitPlanBindings(info, explicitPlan);
-    for (const b of planBindings) {
-      bindings.push(b);
-      usedSups.add(b.sourceSup);
-    }
-    if ((explicitPlan.mode ?? "replace") === "replace") {
-      return {
-        bindings,
-        unmatchedCallouts,
-        byStrategy: { "explicit-plan": bindings.length },
-      };
+interface BindCalloutsRequest {
+  sourceDoc: string;
+  targetDoc: string;
+  callouts: readonly BareSupCallout[];
+  defs: ReadonlyMap<string, NoteDefinitionGroup>;
+  strategy: Exclude<ResolvedBinding["strategy"], "explicit-plan">;
+  unmatchedReason: (key: string) => string;
+}
+
+function bindCalloutsFromDefs(
+  req: BindCalloutsRequest,
+  state: PlanBuildState,
+): void {
+  for (const c of req.callouts) {
+    const def = req.defs.get(c.key);
+    if (def) {
+      state.bindings.push({
+        sourceDoc: req.sourceDoc,
+        sourceSup: c.element,
+        displayLabel: c.display,
+        key: c.key,
+        targetDoc: req.targetDoc,
+        targetParagraphs: def.paragraphs,
+        strategy: req.strategy,
+      });
+      state.usedSups.add(c.element);
+    } else {
+      state.unmatchedCallouts.push({
+        sourceDoc: req.sourceDoc,
+        label: c.display,
+        key: c.key,
+        reason: req.unmatchedReason(c.key),
+      });
     }
   }
+}
 
-  const spineDocs = info.spine
-    .map((id) => info.manifest.find((m) => m.id === id)?.path)
-    .filter((p): p is string => Boolean(p && info.documents.has(p)));
+function collectUnusedCallouts(
+  doc: Document,
+  usedSups: ReadonlySet<Element>,
+): BareSupCallout[] {
+  return collectBareSupCalloutsInDoc(doc).filter(
+    (c) => !usedSups.has(c.element),
+  );
+}
 
-  const handledBodyDocs = new Set<string>();
+function collectChapterEndBindings(
+  info: EpubInspection,
+  spineDocs: readonly string[],
+  state: PlanBuildState,
+): string[] {
   const dedicatedNoteDocs: string[] = [];
-
   for (const docPath of spineDocs) {
     const doc = info.documents.get(docPath)!;
     if (isDedicatedNoteDocument(doc)) {
@@ -340,166 +436,226 @@ export function buildNoteLinkPlan(
     );
     if (defs.size === 0) continue;
 
-    handledBodyDocs.add(docPath);
-    const callouts = collectBareSupCalloutsInDoc(doc).filter(
-      (c) => !usedSups.has(c.element),
+    state.handledBodyDocs.add(docPath);
+    const callouts = collectUnusedCallouts(doc, state.usedSups);
+    bindCalloutsFromDefs(
+      {
+        sourceDoc: docPath,
+        targetDoc: docPath,
+        callouts,
+        defs,
+        strategy: "chapter-end",
+        unmatchedReason: (key) =>
+          `No matching note definition "${key}" in chapter-end note section`,
+      },
+      state,
     );
-    for (const c of callouts) {
-      const def = defs.get(c.key);
-      if (def) {
-        bindings.push({
-          sourceDoc: docPath,
-          sourceSup: c.element,
-          displayLabel: c.display,
-          key: c.key,
-          targetDoc: docPath,
-          targetParagraphs: def.paragraphs,
-          strategy: "chapter-end",
-        });
-        usedSups.add(c.element);
-      } else {
-        unmatchedCallouts.push({
-          sourceDoc: docPath,
-          label: c.display,
-          key: c.key,
-          reason: `No matching note definition "${c.key}" in chapter-end note section`,
-        });
-      }
+  }
+  return dedicatedNoteDocs;
+}
+
+function buildGroupedNoteMap(
+  subHeadings: readonly Element[],
+): Map<
+  string,
+  { headingText: string; defs: Map<string, NoteDefinitionGroup> }
+> {
+  const groupByKey = new Map<
+    string,
+    { headingText: string; defs: Map<string, NoteDefinitionGroup> }
+  >();
+  for (const h2 of subHeadings) {
+    const headingText = normSpace(h2.textContent ?? "");
+    const normKey = normalizeChapterMatchTitle(headingText);
+    const defs = collectNoteDefinitionsAfterHeading(h2, 2);
+    if (defs.size > 0 && !groupByKey.has(normKey)) {
+      groupByKey.set(normKey, { headingText, defs });
     }
   }
+  return groupByKey;
+}
 
+function collectGroupedBookEndBindings(
+  info: EpubInspection,
+  notesDocPath: string,
+  subHeadings: readonly Element[],
+  remainingBodyDocs: readonly string[],
+  state: PlanBuildState,
+): void {
+  const groupByKey = buildGroupedNoteMap(subHeadings);
+  for (const bodyPath of remainingBodyDocs) {
+    const bodyDoc = info.documents.get(bodyPath)!;
+    const callouts = collectUnusedCallouts(bodyDoc, state.usedSups);
+    if (callouts.length === 0) continue;
+
+    const h1Text = normSpace(
+      elements(bodyDoc, "h1", NS.xhtml)[0]?.textContent ?? "",
+    );
+    const matchedGroup = groupByKey.get(normalizeChapterMatchTitle(h1Text));
+    if (!matchedGroup) continue;
+
+    state.handledBodyDocs.add(bodyPath);
+    bindCalloutsFromDefs(
+      {
+        sourceDoc: bodyPath,
+        targetDoc: notesDocPath,
+        callouts,
+        defs: matchedGroup.defs,
+        strategy: "book-end-grouped",
+        unmatchedReason: (key) =>
+          `No matching note "${key}" under "${matchedGroup.headingText}" in ${notesDocPath}`,
+      },
+      state,
+    );
+  }
+}
+
+function collectGlobalBookEndBindings(
+  info: EpubInspection,
+  notesDocPath: string,
+  notesDoc: Document,
+  remainingBodyDocs: readonly string[],
+  state: PlanBuildState,
+): void {
+  const h1 = elements(notesDoc, "h1", NS.xhtml)[0];
+  if (!h1) return;
+  const globalDefs = collectNoteDefinitionsAfterHeading(h1, 1);
+  if (globalDefs.size === 0) return;
+
+  for (const bodyPath of remainingBodyDocs) {
+    const bodyDoc = info.documents.get(bodyPath)!;
+    const callouts = collectUnusedCallouts(bodyDoc, state.usedSups);
+    if (callouts.length === 0) continue;
+
+    const hasMatch = callouts.some((c) => globalDefs.has(c.key));
+    if (!hasMatch) continue;
+
+    state.handledBodyDocs.add(bodyPath);
+    bindCalloutsFromDefs(
+      {
+        sourceDoc: bodyPath,
+        targetDoc: notesDocPath,
+        callouts,
+        defs: globalDefs,
+        strategy: "book-end-global",
+        unmatchedReason: (key) =>
+          `No matching global note "${key}" in ${notesDocPath}`,
+      },
+      state,
+    );
+  }
+}
+
+function collectDedicatedNoteDocBindings(
+  info: EpubInspection,
+  spineDocs: readonly string[],
+  dedicatedNoteDocs: readonly string[],
+  state: PlanBuildState,
+): void {
+  const dedicatedSet = new Set(dedicatedNoteDocs);
   for (const notesDocPath of dedicatedNoteDocs) {
     const notesDoc = info.documents.get(notesDocPath)!;
     const subHeadings = elements(notesDoc, "h2", NS.xhtml).filter((h) =>
       Boolean(normSpace(h.textContent ?? "")),
     );
     const remainingBodyDocs = spineDocs.filter(
-      (p) => !handledBodyDocs.has(p) && !dedicatedNoteDocs.includes(p),
+      (p) => !state.handledBodyDocs.has(p) && !dedicatedSet.has(p),
     );
-
     if (subHeadings.length >= 2) {
-      const groupByKey = new Map<
-        string,
-        { headingText: string; defs: Map<string, NoteDefinitionGroup> }
-      >();
-      for (const h2 of subHeadings) {
-        const headingText = normSpace(h2.textContent ?? "");
-        const normKey = normalizeChapterMatchTitle(headingText);
-        const defs = collectNoteDefinitionsAfterHeading(h2, 2);
-        if (defs.size > 0 && !groupByKey.has(normKey)) {
-          groupByKey.set(normKey, { headingText, defs });
-        }
-      }
-
-      for (const bodyPath of remainingBodyDocs) {
-        const bodyDoc = info.documents.get(bodyPath)!;
-        const callouts = collectBareSupCalloutsInDoc(bodyDoc).filter(
-          (c) => !usedSups.has(c.element),
-        );
-        if (callouts.length === 0) continue;
-
-        const h1Text = normSpace(
-          elements(bodyDoc, "h1", NS.xhtml)[0]?.textContent ?? "",
-        );
-        const matchedGroup = groupByKey.get(normalizeChapterMatchTitle(h1Text));
-        if (!matchedGroup) continue;
-
-        handledBodyDocs.add(bodyPath);
-        for (const c of callouts) {
-          const def = matchedGroup.defs.get(c.key);
-          if (def) {
-            bindings.push({
-              sourceDoc: bodyPath,
-              sourceSup: c.element,
-              displayLabel: c.display,
-              key: c.key,
-              targetDoc: notesDocPath,
-              targetParagraphs: def.paragraphs,
-              strategy: "book-end-grouped",
-            });
-            usedSups.add(c.element);
-          } else {
-            unmatchedCallouts.push({
-              sourceDoc: bodyPath,
-              label: c.display,
-              key: c.key,
-              reason: `No matching note "${c.key}" under "${matchedGroup.headingText}" in ${notesDocPath}`,
-            });
-          }
-        }
-      }
-    } else {
-      const h1 = elements(notesDoc, "h1", NS.xhtml)[0];
-      if (!h1) continue;
-      const globalDefs = collectNoteDefinitionsAfterHeading(h1, 1);
-      if (globalDefs.size === 0) continue;
-
-      for (const bodyPath of remainingBodyDocs) {
-        const bodyDoc = info.documents.get(bodyPath)!;
-        const callouts: BareSupCallout[] = collectBareSupCalloutsInDoc(
-          bodyDoc,
-        ).filter((c) => !usedSups.has(c.element));
-        if (callouts.length === 0) continue;
-
-        const matchCount = callouts.filter((c) => globalDefs.has(c.key)).length;
-        if (matchCount === 0) continue;
-
-        handledBodyDocs.add(bodyPath);
-        for (const c of callouts) {
-          const def = globalDefs.get(c.key);
-          if (def) {
-            bindings.push({
-              sourceDoc: bodyPath,
-              sourceSup: c.element,
-              displayLabel: c.display,
-              key: c.key,
-              targetDoc: notesDocPath,
-              targetParagraphs: def.paragraphs,
-              strategy: "book-end-global",
-            });
-            usedSups.add(c.element);
-          } else {
-            unmatchedCallouts.push({
-              sourceDoc: bodyPath,
-              label: c.display,
-              key: c.key,
-              reason: `No matching global note "${c.key}" in ${notesDocPath}`,
-            });
-          }
-        }
-      }
-    }
-  }
-
-  if (handledBodyDocs.size > 0 || dedicatedNoteDocs.length > 0) {
-    for (const bodyPath of spineDocs) {
-      if (
-        handledBodyDocs.has(bodyPath) ||
-        dedicatedNoteDocs.includes(bodyPath)
-      ) {
-        continue;
-      }
-      const bodyDoc = info.documents.get(bodyPath)!;
-      const leftovers = collectBareSupCalloutsInDoc(bodyDoc).filter(
-        (c) => !usedSups.has(c.element),
+      collectGroupedBookEndBindings(
+        info,
+        notesDocPath,
+        subHeadings,
+        remainingBodyDocs,
+        state,
       );
-      if (leftovers.length >= 2) {
-        for (const c of leftovers) {
-          unmatchedCallouts.push({
-            sourceDoc: bodyPath,
-            label: c.display,
-            key: c.key,
-            reason: "Chapter has no local or matched book-end note section",
-          });
-        }
-      }
+    } else {
+      collectGlobalBookEndBindings(
+        info,
+        notesDocPath,
+        notesDoc,
+        remainingBodyDocs,
+        state,
+      );
     }
   }
+}
 
+function reportUnmatchedLeftovers(
+  info: EpubInspection,
+  spineDocs: readonly string[],
+  dedicatedNoteDocs: readonly string[],
+  state: PlanBuildState,
+): void {
+  if (state.handledBodyDocs.size === 0 && dedicatedNoteDocs.length === 0) {
+    return;
+  }
+  const dedicatedSet = new Set(dedicatedNoteDocs);
+  for (const bodyPath of spineDocs) {
+    if (state.handledBodyDocs.has(bodyPath) || dedicatedSet.has(bodyPath)) {
+      continue;
+    }
+    const bodyDoc = info.documents.get(bodyPath)!;
+    const leftovers = collectUnusedCallouts(bodyDoc, state.usedSups);
+    if (leftovers.length < 2) continue;
+    for (const c of leftovers) {
+      state.unmatchedCallouts.push({
+        sourceDoc: bodyPath,
+        label: c.display,
+        key: c.key,
+        reason: "Chapter has no local or matched book-end note section",
+      });
+    }
+  }
+}
+
+function summarizeByStrategy(
+  bindings: readonly ResolvedBinding[],
+): Record<string, number> {
   const byStrategy: Record<string, number> = {};
   for (const b of bindings) {
     byStrategy[b.strategy] = (byStrategy[b.strategy] ?? 0) + 1;
   }
+  return byStrategy;
+}
 
-  return { bindings, unmatchedCallouts, byStrategy };
+/** Auto-detect chapter-end, book-end per-chapter grouped, and book-end global sequential note links. */
+export function buildNoteLinkPlan(
+  info: EpubInspection,
+  explicitPlan?: EpubLinkNotesPlan,
+): LinkNotesPlanSummary {
+  const state: PlanBuildState = {
+    bindings: [],
+    unmatchedCallouts: [],
+    usedSups: new Set<Element>(),
+    handledBodyDocs: new Set<string>(),
+  };
+
+  if (explicitPlan) {
+    for (const b of resolveExplicitPlanBindings(info, explicitPlan)) {
+      state.bindings.push(b);
+      state.usedSups.add(b.sourceSup);
+    }
+    if ((explicitPlan.mode ?? "replace") === "replace") {
+      return {
+        bindings: state.bindings,
+        unmatchedCallouts: state.unmatchedCallouts,
+        byStrategy: { "explicit-plan": state.bindings.length },
+      };
+    }
+  }
+
+  const spineDocs = info.spine
+    .map((id) => info.manifest.find((m) => m.id === id)?.path)
+    .filter((p): p is string => Boolean(p && info.documents.has(p)));
+
+  const dedicatedNoteDocs = collectChapterEndBindings(info, spineDocs, state);
+  collectDedicatedNoteDocBindings(info, spineDocs, dedicatedNoteDocs, state);
+  reportUnmatchedLeftovers(info, spineDocs, dedicatedNoteDocs, state);
+
+  return {
+    bindings: state.bindings,
+    unmatchedCallouts: state.unmatchedCallouts,
+    byStrategy: summarizeByStrategy(state.bindings),
+  };
 }

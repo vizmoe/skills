@@ -74,8 +74,7 @@ const INVISIBLE_CHARS_RE = /[\u00ad\u200b\ufeff]/gu;
 const CSS_IDENT_RE =
   /^(?:--[-A-Za-z0-9_\u0080-\uFFFF]*|-?[A-Za-z_\u0080-\uFFFF][-A-Za-z0-9_\u0080-\uFFFF]*)$/u;
 const PURE_URL_RE = /^(?:https?:\/\/|mailto:|ftp:\/\/|www\.)\S+$/iu;
-const NUMERAL_DECORATION_RE =
-  /^[\s.,:;()[\]{}\-–—·•/\\#*†‡§]+|[\s.,:;()[\]{}\-–—·•/\\#*†‡§]+$/gu;
+const NUMERAL_DECORATION_CHAR_RE = /[\s.,:;()[\]{}\-–—·•/\\#*†‡§]/u;
 const NUMERAL_SPLIT_RE = /[\s.,:;()[\]{}\-–—·•/\\]+/u;
 
 function hasNoteSemantics(el: Element): boolean {
@@ -92,9 +91,8 @@ function isPagebreakElement(el: Element): boolean {
 }
 
 function isNoterefOrBacklinkElement(el: Element): boolean {
-  const epubTypes = attr(el, "epub:type").toLowerCase().split(/\s+/u);
-  if (epubTypes.includes("noteref") || epubTypes.includes("backlink"))
-    return true;
+  const epubTypes = new Set(attr(el, "epub:type").toLowerCase().split(/\s+/u));
+  if (epubTypes.has("noteref") || epubTypes.has("backlink")) return true;
   const role = attr(el, "role").toLowerCase().trim();
   return role === "doc-noteref" || role === "doc-backlink";
 }
@@ -133,11 +131,23 @@ export function estimateTranslationTokens(text: string): number {
   return Math.max(1, Math.ceil(cjk * 1.5 + other / 3.8));
 }
 
+function stripNumeralDecoration(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && NUMERAL_DECORATION_CHAR_RE.test(text[start])) {
+    start += 1;
+  }
+  while (end > start && NUMERAL_DECORATION_CHAR_RE.test(text[end - 1])) {
+    end -= 1;
+  }
+  return text.slice(start, end);
+}
+
 function isAsciiNumeralOnly(text: string): boolean {
-  const core = text.replace(NUMERAL_DECORATION_RE, "");
+  const core = stripNumeralDecoration(text);
   if (!core) return false;
   const tokens = core.split(NUMERAL_SPLIT_RE).filter(Boolean);
-  return tokens.length > 0 && tokens.every((tok) => /^[0-9]+$/u.test(tok));
+  return tokens.length > 0 && tokens.every((tok) => /^\d+$/u.test(tok));
 }
 
 export function computeBlockSignature(el: Element, text: string): string {
@@ -228,7 +238,7 @@ export function childElementIndex(parent: Element, target: Element): number {
 
 function hasNavAncestor(el: Element): boolean {
   let cur: Node | null = el.parentNode;
-  while (cur && cur.nodeType === 1) {
+  while (cur?.nodeType === 1) {
     if (((cur as Element).localName ?? "").toLowerCase() === "nav") return true;
     cur = cur.parentNode;
   }
@@ -335,6 +345,125 @@ function flushRun(
   return runIndex + 1;
 }
 
+interface BlockWalkState {
+  owner: Element;
+  ownerPath: string;
+  acc: PartitionAccumulator;
+  run: ActiveRun;
+  runIndex: number;
+  placeholderSeq: number;
+}
+
+function flushWalkRun(state: BlockWalkState): void {
+  state.runIndex = flushRun(
+    state.owner,
+    state.ownerPath,
+    state.runIndex,
+    state.run,
+    state.acc,
+  );
+  state.run = createRun();
+}
+
+function handleAtomicInline(
+  el: Element,
+  childRelPath: string,
+  atomic: { reason: TranslationSkipReason; rendered: boolean },
+  state: BlockWalkState,
+): void {
+  const chars = countAllTextChars(el);
+  addSkipped(state.acc, atomic.reason, chars);
+  if (!atomic.rendered) return;
+  const renderedText = el.textContent ?? "";
+  if (!canBeInlineMarker(renderedText)) {
+    flushWalkRun(state);
+    return;
+  }
+  const placeholder = `\uE000QBM_${++state.placeholderSeq}\uE001`;
+  state.run.parts.push(placeholder);
+  state.run.markers.push({
+    placeholder,
+    tag: (el.localName ?? "x").toLowerCase(),
+    ownerChildPath: childRelPath,
+    textChars: chars,
+  });
+}
+
+function visitInlineElement(
+  container: Element,
+  el: Element,
+  myIdx: number,
+  relPrefix: string,
+  noteCtx: boolean,
+  state: BlockWalkState,
+): void {
+  const childRelPath = relPrefix ? `${relPrefix}/${myIdx}` : String(myIdx);
+  const childNote = noteCtx || hasNoteSemantics(el);
+
+  if (container === state.owner && isBlockElement(el, state.acc.profile)) {
+    flushWalkRun(state);
+    walkBlockElement(el, `${state.ownerPath}/${myIdx}`, childNote, state.acc);
+    return;
+  }
+
+  const atomic = isProtectedInlineAtomic(
+    el,
+    state.acc.excludeTags,
+    state.acc.profile,
+    childNote,
+  );
+  if (atomic.reason) {
+    handleAtomicInline(
+      el,
+      childRelPath,
+      { reason: atomic.reason, rendered: atomic.rendered },
+      state,
+    );
+    return;
+  }
+
+  if (isBlockElement(el, state.acc.profile)) {
+    flushWalkRun(state);
+    walkBlockElement(
+      el,
+      `${state.ownerPath}/${childRelPath}`,
+      childNote,
+      state.acc,
+    );
+    return;
+  }
+
+  visitInlineChildren(el, childRelPath, childNote, state);
+}
+
+function visitInlineChildren(
+  container: Element,
+  relPrefix: string,
+  noteCtx: boolean,
+  state: BlockWalkState,
+): void {
+  let elemIdx = 0;
+  for (const child of Array.from(container.childNodes)) {
+    if (child.nodeType === 3 || child.nodeType === 4) {
+      const text = child.nodeValue ?? "";
+      if (text.length > 0) {
+        state.run.parts.push(text);
+        state.run.rawChars += text.length;
+      }
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    visitInlineElement(
+      container,
+      child as Element,
+      elemIdx++,
+      relPrefix,
+      noteCtx,
+      state,
+    );
+  }
+}
+
 export function walkBlockElement(
   owner: Element,
   ownerPath: string,
@@ -353,81 +482,16 @@ export function walkBlockElement(
     return;
   }
 
-  let run = createRun();
-  let runIndex = 0;
-  let placeholderSeq = 0;
-
-  const visitInlineChildren = (
-    container: Element,
-    relPrefix: string,
-    noteCtx: boolean,
-  ) => {
-    let elemIdx = 0;
-    for (const child of Array.from(container.childNodes)) {
-      if (child.nodeType === 3 || child.nodeType === 4) {
-        const text = child.nodeValue ?? "";
-        if (text.length > 0) {
-          run.parts.push(text);
-          run.rawChars += text.length;
-        }
-        continue;
-      }
-      if (child.nodeType !== 1) continue;
-      const el = child as Element;
-      const myIdx = elemIdx++;
-      const childRelPath = relPrefix ? `${relPrefix}/${myIdx}` : String(myIdx);
-      const childAbsPath = `${ownerPath}/${myIdx}`;
-      const childNote = noteCtx || hasNoteSemantics(el);
-
-      if (container === owner && isBlockElement(el, acc.profile)) {
-        runIndex = flushRun(owner, ownerPath, runIndex, run, acc);
-        run = createRun();
-        walkBlockElement(el, childAbsPath, childNote, acc);
-        continue;
-      }
-
-      const atomic = isProtectedInlineAtomic(
-        el,
-        acc.excludeTags,
-        acc.profile,
-        childNote,
-      );
-      if (atomic.reason) {
-        const chars = countAllTextChars(el);
-        addSkipped(acc, atomic.reason, chars);
-        if (atomic.rendered) {
-          const renderedText = el.textContent ?? "";
-          if (canBeInlineMarker(renderedText)) {
-            const placeholder = `\uE000QBM_${++placeholderSeq}\uE001`;
-            run.parts.push(placeholder);
-            run.markers.push({
-              placeholder,
-              tag: (el.localName ?? "x").toLowerCase(),
-              ownerChildPath: childRelPath,
-              textChars: chars,
-            });
-          } else {
-            runIndex = flushRun(owner, ownerPath, runIndex, run, acc);
-            run = createRun();
-          }
-        }
-        continue;
-      }
-
-      if (isBlockElement(el, acc.profile)) {
-        runIndex = flushRun(owner, ownerPath, runIndex, run, acc);
-        run = createRun();
-        const absNested = `${ownerPath}/${childRelPath}`;
-        walkBlockElement(el, absNested, childNote, acc);
-        continue;
-      }
-
-      visitInlineChildren(el, childRelPath, childNote);
-    }
+  const state: BlockWalkState = {
+    owner,
+    ownerPath,
+    acc,
+    run: createRun(),
+    runIndex: 0,
+    placeholderSeq: 0,
   };
-
-  visitInlineChildren(owner, "", ownerNote);
-  flushRun(owner, ownerPath, runIndex, run, acc);
+  visitInlineChildren(owner, "", ownerNote, state);
+  flushRun(owner, ownerPath, state.runIndex, state.run, acc);
 }
 
 /** Assert an EPUB can be safely partitioned and rewritten without DRM/layout corruption. */
@@ -513,6 +577,31 @@ export function selectTargetDocuments(
   return selected;
 }
 
+function nthChildElement(parent: Element, targetIdx: number): Element | null {
+  let elemIdx = 0;
+  for (const child of Array.from(parent.childNodes)) {
+    if (child.nodeType !== 1) continue;
+    if (elemIdx === targetIdx) return child as Element;
+    elemIdx += 1;
+  }
+  return null;
+}
+
+function walkElementPath(
+  root: Element,
+  segments: readonly string[],
+): Element | null {
+  let cur: Element = root;
+  for (const part of segments) {
+    const targetIdx = Number(part);
+    if (!Number.isInteger(targetIdx) || targetIdx < 0) return null;
+    const found = nthChildElement(cur, targetIdx);
+    if (!found) return null;
+    cur = found;
+  }
+  return cur;
+}
+
 /** Resolve a DOM element inside a document's `<body>` from an `ownerPath` string. */
 export function resolveBodyElementPath(
   doc: XmlDocument,
@@ -523,25 +612,7 @@ export function resolveBodyElementPath(
   if (ownerPath === "body") return body;
   const parts = ownerPath.split("/");
   if (parts[0] !== "body") return null;
-  let cur: Element = body;
-  for (let i = 1; i < parts.length; i++) {
-    const targetIdx = Number(parts[i]);
-    if (!Number.isInteger(targetIdx) || targetIdx < 0) return null;
-    let elemIdx = 0;
-    let found: Element | null = null;
-    for (const child of Array.from(cur.childNodes)) {
-      if (child.nodeType === 1) {
-        if (elemIdx === targetIdx) {
-          found = child as Element;
-          break;
-        }
-        elemIdx += 1;
-      }
-    }
-    if (!found) return null;
-    cur = found;
-  }
-  return cur;
+  return walkElementPath(body, parts.slice(1));
 }
 
 /** Resolve a relative child-element path from an owner element. */
@@ -549,24 +620,5 @@ export function resolveRelativeElementPath(
   owner: Element,
   relPath: string,
 ): Element | null {
-  const parts = relPath.split("/");
-  let cur: Element = owner;
-  for (const part of parts) {
-    const targetIdx = Number(part);
-    if (!Number.isInteger(targetIdx) || targetIdx < 0) return null;
-    let elemIdx = 0;
-    let found: Element | null = null;
-    for (const child of Array.from(cur.childNodes)) {
-      if (child.nodeType === 1) {
-        if (elemIdx === targetIdx) {
-          found = child as Element;
-          break;
-        }
-        elemIdx += 1;
-      }
-    }
-    if (!found) return null;
-    cur = found;
-  }
-  return cur;
+  return walkElementPath(owner, relPath.split("/"));
 }

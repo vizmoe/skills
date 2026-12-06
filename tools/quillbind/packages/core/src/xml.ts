@@ -27,6 +27,13 @@ export const NS = {
 export function removeNode(node: Node | null | undefined): void {
   node?.parentNode?.removeChild(node);
 }
+export function insertBeforeNode(
+  parent: Node,
+  newNode: Node,
+  referenceNode?: Node | null,
+): Node {
+  return parent.insertBefore(newNode, referenceNode ?? null);
+}
 export function xml(source: string, label = "XML"): Document {
   const sax = new SaxesParser({ xmlns: true });
   let depth = 0;

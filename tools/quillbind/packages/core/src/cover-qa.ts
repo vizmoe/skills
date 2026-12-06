@@ -172,6 +172,21 @@ async function captureCoverViewport(
   };
 }
 
+async function resolveCoverQaBrowser(
+  options: {
+    browser?: Browser;
+    sharedBrowser?: SharedBrowserHandle;
+  },
+  signal?: AbortSignal,
+): Promise<Browser> {
+  if (options.browser) return options.browser;
+  if (options.sharedBrowser) return options.sharedBrowser.acquire(signal);
+  return chromium.launch({
+    executablePath: await browserPath(),
+    headless: true,
+  });
+}
+
 export async function coverQa(
   candidate: string,
   report: CoverQaReport,
@@ -199,14 +214,7 @@ export async function coverQa(
         : await prepareCbzCoverPreview(bytes!, report, temporary, signal);
     await fs.mkdir(output, { recursive: true });
     const ownedBrowser = !options.browser && !options.sharedBrowser;
-    const browser = options.browser
-      ? options.browser
-      : options.sharedBrowser
-        ? await options.sharedBrowser.acquire(signal)
-        : await chromium.launch({
-            executablePath: await browserPath(),
-            headless: true,
-          });
+    const browser = await resolveCoverQaBrowser(options, signal);
     let server: Awaited<ReturnType<typeof serveEpub>> | undefined;
     let activeContext: Awaited<ReturnType<Browser["newContext"]>> | undefined;
     const cases: Awaited<ReturnType<typeof captureCoverViewport>>[] = [];

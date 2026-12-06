@@ -5,9 +5,81 @@ import { fail } from "./errors.js";
 import { localTarget } from "./paths.js";
 import { sha256 } from "./hash.js";
 import { scriptingDocuments } from "./epub-notes.js";
-import type { EpubInspection } from "./epub-types.js";
+import type { EpubInspection, ManifestItem } from "./epub-types.js";
 
 export type { ManifestItem, EpubInspection } from "./epub-types.js";
+
+function parseManifestDocuments(
+  manifest: ManifestItem[],
+  entries: Map<string, ZipEntry>,
+): Map<string, XmlDocument> {
+  const documents = new Map<string, XmlDocument>();
+  for (const item of manifest) {
+    if (
+      (item.mediaType === "application/xhtml+xml" ||
+        item.href.endsWith(".xhtml") ||
+        item.href.endsWith(".html")) &&
+      entries.has(item.path)
+    ) {
+      documents.set(
+        item.path,
+        contentXml(entries.get(item.path)!.bytes.toString(), item.path),
+      );
+    }
+  }
+  return documents;
+}
+
+function isFixedLayoutPackage(packageDocument: XmlDocument): boolean {
+  return (
+    elements(packageDocument, "meta", NS.opf).some(
+      (m) =>
+        attr(m, "property") === "rendition:layout" &&
+        m.textContent === "pre-paginated",
+    ) ||
+    elements(packageDocument, "itemref", NS.opf).some((el) =>
+      attr(el, "properties").includes("pre-paginated"),
+    )
+  );
+}
+
+function hasUnsupportedEncryption(entries: Map<string, ZipEntry>): boolean {
+  const encryptionEntry = entries.get("META-INF/encryption.xml");
+  if (!encryptionEntry) return false;
+  const encryption = xml(encryptionEntry.bytes.toString(), "encryption.xml");
+  const methods = elements(encryption, "EncryptionMethod").map((el) =>
+    attr(el, "Algorithm"),
+  );
+  return (
+    !methods.length ||
+    methods.some((m) => ![NS.epubEmbedding, NS.adobeEncryption].includes(m))
+  );
+}
+
+function detectUnsupportedFeatures(params: {
+  rootfileCount: number;
+  packageDocument: XmlDocument;
+  entries: Map<string, ZipEntry>;
+  manifest: ManifestItem[];
+  documents: Map<string, XmlDocument>;
+  skipDocuments?: boolean;
+}): string[] {
+  const unsupported: string[] = [];
+  if (params.rootfileCount > 1) unsupported.push("multiple-renditions");
+  if (isFixedLayoutPackage(params.packageDocument))
+    unsupported.push("fixed-layout");
+  if (
+    !params.skipDocuments &&
+    scriptingDocuments({
+      manifest: params.manifest,
+      documents: params.documents,
+    }).length
+  )
+    unsupported.push("interactive-content");
+  if (hasUnsupportedEncryption(params.entries))
+    unsupported.push("encrypted-content");
+  return unsupported;
+}
 
 export function inspectEntries(
   bytes: Uint8Array,
@@ -36,52 +108,17 @@ export function inspectEntries(
   const spine = elements(packageDocument, "itemref", NS.opf).map((el) =>
     attr(el, "idref"),
   );
-  const documents = new Map<string, XmlDocument>();
-  if (!options.skipDocuments) {
-    for (const item of manifest)
-      if (
-        (item.mediaType === "application/xhtml+xml" ||
-          item.href.endsWith(".xhtml") ||
-          item.href.endsWith(".html")) &&
-        entries.has(item.path)
-      )
-        documents.set(
-          item.path,
-          contentXml(entries.get(item.path)!.bytes.toString(), item.path),
-        );
-  }
-  const unsupported: string[] = [];
-  if (rootfiles.length > 1) unsupported.push("multiple-renditions");
-  if (
-    elements(packageDocument, "meta", NS.opf).some(
-      (m) =>
-        attr(m, "property") === "rendition:layout" &&
-        m.textContent === "pre-paginated",
-    ) ||
-    elements(packageDocument, "itemref", NS.opf).some((el) =>
-      attr(el, "properties").includes("pre-paginated"),
-    )
-  )
-    unsupported.push("fixed-layout");
-  if (
-    !options.skipDocuments &&
-    scriptingDocuments({ manifest, documents }).length
-  )
-    unsupported.push("interactive-content");
-  if (entries.has("META-INF/encryption.xml")) {
-    const encryption = xml(
-      entries.get("META-INF/encryption.xml")!.bytes.toString(),
-      "encryption.xml",
-    );
-    const methods = elements(encryption, "EncryptionMethod").map((el) =>
-      attr(el, "Algorithm"),
-    );
-    if (
-      !methods.length ||
-      methods.some((m) => ![NS.epubEmbedding, NS.adobeEncryption].includes(m))
-    )
-      unsupported.push("encrypted-content");
-  }
+  const documents = options.skipDocuments
+    ? new Map<string, XmlDocument>()
+    : parseManifestDocuments(manifest, entries);
+  const unsupported = detectUnsupportedFeatures({
+    rootfileCount: rootfiles.length,
+    packageDocument,
+    entries,
+    manifest,
+    documents,
+    skipDocuments: options.skipDocuments,
+  });
   return {
     sha256: sha256(bytes),
     entries,

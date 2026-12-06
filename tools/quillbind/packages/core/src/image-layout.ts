@@ -1,4 +1,4 @@
-import type { Element } from "@xmldom/xmldom";
+import type { Document, Element } from "@xmldom/xmldom";
 import postcss, { type Declaration } from "postcss";
 import selectorParser from "postcss-selector-parser";
 import {
@@ -29,7 +29,7 @@ const DOC_IMAGES_RE = /\bdocument\s*\.\s*images\b/;
 const IMAGE_QUERY_RE =
   /querySelector(?:All)?\s*\(\s*['"][^'"]*\bimg\b|getElementsByTagName\s*\(\s*['"]img['"]/i;
 const TRANSFORM_MUTATION_RE =
-  /\.style\s*\.\s*(?:webkit)?[Tt]ransform\b|\brotate\s*\(/i;
+  /\.style\s*\.\s*(?:webkit)?transform\b|\brotate\s*\(/i;
 const LAYOUT_MUTATION_RE =
   /\bclassList\s*\.\s*(?:add|remove|toggle)\b|\.className\b|\.style\s*\.\s*(?:width|height|maxWidth|maxHeight|display|transform|webkitTransform)\b/i;
 const IMAGE_CONTAINER_CLASS_RE = /['"](?:kuchie|illus)['"]/i;
@@ -47,7 +47,7 @@ interface SubjectSelector {
 }
 
 function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return value.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
 }
 
 function elementSignature(el: Element): ElementSignature {
@@ -173,73 +173,124 @@ function checkDeclarations(
   return hasRotation;
 }
 
+type HazardAdder = (
+  code: ImageLayoutHazardCode,
+  message: string,
+  line?: number,
+) => void;
+
+interface DocumentContextCollector {
+  imageElements: ElementSignature[];
+  imageAncestors: ElementSignature[];
+  seenImages: Set<string>;
+  seenAncestors: Set<string>;
+  inlineStyles: { source: string; css: string }[];
+  inlineScripts: { source: string; code: string }[];
+}
+
+function pushUniqueSignature(
+  sig: ElementSignature,
+  list: ElementSignature[],
+  seen: Set<string>,
+): void {
+  const sortedClasses = [...sig.classes].sort((a, b) =>
+    a.localeCompare(b, "en"),
+  );
+  const key = `${sig.tag}#${sig.id}.${sortedClasses.join(".")}`;
+  if (!seen.has(key)) {
+    seen.add(key);
+    list.push(sig);
+  }
+}
+
+function collectInlineStylesAndScripts(
+  source: string,
+  doc: Document,
+  state: DocumentContextCollector,
+): void {
+  for (const styleEl of elements(doc, "style", NS.xhtml)) {
+    const css = styleEl.textContent ?? "";
+    if (css.trim()) state.inlineStyles.push({ source, css });
+  }
+  for (const scriptEl of elements(doc, "script", NS.xhtml)) {
+    if (!attr(scriptEl, "src") && scriptEl.textContent?.trim()) {
+      state.inlineScripts.push({ source, code: scriptEl.textContent });
+    }
+  }
+}
+
+function collectMediaAncestors(
+  media: Element,
+  source: string,
+  state: DocumentContextCollector,
+  add: HazardAdder,
+): void {
+  let parent = media.parentNode;
+  while (parent?.nodeType === 1) {
+    const el = parent as Element;
+    const tag = (el.localName ?? "").toLowerCase();
+    if (tag === "body" || tag === "html") break;
+    const ancestorSig = elementSignature(el);
+    pushUniqueSignature(ancestorSig, state.imageAncestors, state.seenAncestors);
+    const parentStyle = attr(el, "style");
+    if (parentStyle.trim()) {
+      inspectInlineStyle(
+        parentStyle,
+        source,
+        `<${ancestorSig.tag} style>`,
+        false,
+        add,
+      );
+    }
+    parent = el.parentNode;
+  }
+}
+
+function collectDocumentMedia(
+  source: string,
+  doc: Document,
+  state: DocumentContextCollector,
+  add: HazardAdder,
+): void {
+  const mediaNodes = [
+    ...elements(doc, "img", NS.xhtml),
+    ...elements(doc, "svg"),
+  ];
+  for (const media of mediaNodes) {
+    const sig = elementSignature(media);
+    pushUniqueSignature(sig, state.imageElements, state.seenImages);
+    const inline = attr(media, "style");
+    if (inline.trim()) {
+      inspectInlineStyle(inline, source, `<${sig.tag} style>`, true, add);
+    }
+    collectMediaAncestors(media, source, state, add);
+  }
+}
+
 function collectDocumentContext(
   info: EpubInspection,
-  addForSource: (
-    source: string,
-  ) => (code: ImageLayoutHazardCode, message: string, line?: number) => void,
+  addForSource: (source: string) => HazardAdder,
 ) {
-  const imageElements: ElementSignature[] = [];
-  const imageAncestors: ElementSignature[] = [];
-  const seenImages = new Set<string>();
-  const seenAncestors = new Set<string>();
-  const inlineStyles: { source: string; css: string }[] = [];
-  const inlineScripts: { source: string; code: string }[] = [];
-
-  const pushUnique = (
-    sig: ElementSignature,
-    list: ElementSignature[],
-    seen: Set<string>,
-  ) => {
-    const key = `${sig.tag}#${sig.id}.${[...sig.classes].sort().join(".")}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      list.push(sig);
-    }
+  const state: DocumentContextCollector = {
+    imageElements: [],
+    imageAncestors: [],
+    seenImages: new Set<string>(),
+    seenAncestors: new Set<string>(),
+    inlineStyles: [],
+    inlineScripts: [],
   };
 
   for (const [source, doc] of info.documents) {
     const add = addForSource(source);
-    for (const styleEl of elements(doc, "style", NS.xhtml)) {
-      const css = styleEl.textContent ?? "";
-      if (css.trim()) inlineStyles.push({ source, css });
-    }
-    for (const scriptEl of elements(doc, "script", NS.xhtml)) {
-      if (!attr(scriptEl, "src") && scriptEl.textContent?.trim()) {
-        inlineScripts.push({ source, code: scriptEl.textContent });
-      }
-    }
-    const mediaNodes = [
-      ...elements(doc, "img", NS.xhtml),
-      ...elements(doc, "svg"),
-    ];
-    for (const media of mediaNodes) {
-      const sig = elementSignature(media);
-      pushUnique(sig, imageElements, seenImages);
-      const inline = attr(media, "style");
-      if (inline.trim())
-        inspectInlineStyle(inline, source, `<${sig.tag} style>`, true, add);
-      let parent = media.parentNode;
-      while (parent && parent.nodeType === 1) {
-        const el = parent as Element;
-        const tag = (el.localName ?? "").toLowerCase();
-        if (tag === "body" || tag === "html") break;
-        const ancestorSig = elementSignature(el);
-        pushUnique(ancestorSig, imageAncestors, seenAncestors);
-        const parentStyle = attr(el, "style");
-        if (parentStyle.trim())
-          inspectInlineStyle(
-            parentStyle,
-            source,
-            `<${ancestorSig.tag} style>`,
-            false,
-            add,
-          );
-        parent = el.parentNode;
-      }
-    }
+    collectInlineStylesAndScripts(source, doc, state);
+    collectDocumentMedia(source, doc, state, add);
   }
-  return { imageElements, imageAncestors, inlineStyles, inlineScripts };
+  return {
+    imageElements: state.imageElements,
+    imageAncestors: state.imageAncestors,
+    inlineStyles: state.inlineStyles,
+    inlineScripts: state.inlineScripts,
+  };
 }
 
 function inspectStylesheet(
@@ -293,35 +344,57 @@ function inspectStylesheet(
   });
 }
 
+const JS_QUOTE_CHARS = new Set(['"', "'", "`"]);
+
+function consumeQuotedChar(
+  code: string,
+  index: number,
+  quote: string,
+): { chunk: string; nextIndex: number; quote: string } {
+  const ch = code[index]!;
+  const next = code[index + 1];
+  if (ch === "\\" && next !== undefined) {
+    return { chunk: ch + next, nextIndex: index + 1, quote };
+  }
+  return { chunk: ch, nextIndex: index, quote: ch === quote ? "" : quote };
+}
+
+function skipLineComment(code: string, start: number): number {
+  let i = start;
+  while (i < code.length && code[i] !== "\n") i++;
+  return i;
+}
+
+function skipBlockComment(code: string, start: number): number {
+  let i = start + 2;
+  while (i < code.length && !(code[i] === "*" && code[i + 1] === "/")) i++;
+  return i + 1;
+}
+
 function stripJsComments(code: string): string {
   let out = "";
   let quote = "";
   for (let i = 0; i < code.length; i++) {
     const ch = code[i]!;
-    const next = code[i + 1];
     if (quote) {
-      out += ch;
-      if (ch === "\\" && next !== undefined) {
-        out += next;
-        i++;
-      } else if (ch === quote) {
-        quote = "";
-      }
+      const step = consumeQuotedChar(code, i, quote);
+      out += step.chunk;
+      i = step.nextIndex;
+      quote = step.quote;
       continue;
     }
+    const next = code[i + 1];
     if (ch === "/" && next === "/") {
-      while (i < code.length && code[i] !== "\n") i++;
+      i = skipLineComment(code, i);
       out += "\n";
       continue;
     }
     if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < code.length && !(code[i] === "*" && code[i + 1] === "/")) i++;
-      i++;
+      i = skipBlockComment(code, i);
       out += " ";
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === "`") quote = ch;
+    if (JS_QUOTE_CHARS.has(ch)) quote = ch;
     out += ch;
   }
   return out;
@@ -340,7 +413,7 @@ function hasPlatformImageMutation(
   const hasImageContainerClass = IMAGE_CONTAINER_CLASS_RE.test(code);
   const togglesRotationClass = [...rotationClasses].some((cls) =>
     new RegExp(
-      `classList\\s*\\.\\s*(?:add|remove|toggle)\\s*\\(\\s*['"]${escapeRegExp(cls)}['"]`,
+      String.raw`classList\s*\.\s*(?:add|remove|toggle)\s*\(\s*['"]${escapeRegExp(cls)}['"]`,
       "i",
     ).test(code),
   );

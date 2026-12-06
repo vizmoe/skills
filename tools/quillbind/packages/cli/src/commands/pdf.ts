@@ -67,12 +67,11 @@ function parsePreviewFormat(
   return raw;
 }
 
-function parseShardFormat(raw: string | undefined): "md" | "json" {
-  const fmt = raw ?? "md";
-  if (fmt !== "md" && fmt !== "json") {
+function parseShardFormat(raw: string = "md"): "md" | "json" {
+  if (raw !== "md" && raw !== "json") {
     fail("ARGUMENT_CONFLICT", "--format must be md or json");
   }
-  return fmt;
+  return raw;
 }
 
 function parseUpscale(raw: string | undefined): 1 | 2 | undefined {

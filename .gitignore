@@ -5,6 +5,9 @@
 node_modules/
 dist/
 coverage/
+coverage.xml
+.coverage
+.coverage.*
 test-results/
 playwright-report/
 ci-output/

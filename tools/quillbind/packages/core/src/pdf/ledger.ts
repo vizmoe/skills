@@ -17,11 +17,8 @@ import {
   type PdfSpecPage,
 } from "../pdf-model.js";
 import {
-  formatCompactPageRanges,
   hashFigureAssets,
   pdfLedgerFileSchema,
-  pdfLedgerPageEntrySchema,
-  pdfLedgerPageStateSchema,
   runSequential,
   sameFigureHashes,
   summarizePdfLedger,
@@ -29,7 +26,6 @@ import {
   writeLedgerAtomic,
   type PdfLedgerFile,
   type PdfLedgerPageEntry,
-  type PdfLedgerPageState,
   type PdfLedgerSummary,
 } from "./ledger-store.js";
 import { parsePdfPageSelection } from "./render-complexity.js";
@@ -37,16 +33,18 @@ import { compilePdfPageMarkdown } from "./shard-md-compile.js";
 import { assertNewOutput, computePageContentSha256 } from "./spec-verify.js";
 
 export {
-  formatCompactPageRanges,
   pdfLedgerFileSchema,
-  pdfLedgerPageEntrySchema,
-  pdfLedgerPageStateSchema,
   summarizePdfLedger,
   type PdfLedgerFile,
   type PdfLedgerPageEntry,
-  type PdfLedgerPageState,
   type PdfLedgerSummary,
 };
+export {
+  formatCompactPageRanges,
+  pdfLedgerPageEntrySchema,
+  pdfLedgerPageStateSchema,
+  type PdfLedgerPageState,
+} from "./ledger-store.js";
 
 async function buildInitialLedgerPageEntry(
   p: PdfSpecPage,

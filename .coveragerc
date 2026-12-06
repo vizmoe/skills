@@ -1,0 +1,13 @@
+[run]
+branch = True
+parallel = True
+include =
+    */scripts/*.py
+
+[paths]
+musagetes =
+    skills/musagetes/scripts
+    */musagetes/scripts
+scripts =
+    scripts
+    */scripts

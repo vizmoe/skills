@@ -374,28 +374,30 @@ function skipBlockComment(code: string, start: number): number {
 function stripJsComments(code: string): string {
   let out = "";
   let quote = "";
-  for (let i = 0; i < code.length; i++) {
+  let i = 0;
+  while (i < code.length) {
     const ch = code[i]!;
     if (quote) {
       const step = consumeQuotedChar(code, i, quote);
       out += step.chunk;
-      i = step.nextIndex;
+      i = step.nextIndex + 1;
       quote = step.quote;
       continue;
     }
     const next = code[i + 1];
     if (ch === "/" && next === "/") {
-      i = skipLineComment(code, i);
+      i = skipLineComment(code, i) + 1;
       out += "\n";
       continue;
     }
     if (ch === "/" && next === "*") {
-      i = skipBlockComment(code, i);
+      i = skipBlockComment(code, i) + 1;
       out += " ";
       continue;
     }
     if (JS_QUOTE_CHARS.has(ch)) quote = ch;
     out += ch;
+    i++;
   }
   return out;
 }

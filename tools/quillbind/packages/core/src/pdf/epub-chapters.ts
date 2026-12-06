@@ -19,12 +19,12 @@ import {
   type BookNoteRegistry,
   type ChapterBucket,
   type ChapterBucketItem,
-  type ChapterFootnote,
   type ChapterRenderContext,
 } from "./epub-chapters-helpers.js";
 import type { NavItem } from "./epub-render.js";
 
-export type { BookNoteRegistry, ChapterBucket, ChapterFootnote };
+export type { BookNoteRegistry, ChapterBucket };
+export type { ChapterFootnote } from "./epub-chapters-helpers.js";
 
 interface BucketBuilderState {
   buckets: ChapterBucket[];
@@ -294,8 +294,7 @@ function tryStitchParagraphIntoBucket(
     ? findTargetParagraphItem(bucket.items, block.stitchTarget)
     : findPrecedingParagraphItem(bucket.items);
   if (
-    !target ||
-    target.block.kind !== "paragraph" ||
+    target?.block.kind !== "paragraph" ||
     target.block.stitchWithNextPage === false
   ) {
     return false;

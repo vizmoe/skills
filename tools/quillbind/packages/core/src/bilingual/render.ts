@@ -27,14 +27,13 @@ import {
 } from "./partition.js";
 import {
   allocateResourcePath,
-  deriveBilingualUuid,
   syncNcxNavigation,
   updatePackageOpf,
 } from "./render-package.js";
 import { activePlanUnits } from "./shard-workflow.js";
 import { assertTranslationVerified } from "./shard-qa.js";
 
-export { deriveBilingualUuid };
+export { deriveBilingualUuid } from "./render-package.js";
 
 export function bilingualStylesheetCss(
   style: TranslationStyle = "paired",

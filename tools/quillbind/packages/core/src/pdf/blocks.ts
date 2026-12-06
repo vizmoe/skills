@@ -22,7 +22,7 @@ function belongsToRunBucket(
   run: PositionedRun,
 ): prev is PositionedRun[] {
   const first = prev?.[0];
-  if (!first || first.vertical !== run.vertical) return false;
+  if (first?.vertical !== run.vertical) return false;
   const prevCoord = run.vertical ? first.x : first.y;
   const runCoord = run.vertical ? run.x : run.y;
   return Math.abs(prevCoord - runCoord) <= Math.max(3, first.fontSize * 0.45);

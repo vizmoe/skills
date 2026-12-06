@@ -399,19 +399,15 @@ function applyStitchFlags(
     prev.stitchWithNextPage === undefined &&
     next.continueFromPrevPage === undefined;
   if (!explicitPair && !heuristicMatch) return;
-  if (prev.stitchWithNextPage === undefined) prev.stitchWithNextPage = true;
-  if (next.continueFromPrevPage === undefined) {
-    next.continueFromPrevPage = true;
-  }
+  prev.stitchWithNextPage ??= true;
+  next.continueFromPrevPage ??= true;
 }
 
 function stitchAdjacentFootnotes(cur: PdfSpecPage, next: PdfSpecPage): void {
   const lastFn = cur.footnotes.at(-1);
   const firstFn = next.footnotes[0];
   if (!lastFn || firstFn?.continueFromPrevPage !== true) return;
-  if (lastFn.stitchWithNextPage === undefined) {
-    lastFn.stitchWithNextPage = true;
-  }
+  lastFn.stitchWithNextPage ??= true;
 }
 
 export function stitchAdjacentPagePair(

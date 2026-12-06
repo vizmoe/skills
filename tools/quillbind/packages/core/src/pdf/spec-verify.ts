@@ -21,7 +21,6 @@ import {
   collectListNoteRefs,
   collectNoteRefsInRuns,
   collectTableNoteRefs,
-  computePageContentSha256,
   countRunningEdgeCandidates,
   extractSimpleInlineText,
   registerPageFootnotes,
@@ -31,7 +30,7 @@ import {
   verifySingleSpecPage,
 } from "./spec-verify-helpers.js";
 
-export { computePageContentSha256 };
+export { computePageContentSha256 } from "./spec-verify-helpers.js";
 
 export function extractBlockPlainText(block: PdfBlock): string {
   switch (block.kind) {

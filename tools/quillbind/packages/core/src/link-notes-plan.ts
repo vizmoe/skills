@@ -287,7 +287,7 @@ function findTargetEndIndex(
     (p, idx) =>
       idx >= startIdx && normSpace(p.textContent ?? "").includes(endNeedle),
   );
-  return foundEnd >= startIdx ? foundEnd : startIdx;
+  return Math.max(foundEnd, startIdx);
 }
 
 function resolvePlanTargetSpan(

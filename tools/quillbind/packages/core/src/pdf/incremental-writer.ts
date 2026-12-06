@@ -225,7 +225,7 @@ export function buildOutlineObjects(
     }
     return {
       first: ids[0],
-      last: ids[ids.length - 1],
+      last: ids.at(-1)!,
       count: visibleCount,
     };
   };
@@ -259,11 +259,11 @@ function buildUpdatedIdArray(
 function groupContiguousSubsections(
   nums: number[],
 ): { start: number; items: number[] }[] {
-  const sorted = [...nums].sort((a, b) => a - b);
+  const sorted = nums.toSorted((a, b) => a - b);
   const groups: { start: number; items: number[] }[] = [];
   for (const n of sorted) {
-    const prev = groups[groups.length - 1];
-    if (prev && prev.items[prev.items.length - 1] + 1 === n) {
+    const prev = groups.at(-1);
+    if (prev?.items.at(-1) === n - 1) {
       prev.items.push(n);
     } else {
       groups.push({ start: n, items: [n] });
@@ -272,103 +272,98 @@ function groupContiguousSubsections(
   return groups;
 }
 
-export function appendIncrementalPdfUpdate(args: {
-  sourceBytes: Buffer;
-  sourceSha256: string;
-  parser: PdfDocumentParser;
-  updatedObjects: Map<number, { gen: number; body: Buffer }>;
-  nextObjNum: number;
-}): { bytes: Buffer; xrefFormat: "classic" | "xref-stream" } {
-  const { sourceBytes, sourceSha256, parser, updatedObjects } = args;
-  const nextObjNum = args.nextObjNum;
-  const needsNewline =
-    sourceBytes.length > 0 &&
-    sourceBytes[sourceBytes.length - 1] !== 0x0a &&
-    sourceBytes[sourceBytes.length - 1] !== 0x0d;
+interface CommonTrailerMeta {
+  rootVal: PdfVal | undefined;
+  infoVal: PdfVal | undefined;
+  updatedId: PdfVal | undefined;
+  startXrefOffset: number;
+}
 
-  const chunks: Buffer[] = [sourceBytes];
-  if (needsNewline) chunks.push(Buffer.from("\n", "latin1"));
-  let offset = sourceBytes.length + (needsNewline ? 1 : 0);
+function appendCommonTrailerParts(
+  parts: string[],
+  meta: CommonTrailerMeta,
+): void {
+  if (meta.rootVal) parts.push(`/Root ${serializePdfVal(meta.rootVal)}`);
+  if (meta.infoVal) parts.push(`/Info ${serializePdfVal(meta.infoVal)}`);
+  if (meta.updatedId) parts.push(`/ID ${serializePdfVal(meta.updatedId)}`);
+  if (meta.startXrefOffset > 0) parts.push(`/Prev ${meta.startXrefOffset}`);
+}
 
-  const offsets = new Map<number, { offset: number; gen: number }>();
-  const sortedNums = [...updatedObjects.keys()].sort((a, b) => a - b);
-  for (const num of sortedNums) {
-    const entry = updatedObjects.get(num)!;
-    offsets.set(num, { offset, gen: entry.gen });
-    const wrapped = Buffer.concat([
-      Buffer.from(`${num} ${entry.gen} obj\n`, "latin1"),
-      entry.body,
-      Buffer.from("\nendobj\n", "latin1"),
-    ]);
-    chunks.push(wrapped);
-    offset += wrapped.length;
+function appendXrefStreamSection(args: {
+  chunks: Buffer[];
+  offsets: Map<number, { offset: number; gen: number }>;
+  xrefObjNum: number;
+  xrefOffset: number;
+  origSize: number;
+  trailerMeta: CommonTrailerMeta;
+}): { bytes: Buffer; xrefFormat: "xref-stream" } {
+  const { chunks, offsets, xrefObjNum, xrefOffset, origSize, trailerMeta } =
+    args;
+  offsets.set(xrefObjNum, { offset: xrefOffset, gen: 0 });
+  const newSize = Math.max(origSize, xrefObjNum + 1);
+  const subsections = groupContiguousSubsections([...offsets.keys()]);
+
+  const indexVals: number[] = [];
+  const rowBufs: Buffer[] = [];
+  for (const sub of subsections) {
+    indexVals.push(sub.start, sub.items.length);
+    for (const objNum of sub.items) {
+      const meta = offsets.get(objNum)!;
+      const row = Buffer.alloc(7);
+      row[0] = 1;
+      row.writeUInt32BE(meta.offset, 1);
+      row.writeUInt16BE(meta.gen, 5);
+      rowBufs.push(row);
+    }
   }
 
-  const rootVal = dictGet(parser.trailer, "Root");
-  const infoVal = dictGet(parser.trailer, "Info");
-  const updatedId = buildUpdatedIdArray(
-    parser,
-    sourceSha256,
-    `${sortedNums.join(",")}:${offset}`,
+  const compressed = zlib.deflateSync(Buffer.concat(rowBufs));
+  const dictParts: string[] = [
+    "/Type /XRef",
+    `/Size ${newSize}`,
+    `/Index [${indexVals.join(" ")}]`,
+    "/W [1 4 2]",
+  ];
+  appendCommonTrailerParts(dictParts, trailerMeta);
+  dictParts.push("/Filter /FlateDecode", `/Length ${compressed.length}`);
+
+  chunks.push(
+    Buffer.from(
+      `${xrefObjNum} 0 obj\n<< ${dictParts.join(" ")} >>\nstream\n`,
+      "latin1",
+    ),
+    compressed,
+    Buffer.from(
+      `\nendstream\nendobj\nstartxref\n${xrefOffset}\n%%EOF\n`,
+      "latin1",
+    ),
   );
-  const origSize =
-    asNum(dictGet(parser.trailer, "Size")) ?? parser.maxObjNum + 1;
+  return { bytes: Buffer.concat(chunks), xrefFormat: "xref-stream" };
+}
 
-  if (parser.usesXrefStream) {
-    const xrefObjNum = nextObjNum;
-    const xrefOffset = offset;
-    offsets.set(xrefObjNum, { offset: xrefOffset, gen: 0 });
-    const newSize = Math.max(origSize, xrefObjNum + 1);
-    const subsections = groupContiguousSubsections([...offsets.keys()]);
-
-    const indexVals: number[] = [];
-    const rowBufs: Buffer[] = [];
-    for (const sub of subsections) {
-      indexVals.push(sub.start, sub.items.length);
-      for (const objNum of sub.items) {
-        const meta = offsets.get(objNum)!;
-        const row = Buffer.alloc(7);
-        row[0] = 1;
-        row.writeUInt32BE(meta.offset, 1);
-        row.writeUInt16BE(meta.gen, 5);
-        rowBufs.push(row);
-      }
-    }
-
-    const compressed = zlib.deflateSync(Buffer.concat(rowBufs));
-    const dictParts: string[] = [
-      "/Type /XRef",
-      `/Size ${newSize}`,
-      `/Index [${indexVals.join(" ")}]`,
-      "/W [1 4 2]",
-    ];
-    if (rootVal) dictParts.push(`/Root ${serializePdfVal(rootVal)}`);
-    if (infoVal) dictParts.push(`/Info ${serializePdfVal(infoVal)}`);
-    if (updatedId) dictParts.push(`/ID ${serializePdfVal(updatedId)}`);
-    if (parser.startXrefOffset > 0) {
-      dictParts.push(`/Prev ${parser.startXrefOffset}`);
-    }
-    dictParts.push("/Filter /FlateDecode", `/Length ${compressed.length}`);
-
-    chunks.push(
-      Buffer.from(
-        `${xrefObjNum} 0 obj\n<< ${dictParts.join(" ")} >>\nstream\n`,
-        "latin1",
-      ),
-      compressed,
-      Buffer.from(
-        `\nendstream\nendobj\nstartxref\n${xrefOffset}\n%%EOF\n`,
-        "latin1",
-      ),
-    );
-    return { bytes: Buffer.concat(chunks), xrefFormat: "xref-stream" };
-  }
-
-  const xrefOffset = offset;
+function appendClassicXrefSection(args: {
+  chunks: Buffer[];
+  offsets: Map<number, { offset: number; gen: number }>;
+  sortedNums: number[];
+  xrefOffset: number;
+  origSize: number;
+  nextObjNum: number;
+  trailerMeta: CommonTrailerMeta;
+}): { bytes: Buffer; xrefFormat: "classic" } {
+  const {
+    chunks,
+    offsets,
+    sortedNums,
+    xrefOffset,
+    origSize,
+    nextObjNum,
+    trailerMeta,
+  } = args;
+  const lastObjNum = sortedNums.at(-1);
   const newSize = Math.max(
     origSize,
     nextObjNum,
-    ...(sortedNums.length ? [sortedNums[sortedNums.length - 1] + 1] : [0]),
+    lastObjNum !== undefined ? lastObjNum + 1 : 0,
   );
   const subsections = groupContiguousSubsections(sortedNums);
   const xrefLines: string[] = ["xref\n"];
@@ -383,12 +378,7 @@ export function appendIncrementalPdfUpdate(args: {
   }
 
   const trailerParts: string[] = [`/Size ${newSize}`];
-  if (rootVal) trailerParts.push(`/Root ${serializePdfVal(rootVal)}`);
-  if (infoVal) trailerParts.push(`/Info ${serializePdfVal(infoVal)}`);
-  if (updatedId) trailerParts.push(`/ID ${serializePdfVal(updatedId)}`);
-  if (parser.startXrefOffset > 0) {
-    trailerParts.push(`/Prev ${parser.startXrefOffset}`);
-  }
+  appendCommonTrailerParts(trailerParts, trailerMeta);
 
   chunks.push(
     Buffer.from(xrefLines.join(""), "latin1"),
@@ -398,4 +388,70 @@ export function appendIncrementalPdfUpdate(args: {
     ),
   );
   return { bytes: Buffer.concat(chunks), xrefFormat: "classic" };
+}
+
+export function appendIncrementalPdfUpdate(args: {
+  sourceBytes: Buffer;
+  sourceSha256: string;
+  parser: PdfDocumentParser;
+  updatedObjects: Map<number, { gen: number; body: Buffer }>;
+  nextObjNum: number;
+}): { bytes: Buffer; xrefFormat: "classic" | "xref-stream" } {
+  const { sourceBytes, sourceSha256, parser, updatedObjects, nextObjNum } =
+    args;
+  const lastByte = sourceBytes.at(-1);
+  const needsNewline =
+    lastByte !== undefined && lastByte !== 0x0a && lastByte !== 0x0d;
+
+  const chunks: Buffer[] = [sourceBytes];
+  if (needsNewline) chunks.push(Buffer.from("\n", "latin1"));
+  let offset = sourceBytes.length + (needsNewline ? 1 : 0);
+
+  const offsets = new Map<number, { offset: number; gen: number }>();
+  const sortedNums = [...updatedObjects.keys()].toSorted((a, b) => a - b);
+  for (const num of sortedNums) {
+    const entry = updatedObjects.get(num)!;
+    offsets.set(num, { offset, gen: entry.gen });
+    const wrapped = Buffer.concat([
+      Buffer.from(`${num} ${entry.gen} obj\n`, "latin1"),
+      entry.body,
+      Buffer.from("\nendobj\n", "latin1"),
+    ]);
+    chunks.push(wrapped);
+    offset += wrapped.length;
+  }
+
+  const trailerMeta: CommonTrailerMeta = {
+    rootVal: dictGet(parser.trailer, "Root"),
+    infoVal: dictGet(parser.trailer, "Info"),
+    updatedId: buildUpdatedIdArray(
+      parser,
+      sourceSha256,
+      `${sortedNums.join(",")}:${offset}`,
+    ),
+    startXrefOffset: parser.startXrefOffset,
+  };
+  const origSize =
+    asNum(dictGet(parser.trailer, "Size")) ?? parser.maxObjNum + 1;
+
+  if (parser.usesXrefStream) {
+    return appendXrefStreamSection({
+      chunks,
+      offsets,
+      xrefObjNum: nextObjNum,
+      xrefOffset: offset,
+      origSize,
+      trailerMeta,
+    });
+  }
+
+  return appendClassicXrefSection({
+    chunks,
+    offsets,
+    sortedNums,
+    xrefOffset: offset,
+    origSize,
+    nextObjNum,
+    trailerMeta,
+  });
 }

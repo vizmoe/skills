@@ -1,5 +1,5 @@
 import zlib from "node:zlib";
-import type { PdfVal } from "./tokenizer.js";
+import type { PdfDict, PdfStr, PdfVal } from "./tokenizer.js";
 
 function sfntChecksum(buf: Buffer): number {
   let sum = 0;
@@ -169,7 +169,7 @@ function escapePdfName(name: string): string {
     if (b <= 0x20 || b >= 0x7f || isDelimiter) {
       out += `#${b.toString(16).toUpperCase().padStart(2, "0")}`;
     } else {
-      out += String.fromCharCode(b);
+      out += String.fromCodePoint(b);
     }
   }
   return out;
@@ -181,33 +181,44 @@ export function formatPdfNumber(n: number): string {
   return Number(n.toFixed(4)).toString();
 }
 
+function serializePdfString(val: PdfStr): string {
+  const needsHex = val.hex || val.raw.some((b) => b < 0x20 || b > 0x7e);
+  if (needsHex) {
+    return `<${val.raw.toString("hex").toUpperCase()}>`;
+  }
+  let lit = "(";
+  for (const b of val.raw) {
+    if (b === 0x5c || b === 0x28 || b === 0x29) lit += "\\";
+    lit += String.fromCodePoint(b);
+  }
+  return `${lit})`;
+}
+
+function serializePdfDict(val: PdfDict): string {
+  const parts: string[] = [];
+  for (const [k, v] of val.entries) {
+    parts.push(`${escapePdfName(k)} ${serializePdfVal(v)}`);
+  }
+  return `<< ${parts.join(" ")} >>`;
+}
+
 export function serializePdfVal(val: PdfVal): string {
   if (val === null) return "null";
-  if (typeof val === "boolean") return val ? "true" : "false";
+  if (typeof val === "boolean") return String(val);
   if (typeof val === "number") return formatPdfNumber(val);
   if (Array.isArray(val)) return `[${val.map(serializePdfVal).join(" ")}]`;
-  if (val.kind === "name") return escapePdfName(val.value);
-  if (val.kind === "ref") return `${val.num} ${val.gen} R`;
-  if (val.kind === "str") {
-    const needsHex = val.hex || val.raw.some((b) => b < 0x20 || b > 0x7e);
-    if (needsHex) {
-      return `<${val.raw.toString("hex").toUpperCase()}>`;
-    }
-    let lit = "(";
-    for (const b of val.raw) {
-      if (b === 0x5c || b === 0x28 || b === 0x29) lit += "\\";
-      lit += String.fromCharCode(b);
-    }
-    return `${lit})`;
+  switch (val.kind) {
+    case "name":
+      return escapePdfName(val.value);
+    case "ref":
+      return `${val.num} ${val.gen} R`;
+    case "str":
+      return serializePdfString(val);
+    case "dict":
+      return serializePdfDict(val);
+    case "stream":
+      return serializePdfDict(val.dict);
   }
-  if (val.kind === "dict") {
-    const parts: string[] = [];
-    for (const [k, v] of val.entries) {
-      parts.push(`${escapePdfName(k)} ${serializePdfVal(v)}`);
-    }
-    return `<< ${parts.join(" ")} >>`;
-  }
-  return serializePdfVal(val.dict);
 }
 
 export function buildFlateStreamObject(
@@ -230,12 +241,8 @@ export function buildFlateStreamObject(
 }
 
 export function encodeUtf16BeHex(text: string): string {
-  const bytes: number[] = [0xfe, 0xff];
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    bytes.push((code >>> 8) & 0xff, code & 0xff);
-  }
-  return `<${Buffer.from(bytes).toString("hex").toUpperCase()}>`;
+  const u16be = Buffer.from(text, "utf16le").swap16();
+  return `<FEFF${u16be.toString("hex").toUpperCase()}>`;
 }
 
 export function buildToUnicodeCMap(charToCid: Map<string, number>): Buffer {

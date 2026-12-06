@@ -58,8 +58,8 @@ function extractReadableTextFromXhtml(xhtml: string): string {
     const local = el.localName ?? el.nodeName;
     if (local === "style" || local === "script") return;
     if (attr(el, "epub:type").split(/\s+/u).includes("pagebreak")) return;
-    for (let i = 0; i < el.childNodes.length; i++) {
-      walk(el.childNodes[i]!);
+    for (const child of el.childNodes) {
+      walk(child);
     }
   };
   walk(body);
@@ -175,34 +175,40 @@ export interface PdfChapterCheckReport {
   };
 }
 
-/**
- * Compile one chapter (or page range) through production buildChapterBuckets +
- * renderChapterBucket + createMathCompiler to catch layout, stitch, wide-table,
- * MathML, footnote, and optional Chromium narrow-screen pagination bugs early.
- */
-export async function checkPdfChapter(
+type CheckImageRecord = {
+  id: string;
+  href: string;
+  mediaType: string;
+  bytes?: Buffer;
+};
+
+type RenderedCheckedBucket = {
+  bucket: ChapterBucket;
+  chapterXhtml: string;
+  hasMath: boolean;
+  navItem: NavItem;
+};
+
+async function loadChapterCheckSpec(
   specInput: string | PdfSpec,
-  options: {
-    chapter?: number;
-    pages?: string;
-    qa?: boolean;
-    theme?: BookTheme;
-    reports?: string;
-    signal?: AbortSignal;
-  } = {},
-): Promise<PdfChapterCheckReport> {
-  checkAbort(options.signal);
-  let spec: PdfSpec;
-  let specBaseDir: string;
+): Promise<{ spec: PdfSpec; specBaseDir: string }> {
   if (typeof specInput === "string") {
     const resolved = path.resolve(specInput);
-    specBaseDir = path.dirname(resolved);
-    spec = pdfSpecSchema.parse(await readJson<unknown>(resolved));
-  } else {
-    specBaseDir = path.dirname(path.resolve(specInput.source.path));
-    spec = pdfSpecSchema.parse(specInput);
+    return {
+      specBaseDir: path.dirname(resolved),
+      spec: pdfSpecSchema.parse(await readJson<unknown>(resolved)),
+    };
   }
+  return {
+    specBaseDir: path.dirname(path.resolve(specInput.source.path)),
+    spec: pdfSpecSchema.parse(specInput),
+  };
+}
 
+function selectBucketsForCheck(
+  spec: PdfSpec,
+  options: { chapter?: number; pages?: string },
+) {
   const maxPage = Math.max(
     spec.source.pageCount,
     ...spec.pages.map((p) => p.page),
@@ -238,6 +244,368 @@ export async function checkPdfChapter(
     }
     selectedBuckets = [buckets[idx]!];
   }
+  return {
+    filteredPages,
+    effectiveSpec,
+    selectedBuckets,
+    bucketWarnings,
+    fullBookNotes,
+  };
+}
+
+async function registerChapterCheckImage(
+  srcPath: string,
+  specBaseDir: string,
+  imageMap: Map<string, CheckImageRecord>,
+  diagnostics: PdfDiagnostic[],
+): Promise<{ id: string; href: string; mediaType: string }> {
+  const resolved = path.resolve(specBaseDir, srcPath);
+  const existing = imageMap.get(resolved);
+  if (existing) return existing;
+  const idx = imageMap.size + 1;
+  const id = `img-${String(idx).padStart(3, "0")}`;
+  if (!(await exists(resolved))) {
+    diagnostics.push({
+      code: "PDF_FIGURE_ASSET_MISSING",
+      severity: "error",
+      message: `Referenced figure asset does not exist: ${srcPath}`,
+    });
+    const placeholder = {
+      id,
+      href: `EPUB/images/${id}.png`,
+      mediaType: "image/png",
+    };
+    imageMap.set(resolved, placeholder);
+    return placeholder;
+  }
+  const bytes = await readSourceFile(resolved);
+  let ext = path.extname(resolved).toLowerCase();
+  if (!ext) {
+    const meta = await sharp(bytes).metadata();
+    ext = meta.format === "jpeg" ? ".jpg" : `.${meta.format ?? "png"}`;
+  }
+  const mediaType = mediaTypeForExt(ext);
+  if (mediaType !== "image/svg+xml") {
+    const meta = await sharp(bytes).metadata();
+    if (!meta.width || !meta.height) {
+      diagnostics.push({
+        code: "IMAGE_INVALID",
+        severity: "error",
+        message: `Corrupt image asset: ${resolved}`,
+      });
+    }
+  }
+  const relHref = `images/${id}${ext === ".jpeg" ? ".jpg" : ext}`;
+  const rec: CheckImageRecord = {
+    id,
+    href: `EPUB/${relHref}`,
+    mediaType,
+    bytes,
+  };
+  imageMap.set(resolved, rec);
+  return rec;
+}
+
+function inspectBucketTables(
+  bucket: ChapterBucket,
+  diagnostics: PdfDiagnostic[],
+): { tableCount: number; pageCount: number } {
+  let tableCount = 0;
+  const pageSet = new Set<number>();
+  for (const item of bucket.items) {
+    pageSet.add(item.page);
+    if (item.kind !== "block" || item.block.kind !== "table") continue;
+    tableCount++;
+    diagnostics.push(...validateTableGrid(item.block, { page: item.page }));
+    const { maxCols, maxRowChars } = effectiveTableColumns(item.block);
+    if (maxCols >= 8 || (maxCols >= 6 && maxRowChars >= 120)) {
+      diagnostics.push({
+        code: "PDF_WIDE_TABLE_OVERFLOW_RISK",
+        severity: "warning",
+        page: item.page,
+        message: `Chapter "${bucket.id}" table "${item.block.caption || "Table"}" has ${maxCols} columns (~${maxRowChars} chars/row), risking overflow on narrow 320px-390px screens`,
+      });
+    }
+  }
+  return { tableCount, pageCount: Math.max(1, pageSet.size) };
+}
+
+interface ChapterCompileContext {
+  lang: string;
+  notesLabel: string;
+  chapterStyles: string[];
+  compileMath: ReturnType<typeof createMathCompiler>;
+  registerImage: (
+    srcPath: string,
+  ) => Promise<{ id: string; href: string; mediaType: string }>;
+  figureProvenance: NonNullable<
+    Extract<PdfBlock, { kind: "figure" }>["provenance"]
+  >[];
+  pageListItems: NavItem[];
+  bookNotes: ReturnType<typeof buildBookNoteRegistry>;
+  diagnostics: PdfDiagnostic[];
+  chaptersChecked: PdfChapterCheckSummary[];
+  renderedBuckets: RenderedCheckedBucket[];
+}
+
+async function compileSingleCheckedBucket(
+  bucket: ChapterBucket,
+  ctx: ChapterCompileContext,
+): Promise<void> {
+  const { tableCount, pageCount } = inspectBucketTables(
+    bucket,
+    ctx.diagnostics,
+  );
+  try {
+    const rendered = await renderChapterBucket({
+      bucket,
+      lang: ctx.lang,
+      notesLabel: ctx.notesLabel,
+      chapterStyles: ctx.chapterStyles,
+      compileMath: ctx.compileMath,
+      registerImage: ctx.registerImage,
+      figureProvenance: ctx.figureProvenance,
+      pageListItems: ctx.pageListItems,
+      bookNotes: ctx.bookNotes,
+    });
+    ctx.diagnostics.push(
+      ...checkChapterRenderedLinks(rendered.chapterXhtml, bucket),
+    );
+    const readableText = extractReadableTextFromXhtml(rendered.chapterXhtml);
+    ctx.chaptersChecked.push({
+      id: bucket.id,
+      title: bucket.title,
+      startPage: bucket.startPage,
+      pageCount,
+      hasMath: rendered.hasMath,
+      tableCount,
+      footnoteCount: bucket.footnotes.length,
+      xhtmlBytes: Buffer.byteLength(rendered.chapterXhtml, "utf8"),
+      readableTextSha256: sha256(readableText),
+    });
+    ctx.renderedBuckets.push({ bucket, ...rendered });
+  } catch (err) {
+    const e = err as Error & { code?: string };
+    ctx.diagnostics.push({
+      code: e.code ?? "PDF_CHAPTER_COMPILE_ERROR",
+      severity: "error",
+      page: bucket.startPage,
+      message: e.message,
+    });
+  }
+}
+
+async function buildChapterCheckEpubBytes(args: {
+  theme: BookTheme;
+  lang: string;
+  labels: ReturnType<typeof epubLabelsForLanguage>["labels"];
+  effectiveSpec: PdfSpec;
+  imageMap: Map<string, CheckImageRecord>;
+  renderedBuckets: RenderedCheckedBucket[];
+  pageListItems: NavItem[];
+}): Promise<Buffer> {
+  const {
+    theme,
+    lang,
+    labels,
+    effectiveSpec,
+    imageMap,
+    renderedBuckets,
+    pageListItems,
+  } = args;
+  const entries = new Map<string, Uint8Array>();
+  const set = (p: string, v: string | Uint8Array) =>
+    entries.set(p, typeof v === "string" ? Buffer.from(v) : v);
+  const presetStyles = await loadPresetStyles(theme);
+  for (const style of presetStyles) set(style.href, style.bytes);
+  set("EPUB/styles/pdf-layout.css", PDF_LAYOUT_CSS);
+
+  const manifestItems: EpubManifestItem[] = [
+    {
+      id: "nav",
+      href: "nav.xhtml",
+      mediaType: "application/xhtml+xml",
+      properties: ["nav"],
+    },
+    ...presetStyles.map((style) => ({
+      id: style.id,
+      href: `styles/${style.file}`,
+      mediaType: style.mediaType,
+    })),
+    {
+      id: "style-pdf-layout",
+      href: "styles/pdf-layout.css",
+      mediaType: "text/css",
+    },
+    {
+      id: "toc-page",
+      href: "toc.xhtml",
+      mediaType: "application/xhtml+xml",
+    },
+  ];
+  for (const img of imageMap.values()) {
+    if (!img.bytes) continue;
+    set(img.href, img.bytes);
+    manifestItems.push({
+      id: img.id,
+      href: relative("EPUB/package.opf", img.href),
+      mediaType: img.mediaType,
+    });
+  }
+  const spineIds: string[] = ["toc-page"];
+  const chapterNavItems: NavItem[] = [];
+  for (const rb of renderedBuckets) {
+    set(rb.bucket.href, rb.chapterXhtml);
+    manifestItems.push({
+      id: rb.bucket.id,
+      href: relative("EPUB/package.opf", rb.bucket.href),
+      mediaType: "application/xhtml+xml",
+      ...(rb.hasMath ? { properties: ["mathml"] } : {}),
+    });
+    spineIds.push(rb.bucket.id);
+    chapterNavItems.push(rb.navItem);
+  }
+  renderTocAndNavDocuments({
+    lang,
+    labels,
+    frontStyles: ["styles/base.css", "styles/frontmatter.css"],
+    hasCover: false,
+    includeTitlepage: false,
+    firstChapterHref: renderedBuckets[0]!.bucket.href,
+    chapterNavItems,
+    pageListItems,
+    set,
+  });
+  writePackageOpfAndContainer({
+    spec: effectiveSpec,
+    lang,
+    hasVisual: imageMap.size > 0,
+    hasPageList: pageListItems.length > 0,
+    manifestItems,
+    spineIds,
+    set,
+  });
+  return pack(entries, 946684800);
+}
+
+async function runInspectedChapterQa(args: {
+  epubBytes: Buffer;
+  qaDir: string;
+  signal?: AbortSignal;
+  diagnostics: PdfDiagnostic[];
+}): Promise<NonNullable<PdfChapterCheckReport["qa"]>> {
+  const { epubBytes, qaDir, signal, diagnostics } = args;
+  const qaReport = await runInspectedQa(
+    path.join(qaDir, "chapter-check.epub"),
+    inspectBytes(epubBytes, true),
+    {
+      coverage: "stratified",
+      screenshots: "failures-only",
+      preserveSourceStyles: true,
+      reports: qaDir,
+      signal,
+    },
+  );
+  const issues = qaReport.diagnostics
+    .filter((d) => d.severity === "error")
+    .map((d) => ({
+      resource: d.source ?? "chapter",
+      code: d.code,
+      message: d.message,
+    }));
+  for (const issue of issues) {
+    diagnostics.push({
+      code: "PDF_CHAPTER_QA_FINDING",
+      severity: "error",
+      message: `${issue.resource} [${issue.code}]: ${issue.message}`,
+    });
+  }
+  return {
+    status: qaReport.status,
+    browser:
+      typeof qaReport.environment.browser === "string"
+        ? qaReport.environment.browser
+        : undefined,
+    cases: qaReport.cases.length,
+    issues,
+  };
+}
+
+async function runChapterCheckQa(args: {
+  theme: BookTheme;
+  lang: string;
+  labels: ReturnType<typeof epubLabelsForLanguage>["labels"];
+  effectiveSpec: PdfSpec;
+  imageMap: Map<string, CheckImageRecord>;
+  renderedBuckets: RenderedCheckedBucket[];
+  pageListItems: NavItem[];
+  reports?: string;
+  signal?: AbortSignal;
+  diagnostics: PdfDiagnostic[];
+}): Promise<PdfChapterCheckReport["qa"]> {
+  const epubBytes = await buildChapterCheckEpubBytes(args);
+  const internal = validateInternal(epubBytes);
+  if (internal.status !== "pass") {
+    for (const diag of internal.diagnostics) {
+      args.diagnostics.push({
+        code: diag.code,
+        severity: "error",
+        message: diag.message,
+      });
+    }
+    return undefined;
+  }
+  const ownedTmp = !args.reports;
+  const qaDir = args.reports
+    ? path.resolve(args.reports)
+    : await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-chapter-qa-"));
+  try {
+    return await runInspectedChapterQa({
+      epubBytes,
+      qaDir,
+      signal: args.signal,
+      diagnostics: args.diagnostics,
+    });
+  } catch (err) {
+    if ((err as { code?: string }).code === "ENVIRONMENT_ERROR") {
+      return {
+        status: "not-run",
+        cases: 0,
+        issues: [],
+        reason: (err as Error).message,
+      };
+    }
+    throw err;
+  } finally {
+    if (ownedTmp) await fs.rm(qaDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Compile one chapter (or page range) through production buildChapterBuckets +
+ * renderChapterBucket + createMathCompiler to catch layout, stitch, wide-table,
+ * MathML, footnote, and optional Chromium narrow-screen pagination bugs early.
+ */
+export async function checkPdfChapter(
+  specInput: string | PdfSpec,
+  options: {
+    chapter?: number;
+    pages?: string;
+    qa?: boolean;
+    theme?: BookTheme;
+    reports?: string;
+    signal?: AbortSignal;
+  } = {},
+): Promise<PdfChapterCheckReport> {
+  checkAbort(options.signal);
+  const { spec, specBaseDir } = await loadChapterCheckSpec(specInput);
+  const {
+    filteredPages,
+    effectiveSpec,
+    selectedBuckets,
+    bucketWarnings,
+    fullBookNotes,
+  } = selectBucketsForCheck(spec, options);
 
   const diagnostics: PdfDiagnostic[] = [
     ...bucketWarnings,
@@ -249,272 +617,53 @@ export async function checkPdfChapter(
     : "zh-Hans";
   const { labels } = epubLabelsForLanguage(lang);
   const theme: BookTheme = options.theme ?? spec.theme ?? "literature";
-  const chapterStyles = [
-    "../styles/base.css",
-    "../styles/theme.css",
-    "../styles/pdf-layout.css",
-  ];
-  const compileMath = createMathCompiler();
-
-  const imageMap = new Map<
-    string,
-    { id: string; href: string; mediaType: string; bytes?: Buffer }
-  >();
-  const registerImage = async (
-    srcPath: string,
-  ): Promise<{ id: string; href: string; mediaType: string }> => {
-    const resolved = path.resolve(specBaseDir, srcPath);
-    const existing = imageMap.get(resolved);
-    if (existing) return existing;
-    const idx = imageMap.size + 1;
-    const id = `img-${String(idx).padStart(3, "0")}`;
-    if (!(await exists(resolved))) {
-      diagnostics.push({
-        code: "PDF_FIGURE_ASSET_MISSING",
-        severity: "error",
-        message: `Referenced figure asset does not exist: ${srcPath}`,
-      });
-      const placeholder = {
-        id,
-        href: `EPUB/images/${id}.png`,
-        mediaType: "image/png",
-      };
-      imageMap.set(resolved, placeholder);
-      return placeholder;
-    }
-    const bytes = await readSourceFile(resolved);
-    let ext = path.extname(resolved).toLowerCase();
-    if (!ext) {
-      const meta = await sharp(bytes).metadata();
-      ext = meta.format === "jpeg" ? ".jpg" : `.${meta.format ?? "png"}`;
-    }
-    const mediaType = mediaTypeForExt(ext);
-    if (mediaType !== "image/svg+xml") {
-      const meta = await sharp(bytes).metadata();
-      if (!meta.width || !meta.height) {
-        diagnostics.push({
-          code: "IMAGE_INVALID",
-          severity: "error",
-          message: `Corrupt image asset: ${resolved}`,
-        });
-      }
-    }
-    const relHref = `images/${id}${ext === ".jpeg" ? ".jpg" : ext}`;
-    const rec = { id, href: `EPUB/${relHref}`, mediaType, bytes };
-    imageMap.set(resolved, rec);
-    return rec;
-  };
-
+  const imageMap = new Map<string, CheckImageRecord>();
   const chaptersChecked: PdfChapterCheckSummary[] = [];
-  const renderedBuckets: {
-    bucket: ChapterBucket;
-    chapterXhtml: string;
-    hasMath: boolean;
-    navItem: NavItem;
-  }[] = [];
+  const renderedBuckets: RenderedCheckedBucket[] = [];
   const pageListItems: NavItem[] = [];
   const figureProvenance: NonNullable<
     Extract<PdfBlock, { kind: "figure" }>["provenance"]
   >[] = [];
 
-  for (const bucket of selectedBuckets) {
-    let tableCount = 0;
-    const pageSet = new Set<number>();
-    for (const item of bucket.items) {
-      pageSet.add(item.page);
-      if (item.kind === "block" && item.block.kind === "table") {
-        tableCount++;
-        diagnostics.push(...validateTableGrid(item.block, { page: item.page }));
-        const { maxCols, maxRowChars } = effectiveTableColumns(item.block);
-        if (maxCols >= 8 || (maxCols >= 6 && maxRowChars >= 120)) {
-          diagnostics.push({
-            code: "PDF_WIDE_TABLE_OVERFLOW_RISK",
-            severity: "warning",
-            page: item.page,
-            message: `Chapter "${bucket.id}" table "${item.block.caption || "Table"}" has ${maxCols} columns (~${maxRowChars} chars/row), risking overflow on narrow 320px-390px screens`,
-          });
-        }
-      }
-    }
+  const compileCtx: ChapterCompileContext = {
+    lang,
+    notesLabel: labels.notes,
+    chapterStyles: [
+      "../styles/base.css",
+      "../styles/theme.css",
+      "../styles/pdf-layout.css",
+    ],
+    compileMath: createMathCompiler(),
+    registerImage: (srcPath) =>
+      registerChapterCheckImage(srcPath, specBaseDir, imageMap, diagnostics),
+    figureProvenance,
+    pageListItems,
+    bookNotes: fullBookNotes,
+    diagnostics,
+    chaptersChecked,
+    renderedBuckets,
+  };
 
-    try {
-      const rendered = await renderChapterBucket({
-        bucket,
-        lang,
-        notesLabel: labels.notes,
-        chapterStyles,
-        compileMath,
-        registerImage,
-        figureProvenance,
-        pageListItems,
-        bookNotes: fullBookNotes,
-      });
-      diagnostics.push(
-        ...checkChapterRenderedLinks(rendered.chapterXhtml, bucket),
-      );
-      const readableText = extractReadableTextFromXhtml(rendered.chapterXhtml);
-      chaptersChecked.push({
-        id: bucket.id,
-        title: bucket.title,
-        startPage: bucket.startPage,
-        pageCount: Math.max(1, pageSet.size),
-        hasMath: rendered.hasMath,
-        tableCount,
-        footnoteCount: bucket.footnotes.length,
-        xhtmlBytes: Buffer.byteLength(rendered.chapterXhtml, "utf8"),
-        readableTextSha256: sha256(readableText),
-      });
-      renderedBuckets.push({ bucket, ...rendered });
-    } catch (err) {
-      const e = err as Error & { code?: string };
-      diagnostics.push({
-        code: e.code ?? "PDF_CHAPTER_COMPILE_ERROR",
-        severity: "error",
-        page: bucket.startPage,
-        message: e.message,
-      });
-    }
-  }
+  await selectedBuckets.reduce<Promise<void>>(async (prev, bucket) => {
+    await prev;
+    await compileSingleCheckedBucket(bucket, compileCtx);
+  }, Promise.resolve());
 
   let qaResult: PdfChapterCheckReport["qa"];
   const preQaErrors = diagnostics.filter((d) => d.severity === "error");
   if (options.qa && preQaErrors.length === 0 && renderedBuckets.length > 0) {
-    const entries = new Map<string, Uint8Array>();
-    const set = (p: string, v: string | Uint8Array) =>
-      entries.set(p, typeof v === "string" ? Buffer.from(v) : v);
-    const presetStyles = await loadPresetStyles(theme);
-    for (const style of presetStyles) set(style.href, style.bytes);
-    set("EPUB/styles/pdf-layout.css", PDF_LAYOUT_CSS);
-    const manifestItems: EpubManifestItem[] = [
-      {
-        id: "nav",
-        href: "nav.xhtml",
-        mediaType: "application/xhtml+xml",
-        properties: ["nav"],
-      },
-      ...presetStyles.map((style) => ({
-        id: style.id,
-        href: `styles/${style.file}`,
-        mediaType: style.mediaType,
-      })),
-      {
-        id: "style-pdf-layout",
-        href: "styles/pdf-layout.css",
-        mediaType: "text/css",
-      },
-      {
-        id: "toc-page",
-        href: "toc.xhtml",
-        mediaType: "application/xhtml+xml",
-      },
-    ];
-    for (const img of imageMap.values()) {
-      if (!img.bytes) continue;
-      set(img.href, img.bytes);
-      manifestItems.push({
-        id: img.id,
-        href: relative("EPUB/package.opf", img.href),
-        mediaType: img.mediaType,
-      });
-    }
-    const spineIds: string[] = ["toc-page"];
-    const chapterNavItems: NavItem[] = [];
-    for (const rb of renderedBuckets) {
-      set(rb.bucket.href, rb.chapterXhtml);
-      manifestItems.push({
-        id: rb.bucket.id,
-        href: relative("EPUB/package.opf", rb.bucket.href),
-        mediaType: "application/xhtml+xml",
-        ...(rb.hasMath ? { properties: ["mathml"] } : {}),
-      });
-      spineIds.push(rb.bucket.id);
-      chapterNavItems.push(rb.navItem);
-    }
-    renderTocAndNavDocuments({
+    qaResult = await runChapterCheckQa({
+      theme,
       lang,
       labels,
-      frontStyles: ["styles/base.css", "styles/frontmatter.css"],
-      hasCover: false,
-      includeTitlepage: false,
-      firstChapterHref: renderedBuckets[0]!.bucket.href,
-      chapterNavItems,
+      effectiveSpec,
+      imageMap,
+      renderedBuckets,
       pageListItems,
-      set,
+      reports: options.reports,
+      signal: options.signal,
+      diagnostics,
     });
-    writePackageOpfAndContainer({
-      spec: effectiveSpec,
-      lang,
-      hasVisual: imageMap.size > 0,
-      hasPageList: pageListItems.length > 0,
-      manifestItems,
-      spineIds,
-      set,
-    });
-    const epubBytes = pack(entries, 946684800);
-    const internal = validateInternal(epubBytes);
-    if (internal.status !== "pass") {
-      for (const diag of internal.diagnostics) {
-        diagnostics.push({
-          code: diag.code,
-          severity: "error",
-          message: diag.message,
-        });
-      }
-    } else {
-      const ownedTmp = !options.reports;
-      const qaDir = options.reports
-        ? path.resolve(options.reports)
-        : await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-chapter-qa-"));
-      try {
-        const qaReport = await runInspectedQa(
-          path.join(qaDir, "chapter-check.epub"),
-          inspectBytes(epubBytes, true),
-          {
-            coverage: "stratified",
-            screenshots: "failures-only",
-            preserveSourceStyles: true,
-            reports: qaDir,
-            signal: options.signal,
-          },
-        );
-        const issues = qaReport.diagnostics
-          .filter((d) => d.severity === "error")
-          .map((d) => ({
-            resource: d.source ?? "chapter",
-            code: d.code,
-            message: d.message,
-          }));
-        qaResult = {
-          status: qaReport.status,
-          browser:
-            typeof qaReport.environment.browser === "string"
-              ? qaReport.environment.browser
-              : undefined,
-          cases: qaReport.cases.length,
-          issues,
-        };
-        for (const issue of issues) {
-          diagnostics.push({
-            code: "PDF_CHAPTER_QA_FINDING",
-            severity: "error",
-            message: `${issue.resource} [${issue.code}]: ${issue.message}`,
-          });
-        }
-      } catch (err) {
-        if ((err as { code?: string }).code === "ENVIRONMENT_ERROR") {
-          qaResult = {
-            status: "not-run",
-            cases: 0,
-            issues: [],
-            reason: (err as Error).message,
-          };
-        } else {
-          throw err;
-        }
-      } finally {
-        if (ownedTmp) await fs.rm(qaDir, { recursive: true, force: true });
-      }
-    }
   }
 
   const errors = diagnostics.filter((d) => d.severity === "error");

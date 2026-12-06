@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import sharp from "sharp";
+import sharp, { type Sharp } from "sharp";
 import { checkAbort, fail } from "../errors.js";
 import { readSourceFile } from "../files.js";
 import { sha256 } from "../hash.js";
@@ -23,46 +23,57 @@ async function grayscaleBuffer(
   return data;
 }
 
+const SSIM_WIN = 8;
+const SSIM_C1 = (0.01 * 255) ** 2;
+const SSIM_C2 = (0.03 * 255) ** 2;
+
+function computeWindowSsim(
+  a: Uint8Array,
+  b: Uint8Array,
+  size: number,
+  x: number,
+  y: number,
+): number {
+  let sumA = 0;
+  let sumB = 0;
+  const n = SSIM_WIN * SSIM_WIN;
+  for (let dy = 0; dy < SSIM_WIN; dy++) {
+    const row = (y + dy) * size + x;
+    for (let dx = 0; dx < SSIM_WIN; dx++) {
+      sumA += a[row + dx];
+      sumB += b[row + dx];
+    }
+  }
+  const meanA = sumA / n;
+  const meanB = sumB / n;
+  let varA = 0;
+  let varB = 0;
+  let cov = 0;
+  for (let dy = 0; dy < SSIM_WIN; dy++) {
+    const row = (y + dy) * size + x;
+    for (let dx = 0; dx < SSIM_WIN; dx++) {
+      const da = a[row + dx] - meanA;
+      const db = b[row + dx] - meanB;
+      varA += da * da;
+      varB += db * db;
+      cov += da * db;
+    }
+  }
+  varA /= n;
+  varB /= n;
+  cov /= n;
+  const num = (2 * meanA * meanB + SSIM_C1) * (2 * cov + SSIM_C2);
+  const den =
+    (meanA * meanA + meanB * meanB + SSIM_C1) * (varA + varB + SSIM_C2);
+  return Math.abs(den) < 1e-6 ? 1 : num / den;
+}
+
 function windowedSsim(a: Uint8Array, b: Uint8Array, size: number): number {
-  const win = 8;
-  const c1 = (0.01 * 255) ** 2;
-  const c2 = (0.03 * 255) ** 2;
   let total = 0;
   let windows = 0;
-
-  for (let y = 0; y + win <= size; y += win) {
-    for (let x = 0; x + win <= size; x += win) {
-      let sumA = 0;
-      let sumB = 0;
-      const n = win * win;
-      for (let dy = 0; dy < win; dy++) {
-        const row = (y + dy) * size + x;
-        for (let dx = 0; dx < win; dx++) {
-          sumA += a[row + dx];
-          sumB += b[row + dx];
-        }
-      }
-      const meanA = sumA / n;
-      const meanB = sumB / n;
-      let varA = 0;
-      let varB = 0;
-      let cov = 0;
-      for (let dy = 0; dy < win; dy++) {
-        const row = (y + dy) * size + x;
-        for (let dx = 0; dx < win; dx++) {
-          const da = a[row + dx] - meanA;
-          const db = b[row + dx] - meanB;
-          varA += da * da;
-          varB += db * db;
-          cov += da * db;
-        }
-      }
-      varA /= n;
-      varB /= n;
-      cov /= n;
-      const num = (2 * meanA * meanB + c1) * (2 * cov + c2);
-      const den = (meanA * meanA + meanB * meanB + c1) * (varA + varB + c2);
-      total += den === 0 ? 1 : num / den;
+  for (let y = 0; y + SSIM_WIN <= size; y += SSIM_WIN) {
+    for (let x = 0; x + SSIM_WIN <= size; x += SSIM_WIN) {
+      total += computeWindowSsim(a, b, size, x, y);
       windows++;
     }
   }
@@ -207,6 +218,118 @@ async function buildComparisonHeatmap(
   return sha256(composite);
 }
 
+interface EnhancePipelineOptions {
+  deskew?: number;
+  denoise?: boolean;
+  sharpen?: boolean;
+  normalize?: boolean;
+  upscale?: 1 | 2;
+}
+
+function applyOutputEncoder(pipeline: Sharp, ext: string): Sharp {
+  if (ext === ".jpg" || ext === ".jpeg") {
+    return pipeline.jpeg({ quality: 92, mozjpeg: true });
+  }
+  if (ext === ".webp") {
+    return pipeline.webp({ lossless: true });
+  }
+  return pipeline.png({ compressionLevel: 9 });
+}
+
+function buildEnhancementPipeline(
+  inputBytes: Buffer,
+  inDims: { width: number; height: number },
+  options: EnhancePipelineOptions,
+  outputExt: string,
+): { pipeline: Sharp; ops: string[]; deskew: number } {
+  // Operation prefixes align directly with pdf.md "Image restoration policy" rule keys.
+  const ops: string[] = [];
+  let pipeline = sharp(inputBytes);
+  const deskew = options.deskew ?? 0;
+  if (deskew !== 0) {
+    if (!Number.isFinite(deskew) || Math.abs(deskew) > 15) {
+      fail(
+        "ARGUMENT_CONFLICT",
+        "--deskew must be within [-15, 15] degrees for non-destructive skew correction",
+      );
+    }
+    pipeline = pipeline.rotate(deskew, {
+      background: { r: 255, g: 255, b: 255, alpha: 1 },
+    });
+    ops.push(`deskew:${deskew}`);
+  }
+  if (options.denoise) {
+    pipeline = pipeline.median(3);
+    ops.push("denoise:median3");
+  }
+  if (options.normalize) {
+    pipeline = pipeline.normalize();
+    ops.push("background-clean:normalize");
+  }
+  const upscale = options.upscale ?? 1;
+  if (upscale === 2) {
+    pipeline = pipeline.resize(inDims.width * 2, inDims.height * 2, {
+      kernel: "lanczos3",
+    });
+    ops.push("super-resolution:2x-lanczos3");
+  } else if (upscale !== 1) {
+    fail("ARGUMENT_CONFLICT", "--upscale supports 1 or 2 only");
+  }
+  if (options.sharpen) {
+    pipeline = pipeline.sharpen({ sigma: 1.0 });
+    ops.push("deblur:unsharp");
+  }
+  return { pipeline: applyOutputEncoder(pipeline, outputExt), ops, deskew };
+}
+
+async function verifyEnhancedFidelity(
+  referenceBytes: Buffer,
+  outBuf: Buffer,
+  refDims: { width: number; height: number },
+  outDims: { width: number; height: number },
+  deskew: number,
+): Promise<{
+  aspectRatioDelta: number;
+  multiScaleSsim: number;
+  edgeCorrelation: number;
+}> {
+  const refAspect = refDims.width / refDims.height;
+  const outAspect = outDims.width / outDims.height;
+  const aspectRatioDelta =
+    Math.round((Math.abs(outAspect - refAspect) / refAspect) * 10000) / 10000;
+  const maxAspectDelta = Math.abs(deskew) > 0 ? 0.25 : 0.04;
+  if (aspectRatioDelta > maxAspectDelta) {
+    fail(
+      "IMAGE_FIDELITY_VIOLATION",
+      `Refusing geometry alteration: aspect ratio shifted by ${(aspectRatioDelta * 100).toFixed(2)}%`,
+    );
+  }
+
+  const [ref64, out64, ref128, out128] = await Promise.all([
+    grayscaleBuffer(referenceBytes, 64),
+    grayscaleBuffer(outBuf, 64),
+    grayscaleBuffer(referenceBytes, 128),
+    grayscaleBuffer(outBuf, 128),
+  ]);
+  const ssim64 = windowedSsim(ref64, out64, 64);
+  const ssim128 = windowedSsim(ref128, out128, 128);
+  const multiScaleSsim = Math.round(((ssim64 + ssim128) / 2) * 10000) / 10000;
+  const edgeCorrelation =
+    Math.round(
+      pearson(sobelMagnitude(ref128, 128), sobelMagnitude(out128, 128)) * 10000,
+    ) / 10000;
+
+  const minSsim = Math.abs(deskew) > 2 ? 0.45 : 0.65;
+  const minEdge = Math.abs(deskew) > 2 ? 0.35 : 0.5;
+  if (multiScaleSsim < minSsim || edgeCorrelation < minEdge) {
+    fail(
+      "IMAGE_FIDELITY_VIOLATION",
+      `Refusing altered image: multiScaleSsim=${multiScaleSsim} (min ${minSsim}), edgeCorrelation=${edgeCorrelation} (min ${minEdge})`,
+    );
+  }
+  return { aspectRatioDelta, multiScaleSsim, edgeCorrelation };
+}
+
 /**
  * Deterministic non-destructive figure restoration with coarse multi-scale SSIM / Sobel edge
  * guards and a side-by-side + diff-heatmap comparison PNG for visual verifier audit.
@@ -246,52 +369,13 @@ export async function enhancePdfImage(
     fail("IMAGE_INVALID", `Cannot read image dimensions for ${resolvedInput}`);
   }
 
-  // Operation prefixes align directly with pdf.md "Image restoration policy" rule keys.
-  const ops: string[] = [];
-  let pipeline = sharp(inputBytes);
-  const deskew = options.deskew ?? 0;
-  if (deskew !== 0) {
-    if (!Number.isFinite(deskew) || Math.abs(deskew) > 15) {
-      fail(
-        "ARGUMENT_CONFLICT",
-        "--deskew must be within [-15, 15] degrees for non-destructive skew correction",
-      );
-    }
-    pipeline = pipeline.rotate(deskew, {
-      background: { r: 255, g: 255, b: 255, alpha: 1 },
-    });
-    ops.push(`deskew:${deskew}`);
-  }
-  if (options.denoise) {
-    pipeline = pipeline.median(3);
-    ops.push("denoise:median3");
-  }
-  if (options.normalize) {
-    pipeline = pipeline.normalize();
-    ops.push("background-clean:normalize");
-  }
-  const upscale = options.upscale ?? 1;
-  if (upscale === 2) {
-    pipeline = pipeline.resize(inMeta.width * 2, inMeta.height * 2, {
-      kernel: "lanczos3",
-    });
-    ops.push("super-resolution:2x-lanczos3");
-  } else if (upscale !== 1) {
-    fail("ARGUMENT_CONFLICT", "--upscale supports 1 or 2 only");
-  }
-  if (options.sharpen) {
-    pipeline = pipeline.sharpen({ sigma: 1.0 });
-    ops.push("deblur:unsharp");
-  }
-
   const ext = path.extname(resolvedOutput).toLowerCase();
-  if (ext === ".jpg" || ext === ".jpeg") {
-    pipeline = pipeline.jpeg({ quality: 92, mozjpeg: true });
-  } else if (ext === ".webp") {
-    pipeline = pipeline.webp({ lossless: true });
-  } else {
-    pipeline = pipeline.png({ compressionLevel: 9 });
-  }
+  const { pipeline, ops, deskew } = buildEnhancementPipeline(
+    inputBytes,
+    { width: inMeta.width, height: inMeta.height },
+    options,
+    ext,
+  );
 
   const outBuf = await pipeline.toBuffer();
   const outMeta = await sharp(outBuf).metadata();
@@ -299,40 +383,14 @@ export async function enhancePdfImage(
     fail("IMAGE_INVALID", "Enhanced output image metadata unreadable");
   }
 
-  const refAspect = refMeta.width / refMeta.height;
-  const outAspect = outMeta.width / outMeta.height;
-  const aspectRatioDelta =
-    Math.round((Math.abs(outAspect - refAspect) / refAspect) * 10000) / 10000;
-  const maxAspectDelta = Math.abs(deskew) > 0 ? 0.25 : 0.04;
-  if (aspectRatioDelta > maxAspectDelta) {
-    fail(
-      "IMAGE_FIDELITY_VIOLATION",
-      `Refusing geometry alteration: aspect ratio shifted by ${(aspectRatioDelta * 100).toFixed(2)}%`,
+  const { aspectRatioDelta, multiScaleSsim, edgeCorrelation } =
+    await verifyEnhancedFidelity(
+      referenceBytes,
+      outBuf,
+      { width: refMeta.width, height: refMeta.height },
+      { width: outMeta.width, height: outMeta.height },
+      deskew,
     );
-  }
-
-  const [ref64, out64, ref128, out128] = await Promise.all([
-    grayscaleBuffer(referenceBytes, 64),
-    grayscaleBuffer(outBuf, 64),
-    grayscaleBuffer(referenceBytes, 128),
-    grayscaleBuffer(outBuf, 128),
-  ]);
-  const ssim64 = windowedSsim(ref64, out64, 64);
-  const ssim128 = windowedSsim(ref128, out128, 128);
-  const multiScaleSsim = Math.round(((ssim64 + ssim128) / 2) * 10000) / 10000;
-  const edgeCorrelation =
-    Math.round(
-      pearson(sobelMagnitude(ref128, 128), sobelMagnitude(out128, 128)) * 10000,
-    ) / 10000;
-
-  const minSsim = Math.abs(deskew) > 2 ? 0.45 : 0.65;
-  const minEdge = Math.abs(deskew) > 2 ? 0.35 : 0.5;
-  if (multiScaleSsim < minSsim || edgeCorrelation < minEdge) {
-    fail(
-      "IMAGE_FIDELITY_VIOLATION",
-      `Refusing altered image: multiScaleSsim=${multiScaleSsim} (min ${minSsim}), edgeCorrelation=${edgeCorrelation} (min ${minEdge})`,
-    );
-  }
 
   await fs.writeFile(resolvedOutput, outBuf, { flag: "wx" });
   const comparePath = options.reports

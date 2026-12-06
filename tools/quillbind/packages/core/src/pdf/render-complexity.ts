@@ -97,7 +97,7 @@ export function splitContiguousPageBatches(
   let current: number[] = [sorted[0]!];
   for (let i = 1; i < sorted.length; i++) {
     const page = sorted[i]!;
-    if (page === current[current.length - 1]! + 1) {
+    if (page === current.at(-1)! + 1) {
       current.push(page);
     } else {
       runs.push(current);
@@ -113,7 +113,7 @@ export function splitContiguousPageBatches(
     if (runPages.length <= targetBatchSize || workerCount === 1) {
       batches.push({
         start: runPages[0]!,
-        end: runPages[runPages.length - 1]!,
+        end: runPages.at(-1)!,
         pages: runPages,
       });
       continue;
@@ -127,7 +127,7 @@ export function splitContiguousPageBatches(
       const slice = runPages.slice(i, i + chunkSize);
       batches.push({
         start: slice[0]!,
-        end: slice[slice.length - 1]!,
+        end: slice.at(-1)!,
         pages: slice,
       });
     }
@@ -149,11 +149,10 @@ export async function runWithConcurrency<T, R>(
   let cursor = 0;
 
   const runner = async (): Promise<void> => {
-    while (true) {
-      const idx = cursor++;
-      if (idx >= items.length) return;
-      results[idx] = await worker(items[idx]!, idx);
-    }
+    const idx = cursor++;
+    if (idx >= items.length) return;
+    results[idx] = await worker(items[idx]!, idx);
+    await runner();
   };
 
   await Promise.all(Array.from({ length: limit }, () => runner()));
@@ -167,6 +166,154 @@ function median(values: readonly number[]): number {
   return sorted.length % 2 === 1
     ? sorted[mid]!
     : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+interface PixelBand {
+  y0: number;
+  y1: number;
+  x0: number;
+  x1: number;
+}
+
+function computeVerticalLineGaps(
+  topDown: readonly PdfLineGeometry[],
+): number[] {
+  const gaps: number[] = [];
+  for (let i = 1; i < topDown.length; i++) {
+    const prev = topDown[i - 1]!;
+    const curr = topDown[i]!;
+    const gap = prev.y - (curr.y + curr.height);
+    if (gap > 0) gaps.push(gap);
+  }
+  return gaps;
+}
+
+function isInFootnoteZone(
+  g: PdfLineGeometry,
+  footBottomY: number,
+  footTopY: number,
+): boolean {
+  const centerY = g.y + g.height / 2;
+  return centerY <= footTopY && centerY >= footBottomY;
+}
+
+function isFootnoteSeparator(
+  g: PdfLineGeometry,
+  index: number,
+  totalLines: number,
+  medianHeight: number,
+  pageWidthPt: number,
+): boolean {
+  return (
+    g.height <= Math.max(4.5, medianHeight * 0.45) &&
+    g.width >= pageWidthPt * 0.12 &&
+    index < totalLines - 1
+  );
+}
+
+function hasFootnoteGapAbove(
+  prev: PdfLineGeometry | undefined,
+  curr: PdfLineGeometry,
+  medianHeight: number,
+  medianGap: number,
+): boolean {
+  if (!prev) return false;
+  const gapAbove = prev.y - (curr.y + curr.height);
+  const gapThreshold = Math.max(medianHeight * 1.35, medianGap * 1.8, 12);
+  return gapAbove >= gapThreshold && curr.height <= medianHeight * 0.92;
+}
+
+function countBasicLineMetrics(
+  topDown: readonly PdfLineGeometry[],
+  pageWidthPt: number,
+  medianHeight: number,
+): { smallLineCount: number; narrowBoxCount: number } {
+  const smallThreshold =
+    medianHeight > 0 ? Math.min(8.5, medianHeight * 0.78) : 8.5;
+  let smallLineCount = 0;
+  let narrowBoxCount = 0;
+  for (const g of topDown) {
+    if (g.height < smallThreshold) smallLineCount++;
+    if (g.width >= pageWidthPt * 0.08 && g.width <= pageWidthPt * 0.42) {
+      narrowBoxCount++;
+    }
+  }
+  return { smallLineCount, narrowBoxCount };
+}
+
+function analyzeFootnoteZone(
+  topDown: readonly PdfLineGeometry[],
+  pageWidthPt: number,
+  pageHeightPt: number,
+  medianHeight: number,
+  medianGap: number,
+): {
+  footnoteZoneLineCount: number;
+  hasFootnoteSeparator: boolean;
+  hasDistinctFootnoteZone: boolean;
+} {
+  const footTopY = pageHeightPt * 0.26;
+  const footBottomY = pageHeightPt * 0.05;
+  const smallFootMaxH =
+    medianHeight > 0 ? medianHeight * 0.84 : Number.NEGATIVE_INFINITY;
+  let footnoteZoneLineCount = 0;
+  let hasFootnoteSeparator = false;
+  let hasDistinctFootnoteZone = false;
+  let smallFootLines = 0;
+
+  for (let i = 0; i < topDown.length; i++) {
+    const g = topDown[i]!;
+    if (!isInFootnoteZone(g, footBottomY, footTopY)) continue;
+    footnoteZoneLineCount++;
+    if (isFootnoteSeparator(g, i, topDown.length, medianHeight, pageWidthPt)) {
+      hasFootnoteSeparator = true;
+    }
+    if (hasFootnoteGapAbove(topDown[i - 1], g, medianHeight, medianGap)) {
+      hasDistinctFootnoteZone = true;
+    }
+    if (g.height <= smallFootMaxH) {
+      smallFootLines++;
+    }
+  }
+  if (smallFootLines >= 2) hasDistinctFootnoteZone = true;
+  return {
+    footnoteZoneLineCount,
+    hasFootnoteSeparator,
+    hasDistinctFootnoteZone,
+  };
+}
+
+function collectVisualComplexityReasons(metrics: {
+  lineCount: number;
+  inkRatio: number;
+  smallLineCount: number;
+  footnoteZoneLineCount: number;
+  hasFootnoteSeparator: boolean;
+  hasDistinctFootnoteZone: boolean;
+  hasMultiColumnGutter: boolean;
+  narrowBoxCount: number;
+}): string[] {
+  const reasons: string[] = [];
+  if (metrics.lineCount >= 36) {
+    reasons.push(`high-line-count:${metrics.lineCount}`);
+  }
+  if (metrics.inkRatio >= 0.16) {
+    reasons.push(`high-ink-ratio:${metrics.inkRatio}`);
+  }
+  if (metrics.smallLineCount >= 4) {
+    reasons.push(`small-print:${metrics.smallLineCount}`);
+  }
+  if (metrics.hasFootnoteSeparator || metrics.hasDistinctFootnoteZone) {
+    reasons.push(`footnote-zone:${metrics.footnoteZoneLineCount}`);
+  }
+  if (metrics.hasMultiColumnGutter) reasons.push("multi-column-gutter");
+  if (
+    metrics.narrowBoxCount >= 6 &&
+    metrics.narrowBoxCount / Math.max(1, metrics.lineCount) >= 0.4
+  ) {
+    reasons.push(`narrow-boxes:${metrics.narrowBoxCount}`);
+  }
+  return reasons;
 }
 
 /**
@@ -194,75 +341,33 @@ export function classifyPageVisualComplexity(input: {
 
   // Sort top-to-bottom (descending PDF y) to measure inter-line vertical gaps.
   const topDown = [...geometry].sort((a, b) => b.y - a.y);
-  const gaps: number[] = [];
-  for (let i = 1; i < topDown.length; i++) {
-    const prev = topDown[i - 1]!;
-    const curr = topDown[i]!;
-    const gap = prev.y - (curr.y + curr.height);
-    if (gap > 0) gaps.push(gap);
-  }
-  const medianGap = median(gaps);
-
-  const smallThreshold =
-    medianHeight > 0 ? Math.min(8.5, medianHeight * 0.78) : 8.5;
-  let smallLineCount = 0;
-  let narrowBoxCount = 0;
-  let footnoteZoneLineCount = 0;
-  let hasFootnoteSeparator = false;
-  let hasDistinctFootnoteZone = false;
-
-  const footTopY = pageHeightPt * 0.26;
-  const footBottomY = pageHeightPt * 0.05;
-
-  for (let i = 0; i < topDown.length; i++) {
-    const g = topDown[i]!;
-    if (g.height < smallThreshold) smallLineCount++;
-    if (g.width >= pageWidthPt * 0.08 && g.width <= pageWidthPt * 0.42) {
-      narrowBoxCount++;
-    }
-    const centerY = g.y + g.height / 2;
-    if (centerY <= footTopY && centerY >= footBottomY) {
-      footnoteZoneLineCount++;
-      if (
-        g.height <= Math.max(4.5, medianHeight * 0.45) &&
-        g.width >= pageWidthPt * 0.12 &&
-        i < topDown.length - 1
-      ) {
-        hasFootnoteSeparator = true;
-      }
-      if (i > 0) {
-        const prev = topDown[i - 1]!;
-        const gapAbove = prev.y - (g.y + g.height);
-        const gapThreshold = Math.max(medianHeight * 1.35, medianGap * 1.8, 12);
-        if (gapAbove >= gapThreshold && g.height <= medianHeight * 0.92) {
-          hasDistinctFootnoteZone = true;
-        }
-      }
-    }
-  }
-
-  const smallFootLines = topDown.filter((g) => {
-    const centerY = g.y + g.height / 2;
-    return (
-      centerY <= footTopY &&
-      centerY >= footBottomY &&
-      medianHeight > 0 &&
-      g.height <= medianHeight * 0.84
-    );
-  }).length;
-  if (smallFootLines >= 2) hasDistinctFootnoteZone = true;
-
-  const reasons: string[] = [];
-  if (lineCount >= 36) reasons.push(`high-line-count:${lineCount}`);
-  if (inkRatio >= 0.16) reasons.push(`high-ink-ratio:${inkRatio}`);
-  if (smallLineCount >= 4) reasons.push(`small-print:${smallLineCount}`);
-  if (hasFootnoteSeparator || hasDistinctFootnoteZone) {
-    reasons.push(`footnote-zone:${footnoteZoneLineCount}`);
-  }
-  if (hasMultiColumnGutter) reasons.push("multi-column-gutter");
-  if (narrowBoxCount >= 6 && narrowBoxCount / Math.max(1, lineCount) >= 0.4) {
-    reasons.push(`narrow-boxes:${narrowBoxCount}`);
-  }
+  const medianGap = median(computeVerticalLineGaps(topDown));
+  const { smallLineCount, narrowBoxCount } = countBasicLineMetrics(
+    topDown,
+    pageWidthPt,
+    medianHeight,
+  );
+  const {
+    footnoteZoneLineCount,
+    hasFootnoteSeparator,
+    hasDistinctFootnoteZone,
+  } = analyzeFootnoteZone(
+    topDown,
+    pageWidthPt,
+    pageHeightPt,
+    medianHeight,
+    medianGap,
+  );
+  const reasons = collectVisualComplexityReasons({
+    lineCount,
+    inkRatio,
+    smallLineCount,
+    footnoteZoneLineCount,
+    hasFootnoteSeparator,
+    hasDistinctFootnoteZone,
+    hasMultiColumnGutter,
+    narrowBoxCount,
+  });
 
   return {
     tier: reasons.length > 0 ? "dense" : "standard",
@@ -276,11 +381,54 @@ export function classifyPageVisualComplexity(input: {
   };
 }
 
+function isMostlyEmptyColumn(
+  data: Buffer,
+  w: number,
+  x: number,
+  uniqueRows: readonly number[],
+  threshold: number,
+): boolean {
+  let emptyCount = 0;
+  for (const y of uniqueRows) {
+    if (data[y * w + x]! >= threshold) emptyCount++;
+  }
+  return emptyCount / uniqueRows.length >= 0.85;
+}
+
+function findLongestEmptyGutter(
+  data: Buffer,
+  w: number,
+  uniqueRows: readonly number[],
+  threshold: number,
+): { start: number; length: number } {
+  const xMin = Math.floor(w * 0.42);
+  const xMax = Math.ceil(w * 0.58);
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+
+  for (let x = xMin; x <= xMax; x++) {
+    if (isMostlyEmptyColumn(data, w, x, uniqueRows, threshold)) {
+      if (curStart === -1) curStart = x;
+      curLen++;
+      if (curLen > bestLen) {
+        bestLen = curLen;
+        bestStart = curStart;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  return { start: bestStart, length: bestLen };
+}
+
 function detectMultiColumnGutter(
   data: Buffer,
   w: number,
   h: number,
-  mergedBands: readonly { y0: number; y1: number; x0: number; x1: number }[],
+  mergedBands: readonly PixelBand[],
   threshold: number,
 ): boolean {
   const maxTextBandH = Math.max(8, Math.round(h * 0.08));
@@ -293,40 +441,133 @@ function detectMultiColumnGutter(
     sampleRows.push(band.y0, midY, band.y1);
   }
   const uniqueRows = [...new Set(sampleRows)];
-  const xMin = Math.floor(w * 0.42);
-  const xMax = Math.ceil(w * 0.58);
   const minGutterWidth = Math.max(4, Math.floor(w * 0.015));
+  const best = findLongestEmptyGutter(data, w, uniqueRows, threshold);
 
-  let bestStart = -1;
-  let bestLen = 0;
-  let curStart = -1;
-  let curLen = 0;
-
-  for (let x = xMin; x <= xMax; x++) {
-    let emptyCount = 0;
-    for (const y of uniqueRows) {
-      if (data[y * w + x]! >= threshold) emptyCount++;
-    }
-    if (emptyCount / uniqueRows.length >= 0.85) {
-      if (curStart === -1) curStart = x;
-      curLen++;
-      if (curLen > bestLen) {
-        bestLen = curLen;
-        bestStart = curStart;
-      }
-    } else {
-      curStart = -1;
-      curLen = 0;
-    }
-  }
-
-  if (bestStart === -1 || bestLen < minGutterWidth) return false;
-  const gutterEnd = bestStart + bestLen - 1;
-  let splitBands = 0;
-  for (const band of textBands) {
-    if (band.x0 < bestStart && band.x1 > gutterEnd) splitBands++;
-  }
+  if (best.start === -1 || best.length < minGutterWidth) return false;
+  const gutterEnd = best.start + best.length - 1;
+  const splitBands = textBands.filter(
+    (band) => band.x0 < best.start && band.x1 > gutterEnd,
+  ).length;
   return splitBands / textBands.length >= 0.6;
+}
+
+function scanDarkRowExtents(
+  data: Buffer,
+  w: number,
+  h: number,
+  threshold: number,
+): {
+  rowCounts: Int32Array;
+  rowMinX: Int32Array;
+  rowMaxX: Int32Array;
+  darkPixels: number;
+} {
+  const rowCounts = new Int32Array(h);
+  const rowMinX = new Int32Array(h).fill(w);
+  const rowMaxX = new Int32Array(h).fill(-1);
+  let darkPixels = 0;
+
+  for (let y = 0; y < h; y++) {
+    const offset = y * w;
+    let count = 0;
+    let minX = w;
+    let maxX = -1;
+    for (let x = 0; x < w; x++) {
+      if (data[offset + x]! >= threshold) continue;
+      count++;
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+    }
+    rowCounts[y] = count;
+    rowMinX[y] = minX;
+    rowMaxX[y] = maxX;
+    darkPixels += count;
+  }
+  return { rowCounts, rowMinX, rowMaxX, darkPixels };
+}
+
+function extractRawPixelBands(
+  rowCounts: Int32Array,
+  rowMinX: Int32Array,
+  rowMaxX: Int32Array,
+  w: number,
+  h: number,
+): PixelBand[] {
+  const minDarkPerRow = Math.max(2, Math.floor(w * 0.004));
+  const rawBands: PixelBand[] = [];
+  let active: PixelBand | undefined;
+
+  for (let y = 0; y < h; y++) {
+    if (rowCounts[y]! >= minDarkPerRow) {
+      const minX = rowMinX[y]!;
+      const maxX = rowMaxX[y]!;
+      if (active) {
+        active.y1 = y;
+        active.x0 = Math.min(active.x0, minX);
+        active.x1 = Math.max(active.x1, maxX);
+      } else {
+        active = { y0: y, y1: y, x0: minX, x1: maxX };
+      }
+    } else if (active) {
+      rawBands.push(active);
+      active = undefined;
+    }
+  }
+  if (active) rawBands.push(active);
+  return rawBands;
+}
+
+function mergeSmallPixelBands(
+  rawBands: readonly PixelBand[],
+  h: number,
+): PixelBand[] {
+  const minBandPx = Math.max(3, Math.round(h * 0.004));
+  const maxMergeGap = Math.max(3, minBandPx);
+  const mergedBands: PixelBand[] = [];
+  for (const band of rawBands) {
+    const bandH = band.y1 - band.y0 + 1;
+    if (bandH >= minBandPx) {
+      mergedBands.push({ ...band });
+      continue;
+    }
+    const prev = mergedBands.at(-1);
+    if (prev && band.y0 - prev.y1 <= maxMergeGap) {
+      prev.y1 = band.y1;
+      prev.x0 = Math.min(prev.x0, band.x0);
+      prev.x1 = Math.max(prev.x1, band.x1);
+    }
+  }
+  return mergedBands;
+}
+
+function buildProjectionGeometry(
+  mergedBands: readonly PixelBand[],
+  w: number,
+  h: number,
+  pageWidthPt: number,
+  pageHeightPt: number,
+): { geometry: PdfLineGeometry[]; estimatedChars: number } {
+  const scaleX = pageWidthPt / w;
+  const scaleY = pageHeightPt / h;
+  const geometry: PdfLineGeometry[] = [];
+  let estimatedChars = 0;
+
+  for (const band of mergedBands) {
+    const boxW = Math.max(1, (band.x1 - band.x0 + 1) * scaleX);
+    const boxH = Math.max(4, (band.y1 - band.y0 + 1) * scaleY);
+    const boxX = Math.max(0, band.x0 * scaleX);
+    const boxY = Math.max(0, pageHeightPt - (band.y1 + 1) * scaleY);
+    geometry.push({
+      x: Math.round(boxX * 100) / 100,
+      y: Math.round(boxY * 100) / 100,
+      width: Math.round(boxW * 100) / 100,
+      height: Math.round(boxH * 100) / 100,
+      source: "horizontal-projection",
+    });
+    estimatedChars += Math.max(1, Math.round(boxW / Math.max(6, boxH * 0.85)));
+  }
+  return { geometry, estimatedChars };
 }
 
 /**
@@ -364,86 +605,22 @@ export async function detectLineGeometryFromImage(
 
   const w = info.width;
   const h = info.height;
-  const rowCounts = new Int32Array(h);
-  const rowMinX = new Int32Array(h).fill(w);
-  const rowMaxX = new Int32Array(h).fill(-1);
-  let darkPixels = 0;
   const threshold = 210;
-
-  for (let y = 0; y < h; y++) {
-    const offset = y * w;
-    let count = 0;
-    for (let x = 0; x < w; x++) {
-      if (data[offset + x]! < threshold) {
-        count++;
-        if (x < rowMinX[y]!) rowMinX[y] = x;
-        if (x > rowMaxX[y]!) rowMaxX[y] = x;
-      }
-    }
-    rowCounts[y] = count;
-    darkPixels += count;
-  }
-
-  const minDarkPerRow = Math.max(2, Math.floor(w * 0.004));
-  const rawBands: { y0: number; y1: number; x0: number; x1: number }[] = [];
-  let inBand = false;
-  let bStart = 0;
-  let bMinX = w;
-  let bMaxX = 0;
-
-  for (let y = 0; y < h; y++) {
-    if (rowCounts[y]! >= minDarkPerRow) {
-      if (!inBand) {
-        inBand = true;
-        bStart = y;
-        bMinX = rowMinX[y]!;
-        bMaxX = rowMaxX[y]!;
-      } else {
-        if (rowMinX[y]! < bMinX) bMinX = rowMinX[y]!;
-        if (rowMaxX[y]! > bMaxX) bMaxX = rowMaxX[y]!;
-      }
-    } else if (inBand) {
-      rawBands.push({ y0: bStart, y1: y - 1, x0: bMinX, x1: bMaxX });
-      inBand = false;
-    }
-  }
-  if (inBand) rawBands.push({ y0: bStart, y1: h - 1, x0: bMinX, x1: bMaxX });
-
-  const minBandPx = Math.max(3, Math.round(h * 0.004));
-  const mergedBands: typeof rawBands = [];
-  for (const band of rawBands) {
-    const bandH = band.y1 - band.y0 + 1;
-    if (bandH < minBandPx && mergedBands.length > 0) {
-      const prev = mergedBands[mergedBands.length - 1]!;
-      if (band.y0 - prev.y1 <= Math.max(3, minBandPx)) {
-        prev.y1 = band.y1;
-        prev.x0 = Math.min(prev.x0, band.x0);
-        prev.x1 = Math.max(prev.x1, band.x1);
-        continue;
-      }
-    }
-    if (bandH >= minBandPx) mergedBands.push({ ...band });
-  }
-
-  const scaleX = pageWidthPt / w;
-  const scaleY = pageHeightPt / h;
-  const geometry: PdfLineGeometry[] = [];
-  let estimatedChars = 0;
-
-  for (const band of mergedBands) {
-    const boxW = Math.max(1, (band.x1 - band.x0 + 1) * scaleX);
-    const boxH = Math.max(4, (band.y1 - band.y0 + 1) * scaleY);
-    const boxX = Math.max(0, band.x0 * scaleX);
-    const boxY = Math.max(0, pageHeightPt - (band.y1 + 1) * scaleY);
-    geometry.push({
-      x: Math.round(boxX * 100) / 100,
-      y: Math.round(boxY * 100) / 100,
-      width: Math.round(boxW * 100) / 100,
-      height: Math.round(boxH * 100) / 100,
-      source: "horizontal-projection",
-    });
-    estimatedChars += Math.max(1, Math.round(boxW / Math.max(6, boxH * 0.85)));
-  }
+  const { rowCounts, rowMinX, rowMaxX, darkPixels } = scanDarkRowExtents(
+    data,
+    w,
+    h,
+    threshold,
+  );
+  const rawBands = extractRawPixelBands(rowCounts, rowMinX, rowMaxX, w, h);
+  const mergedBands = mergeSmallPixelBands(rawBands, h);
+  const { geometry, estimatedChars } = buildProjectionGeometry(
+    mergedBands,
+    w,
+    h,
+    pageWidthPt,
+    pageHeightPt,
+  );
 
   return {
     geometry,

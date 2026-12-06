@@ -39,6 +39,57 @@ export function normalizeExtractedPdfText(text: string): string {
   );
 }
 
+function asStream(val: PdfVal | undefined): PdfStream | undefined {
+  return val &&
+    typeof val === "object" &&
+    !Array.isArray(val) &&
+    val.kind === "stream"
+    ? val
+    : undefined;
+}
+
+function readBigEndianInt(buf: Buffer, offset: number, len: number): number {
+  let v = 0;
+  for (let b = 0; b < len; b++) v = v * 256 + (buf[offset + b] ?? 0);
+  return v;
+}
+
+function inflateFlateData(data: Buffer): Buffer | undefined {
+  try {
+    return zlib.inflateSync(data);
+  } catch {
+    try {
+      return zlib.inflateRawSync(data);
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+function decodeFlateStream(
+  data: Buffer,
+  parms: PdfDict | undefined,
+): Buffer | undefined {
+  const inflated = inflateFlateData(data);
+  if (!inflated) return undefined;
+  const predictor = asNum(dictGet(parms, "Predictor")) ?? 1;
+  if (predictor <= 1) return inflated;
+  return applyPngPredictor(
+    inflated,
+    predictor,
+    asNum(dictGet(parms, "Columns")) ?? 1,
+    asNum(dictGet(parms, "Colors")) ?? 1,
+    asNum(dictGet(parms, "BitsPerComponent")) ?? 8,
+  );
+}
+
+function decodeAsciiHex(data: Buffer): Buffer {
+  const stripped = data.toString("latin1").replace(/\s+/g, "");
+  const eodIdx = stripped.indexOf(">");
+  const clean = eodIdx >= 0 ? stripped.slice(0, eodIdx) : stripped;
+  return Buffer.from(clean.length % 2 ? clean + "0" : clean, "hex");
+}
+
 export class PdfDocumentParser {
   readonly buf: Buffer;
   readonly version: string;
@@ -76,8 +127,9 @@ export class PdfDocumentParser {
       .subarray(this.buf.length - tailLen)
       .toString("latin1");
     const matches = [...tail.matchAll(/startxref\s+(\d+)/g)];
-    if (matches.length > 0) {
-      const startOffset = Number(matches[matches.length - 1][1]);
+    const lastMatch = matches.at(-1);
+    if (lastMatch) {
+      const startOffset = Number(lastMatch[1]);
       if (startOffset > 0 && startOffset < this.buf.length) {
         this.startXrefOffset = startOffset;
         try {
@@ -110,103 +162,116 @@ export class PdfDocumentParser {
     visited.add(offset);
     const tok = new PdfTokenizer(this.buf, offset);
     if (tok.peekWord() === "xref") {
-      if (isLatest) this.usesXrefStream = false;
-      tok.readValue();
-      while (tok.pos < this.buf.length) {
-        tok.skipWsAndComments();
-        if (tok.peekWord() === "trailer") {
-          tok.readValue();
-          const tr = asDict(tok.readValue());
-          if (tr) {
-            this.mergeTrailer(tr);
-            const xrefStm = asNum(dictGet(tr, "XRefStm"));
-            if (xrefStm !== undefined)
-              this.parseXrefChain(xrefStm, visited, false);
-            const prev = asNum(dictGet(tr, "Prev"));
-            if (prev !== undefined) this.parseXrefChain(prev, visited, false);
-          }
-          break;
-        }
-        const first = tok.readValue();
-        const count = tok.readValue();
-        if (typeof first !== "number" || typeof count !== "number") break;
-        for (let i = 0; i < count; i++) {
-          const off = tok.readValue();
-          const gen = tok.readValue();
-          const flag = asName(tok.readValue());
-          if (typeof off !== "number" || typeof gen !== "number" || !flag)
-            break;
-          const objNum = first + i;
-          if (flag === "n" && !this.xref.has(objNum)) {
-            this.xref.set(objNum, { type: "uncompressed", offset: off, gen });
-          }
-        }
-      }
+      this.parseXrefTable(tok, visited, isLatest);
       return;
     }
+    this.parseXrefStream(offset, visited, isLatest);
+  }
 
-    const parsed = this.readIndirectAt(offset);
-    if (
-      !parsed ||
-      typeof parsed.val !== "object" ||
-      parsed.val === null ||
-      Array.isArray(parsed.val) ||
-      parsed.val.kind !== "stream"
-    ) {
-      return;
-    }
-    if (isLatest) this.usesXrefStream = true;
-    const dict = parsed.val.dict;
-    this.mergeTrailer(dict);
-    const decoded = this.decodeStream(parsed.val);
-    const wArr = asArr(dictGet(dict, "W"))?.map((x) => Number(x)) ?? [];
-    if (wArr.length === 3) {
-      const [w0, w1, w2] = wArr;
-      const entryLen = w0 + w1 + w2;
-      const size = asNum(dictGet(dict, "Size")) ?? 0;
-      const idxArr = asArr(dictGet(dict, "Index"))?.map((x) => Number(x)) ?? [
-        0,
-        size,
-      ];
-      let ptr = 0;
-      const readInt = (len: number) => {
-        let v = 0;
-        for (let b = 0; b < len; b++) v = v * 256 + (decoded[ptr++] ?? 0);
-        return v;
-      };
-      for (let s = 0; s + 1 < idxArr.length; s += 2) {
-        const startObj = idxArr[s];
-        const subCount = idxArr[s + 1];
-        for (let i = 0; i < subCount && ptr + entryLen <= decoded.length; i++) {
-          const t = w0 === 0 ? 1 : readInt(w0);
-          const f1 = readInt(w1);
-          const f2 = w2 === 0 ? 0 : readInt(w2);
-          const objNum = startObj + i;
-          if (!this.xref.has(objNum)) {
-            if (t === 1) {
-              this.xref.set(objNum, {
-                type: "uncompressed",
-                offset: f1,
-                gen: f2,
-              });
-            } else if (t === 2) {
-              this.xref.set(objNum, {
-                type: "compressed",
-                objStm: f1,
-                index: f2,
-              });
-            }
-          }
-        }
+  private parseXrefTable(
+    tok: PdfTokenizer,
+    visited: Set<number>,
+    isLatest: boolean,
+  ): void {
+    if (isLatest) this.usesXrefStream = false;
+    tok.readValue();
+    while (tok.pos < this.buf.length) {
+      tok.skipWsAndComments();
+      if (tok.peekWord() === "trailer") {
+        this.parseXrefTrailer(tok, visited);
+        break;
       }
+      if (!this.parseXrefSubsection(tok)) break;
+    }
+  }
+
+  private parseXrefTrailer(tok: PdfTokenizer, visited: Set<number>): void {
+    tok.readValue();
+    const tr = asDict(tok.readValue());
+    if (!tr) return;
+    this.mergeTrailer(tr);
+    const xrefStm = asNum(dictGet(tr, "XRefStm"));
+    if (xrefStm !== undefined) this.parseXrefChain(xrefStm, visited, false);
+    const prev = asNum(dictGet(tr, "Prev"));
+    if (prev !== undefined) this.parseXrefChain(prev, visited, false);
+  }
+
+  private parseXrefSubsection(tok: PdfTokenizer): boolean {
+    const first = tok.readValue();
+    const count = tok.readValue();
+    if (typeof first !== "number" || typeof count !== "number") return false;
+    for (let i = 0; i < count; i++) {
+      const off = tok.readValue();
+      const gen = tok.readValue();
+      const flag = asName(tok.readValue());
+      if (typeof off !== "number" || typeof gen !== "number" || !flag) break;
+      const objNum = first + i;
+      if (flag === "n" && !this.xref.has(objNum)) {
+        this.xref.set(objNum, { type: "uncompressed", offset: off, gen });
+      }
+    }
+    return true;
+  }
+
+  private parseXrefStream(
+    offset: number,
+    visited: Set<number>,
+    isLatest: boolean,
+  ): void {
+    const stream = asStream(this.readIndirectAt(offset)?.val);
+    if (!stream) return;
+    if (isLatest) this.usesXrefStream = true;
+    const dict = stream.dict;
+    this.mergeTrailer(dict);
+    const decoded = this.decodeStream(stream);
+    const wArr = asArr(dictGet(dict, "W"))?.map(Number) ?? [];
+    if (wArr.length === 3) {
+      const size = asNum(dictGet(dict, "Size")) ?? 0;
+      const idxArr = asArr(dictGet(dict, "Index"))?.map(Number) ?? [0, size];
+      this.parseXrefStreamEntries(decoded, [wArr[0], wArr[1], wArr[2]], idxArr);
     }
     const prev = asNum(dictGet(dict, "Prev"));
     if (prev !== undefined) this.parseXrefChain(prev, visited, false);
   }
 
+  private parseXrefStreamEntries(
+    decoded: Buffer,
+    widths: [number, number, number],
+    idxArr: number[],
+  ): void {
+    const [w0, w1, w2] = widths;
+    const entryLen = w0 + w1 + w2;
+    let ptr = 0;
+    for (let s = 0; s + 1 < idxArr.length; s += 2) {
+      const startObj = idxArr[s];
+      const subCount = idxArr[s + 1];
+      for (let i = 0; i < subCount && ptr + entryLen <= decoded.length; i++) {
+        const t = w0 === 0 ? 1 : readBigEndianInt(decoded, ptr, w0);
+        const f1 = readBigEndianInt(decoded, ptr + w0, w1);
+        const f2 = w2 === 0 ? 0 : readBigEndianInt(decoded, ptr + w0 + w1, w2);
+        ptr += entryLen;
+        this.recordXrefStreamEntry(startObj + i, t, f1, f2);
+      }
+    }
+  }
+
+  private recordXrefStreamEntry(
+    objNum: number,
+    type: number,
+    f1: number,
+    f2: number,
+  ): void {
+    if (this.xref.has(objNum)) return;
+    if (type === 1) {
+      this.xref.set(objNum, { type: "uncompressed", offset: f1, gen: f2 });
+    } else if (type === 2) {
+      this.xref.set(objNum, { type: "compressed", objStm: f1, index: f2 });
+    }
+  }
+
   private fallbackScanObjects(): void {
     const text = this.buf.toString("latin1");
-    const objRegex = /(?:^|[\r\n\s])(\d+)\s+(\d+)\s+obj\b/g;
+    const objRegex = /(?:^|\s)(\d+)\s+(\d+)\s+obj\b/g;
     let match: RegExpExecArray | null;
     while ((match = objRegex.exec(text)) !== null) {
       const lead =
@@ -243,6 +308,58 @@ export class PdfDocumentParser {
     }
   }
 
+  private resolveStreamEnd(start: number, dict: PdfDict): number {
+    const lenVal = this.resolve(dictGet(dict, "Length"));
+    if (
+      typeof lenVal === "number" &&
+      lenVal >= 0 &&
+      start + lenVal <= this.buf.length
+    ) {
+      const after = this.buf
+        .subarray(
+          start + lenVal,
+          Math.min(this.buf.length, start + lenVal + 32),
+        )
+        .toString("latin1");
+      if (/^\s*endstream\b/.test(after)) return start + lenVal;
+    }
+    const marker = this.buf.indexOf("endstream", start, "latin1");
+    let streamEnd = marker >= 0 ? marker : this.buf.length;
+    while (
+      streamEnd > start &&
+      (this.buf[streamEnd - 1] === 0x0a || this.buf[streamEnd - 1] === 0x0d)
+    ) {
+      streamEnd--;
+    }
+    return streamEnd;
+  }
+
+  private readOptionalStream(
+    tok: PdfTokenizer,
+    dict: PdfDict,
+  ): PdfStream | undefined {
+    const saved = tok.pos;
+    tok.skipWsAndComments();
+    if (
+      this.buf.subarray(tok.pos, tok.pos + 6).toString("latin1") !== "stream"
+    ) {
+      tok.pos = saved;
+      return undefined;
+    }
+    tok.pos += 6;
+    if (this.buf[tok.pos] === 0x0d && this.buf[tok.pos + 1] === 0x0a) {
+      tok.pos += 2;
+    } else if (this.buf[tok.pos] === 0x0a || this.buf[tok.pos] === 0x0d) {
+      tok.pos += 1;
+    }
+    const streamEnd = this.resolveStreamEnd(tok.pos, dict);
+    return {
+      kind: "stream",
+      dict,
+      rawData: this.buf.subarray(tok.pos, streamEnd),
+    };
+  }
+
   private readIndirectAt(
     offset: number,
   ): { num: number; gen: number; val: PdfVal } | undefined {
@@ -264,55 +381,39 @@ export class PdfDocumentParser {
       !Array.isArray(val) &&
       val.kind === "dict"
     ) {
-      const saved = tok.pos;
-      tok.skipWsAndComments();
-      if (
-        this.buf.subarray(tok.pos, tok.pos + 6).toString("latin1") === "stream"
-      ) {
-        tok.pos += 6;
-        if (this.buf[tok.pos] === 0x0d && this.buf[tok.pos + 1] === 0x0a)
-          tok.pos += 2;
-        else if (this.buf[tok.pos] === 0x0a || this.buf[tok.pos] === 0x0d)
-          tok.pos += 1;
-        const lenVal = this.resolve(dictGet(val, "Length"));
-        let streamEnd = -1;
-        if (
-          typeof lenVal === "number" &&
-          lenVal >= 0 &&
-          tok.pos + lenVal <= this.buf.length
-        ) {
-          const after = this.buf
-            .subarray(
-              tok.pos + lenVal,
-              Math.min(this.buf.length, tok.pos + lenVal + 32),
-            )
-            .toString("latin1");
-          if (/^\s*endstream\b/.test(after)) streamEnd = tok.pos + lenVal;
-        }
-        if (streamEnd < 0) {
-          const marker = this.buf.indexOf("endstream", tok.pos, "latin1");
-          streamEnd = marker >= 0 ? marker : this.buf.length;
-          while (
-            streamEnd > tok.pos &&
-            (this.buf[streamEnd - 1] === 0x0a ||
-              this.buf[streamEnd - 1] === 0x0d)
-          ) {
-            streamEnd--;
-          }
-        }
-        return {
-          num,
-          gen,
-          val: {
-            kind: "stream",
-            dict: val,
-            rawData: this.buf.subarray(tok.pos, streamEnd),
-          },
-        };
-      }
-      tok.pos = saved;
+      const stream = this.readOptionalStream(tok, val);
+      if (stream) return { num, gen, val: stream };
     }
     return { num, gen, val: val ?? null };
+  }
+
+  private loadObjectStream(
+    objStmNum: number,
+    seen: Set<number>,
+  ): Map<number, PdfVal> {
+    const cached = this.objStmCache.get(objStmNum);
+    if (cached) return cached;
+    const stmMap = new Map<number, PdfVal>();
+    this.objStmCache.set(objStmNum, stmMap);
+    const stmObj = asStream(this.getObject(objStmNum, seen));
+    if (!stmObj) return stmMap;
+    const decoded = this.decodeStream(stmObj);
+    const n = asNum(this.resolve(dictGet(stmObj.dict, "N"))) ?? 0;
+    const first = asNum(this.resolve(dictGet(stmObj.dict, "First"))) ?? 0;
+    const headerTok = new PdfTokenizer(decoded.subarray(0, first), 0);
+    const pairs: { objNum: number; relOffset: number }[] = [];
+    for (let i = 0; i < n; i++) {
+      const on = headerTok.readValue();
+      const off = headerTok.readValue();
+      if (typeof on === "number" && typeof off === "number") {
+        pairs.push({ objNum: on, relOffset: off });
+      }
+    }
+    for (const pair of pairs) {
+      const bodyTok = new PdfTokenizer(decoded, first + pair.relOffset);
+      stmMap.set(pair.objNum, bodyTok.readValue() ?? null);
+    }
+    return stmMap;
   }
 
   getObject(num: number, seen = new Set<number>()): PdfVal {
@@ -321,41 +422,10 @@ export class PdfDocumentParser {
     seen.add(num);
     const entry = this.xref.get(num);
     if (!entry) return null;
-    if (entry.type === "uncompressed") {
-      const val = this.readIndirectAt(entry.offset)?.val ?? null;
-      this.cache.set(num, val);
-      return val;
-    }
-    let stmMap = this.objStmCache.get(entry.objStm);
-    if (!stmMap) {
-      stmMap = new Map();
-      this.objStmCache.set(entry.objStm, stmMap);
-      const stmObj = this.getObject(entry.objStm, seen);
-      if (
-        stmObj &&
-        typeof stmObj === "object" &&
-        !Array.isArray(stmObj) &&
-        stmObj.kind === "stream"
-      ) {
-        const decoded = this.decodeStream(stmObj);
-        const n = asNum(this.resolve(dictGet(stmObj.dict, "N"))) ?? 0;
-        const first = asNum(this.resolve(dictGet(stmObj.dict, "First"))) ?? 0;
-        const headerTok = new PdfTokenizer(decoded.subarray(0, first), 0);
-        const pairs: { objNum: number; relOffset: number }[] = [];
-        for (let i = 0; i < n; i++) {
-          const on = headerTok.readValue();
-          const off = headerTok.readValue();
-          if (typeof on === "number" && typeof off === "number") {
-            pairs.push({ objNum: on, relOffset: off });
-          }
-        }
-        for (const pair of pairs) {
-          const bodyTok = new PdfTokenizer(decoded, first + pair.relOffset);
-          stmMap.set(pair.objNum, bodyTok.readValue() ?? null);
-        }
-      }
-    }
-    const val = stmMap.get(num) ?? null;
+    const val =
+      entry.type === "uncompressed"
+        ? (this.readIndirectAt(entry.offset)?.val ?? null)
+        : (this.loadObjectStream(entry.objStm, seen).get(num) ?? null);
     this.cache.set(num, val);
     return val;
   }
@@ -368,51 +438,42 @@ export class PdfDocumentParser {
     return ref ? this.getObject(ref.num, seen) : val;
   }
 
+  private resolveStreamFilters(filterVal: PdfVal | undefined): string[] {
+    if (Array.isArray(filterVal)) {
+      return filterVal.map((f) => asName(this.resolve(f)) ?? "");
+    }
+    if (!filterVal) return [];
+    return [asName(filterVal) ?? ""];
+  }
+
   decodeStream(stream: PdfStream): Buffer {
     const filterVal = this.resolve(dictGet(stream.dict, "Filter"));
     const parmsVal = this.resolve(dictGet(stream.dict, "DecodeParms"));
-    const filters = Array.isArray(filterVal)
-      ? filterVal.map((f) => asName(this.resolve(f)) ?? "")
-      : filterVal
-        ? [asName(filterVal) ?? ""]
-        : [];
+    const filters = this.resolveStreamFilters(filterVal);
     const parmsList = Array.isArray(parmsVal)
       ? parmsVal.map((p) => asDict(this.resolve(p)))
       : [asDict(parmsVal)];
 
     let data: Buffer = Buffer.from(stream.rawData);
     for (let i = 0; i < filters.length; i++) {
-      const f = filters[i];
-      if (!f) continue;
-      if (f === "FlateDecode" || f === "Fl") {
-        try {
-          data = zlib.inflateSync(data);
-        } catch {
-          try {
-            data = zlib.inflateRawSync(data);
-          } catch {
-            return data;
-          }
+      switch (filters[i]) {
+        case "FlateDecode":
+        case "Fl": {
+          const decoded = decodeFlateStream(data, parmsList[i]);
+          if (!decoded) return data;
+          data = decoded;
+          break;
         }
-        const parms = parmsList[i];
-        const predictor = asNum(dictGet(parms, "Predictor")) ?? 1;
-        if (predictor > 1) {
-          data = applyPngPredictor(
-            data,
-            predictor,
-            asNum(dictGet(parms, "Columns")) ?? 1,
-            asNum(dictGet(parms, "Colors")) ?? 1,
-            asNum(dictGet(parms, "BitsPerComponent")) ?? 8,
-          );
-        }
-      } else if (f === "ASCIIHexDecode" || f === "AHx") {
-        const clean = data
-          .toString("latin1")
-          .replace(/\s+/g, "")
-          .replace(/>.*$/, "");
-        data = Buffer.from(clean.length % 2 ? clean + "0" : clean, "hex");
-      } else if (f === "ASCII85Decode" || f === "A85") {
-        data = ascii85Decode(data);
+        case "ASCIIHexDecode":
+        case "AHx":
+          data = decodeAsciiHex(data);
+          break;
+        case "ASCII85Decode":
+        case "A85":
+          data = ascii85Decode(data);
+          break;
+        default:
+          break;
       }
     }
     return data;

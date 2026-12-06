@@ -52,49 +52,57 @@ interface RawBboxLine {
   fontSize: number;
 }
 
+function compareByYThenX(a: RawBboxLine, b: RawBboxLine): number {
+  return Math.abs(a.yMin - b.yMin) > 2 ? a.yMin - b.yMin : a.xMin - b.xMin;
+}
+
+function findSameLineMergeTarget(
+  merged: RawBboxLine[],
+  cur: RawBboxLine,
+): RawBboxLine | undefined {
+  const curH = Math.max(1, cur.yMax - cur.yMin);
+  for (let i = merged.length - 1; i >= 0; i--) {
+    const cand = merged[i];
+    const candH = Math.max(1, cand.yMax - cand.yMin);
+    const overlap =
+      Math.min(cand.yMax, cur.yMax) - Math.max(cand.yMin, cur.yMin);
+    const minH = Math.min(candH, curH);
+    if (overlap < minH * 0.55) continue;
+    const [left, right] = cand.xMin <= cur.xMin ? [cand, cur] : [cur, cand];
+    const gap = right.xMin - left.xMax;
+    if (gap >= -minH * 0.5 && gap <= Math.max(18, minH * 1.4)) {
+      return cand;
+    }
+  }
+  return undefined;
+}
+
+function mergeRunIntoTarget(target: RawBboxLine, cur: RawBboxLine): void {
+  const [left, right] = target.xMin <= cur.xMin ? [target, cur] : [cur, target];
+  const gap = Math.max(0, right.xMin - left.xMax);
+  const prevCp = left.text.codePointAt(left.text.length - 1) ?? 0;
+  const nextCp = right.text.codePointAt(0) ?? 0;
+  const bothCjk = prevCp >= 0x2e80 && nextCp >= 0x2e80;
+  const sep =
+    !bothCjk || gap > Math.min(left.fontSize, right.fontSize) * 0.65 ? " " : "";
+  target.text = `${left.text}${sep}${right.text}`.trim();
+  target.xMin = Math.min(left.xMin, right.xMin);
+  target.xMax = Math.max(left.xMax, right.xMax);
+  target.yMin = Math.min(left.yMin, right.yMin);
+  target.yMax = Math.max(left.yMax, right.yMax);
+  target.fontSize = Math.min(left.fontSize, right.fontSize);
+}
+
 function mergeFragmentedSameLineRuns(lines: RawBboxLine[]): RawBboxLine[] {
-  const sorted = [...lines].sort((a, b) =>
-    Math.abs(a.yMin - b.yMin) > 2 ? a.yMin - b.yMin : a.xMin - b.xMin,
-  );
+  const sorted = lines.toSorted(compareByYThenX);
   const merged: RawBboxLine[] = [];
   for (const cur of sorted) {
-    const curH = Math.max(1, cur.yMax - cur.yMin);
-    let target: RawBboxLine | undefined;
-    for (let i = merged.length - 1; i >= 0; i--) {
-      const cand = merged[i];
-      const candH = Math.max(1, cand.yMax - cand.yMin);
-      const overlap =
-        Math.min(cand.yMax, cur.yMax) - Math.max(cand.yMin, cur.yMin);
-      const minH = Math.min(candH, curH);
-      if (overlap < minH * 0.55) continue;
-      const left = cand.xMin <= cur.xMin ? cand : cur;
-      const right = cand.xMin <= cur.xMin ? cur : cand;
-      const gap = right.xMin - left.xMax;
-      if (gap >= -minH * 0.5 && gap <= Math.max(18, minH * 1.4)) {
-        target = cand;
-        break;
-      }
-    }
+    const target = findSameLineMergeTarget(merged, cur);
     if (!target) {
       merged.push({ ...cur });
       continue;
     }
-    const left = target.xMin <= cur.xMin ? target : cur;
-    const right = target.xMin <= cur.xMin ? cur : target;
-    const gap = Math.max(0, right.xMin - left.xMax);
-    const prevCp = left.text.codePointAt(left.text.length - 1) ?? 0;
-    const nextCp = right.text.codePointAt(0) ?? 0;
-    const bothCjk = prevCp >= 0x2e80 && nextCp >= 0x2e80;
-    const sep =
-      !bothCjk || gap > Math.min(left.fontSize, right.fontSize) * 0.65
-        ? " "
-        : "";
-    target.text = `${left.text}${sep}${right.text}`.trim();
-    target.xMin = Math.min(left.xMin, right.xMin);
-    target.xMax = Math.max(left.xMax, right.xMax);
-    target.yMin = Math.min(left.yMin, right.yMin);
-    target.yMax = Math.max(left.yMax, right.yMax);
-    target.fontSize = Math.min(left.fontSize, right.fontSize);
+    mergeRunIntoTarget(target, cur);
   }
   return merged;
 }
@@ -109,7 +117,7 @@ function findColumnGutter(
   const minGap = Math.max(16, pageWidth * 0.03);
   const candidates = Array.from(
     new Set(lines.map((l) => l.xMax).filter((x) => x >= minCut && x <= maxCut)),
-  ).sort((a, b) => a - b);
+  ).toSorted((a, b) => a - b);
 
   let bestCut: number | undefined;
   let bestScore = 0;
@@ -140,53 +148,62 @@ function findColumnGutter(
   return bestCut;
 }
 
-function orderLinesIntoColumnFlows(
+function splitIntoHorizontalBands(
   lines: RawBboxLine[],
   pageWidth: number,
-): { line: RawBboxLine; flowIndex: number }[] {
-  const byY = [...lines].sort((a, b) =>
-    Math.abs(a.yMin - b.yMin) > 2 ? a.yMin - b.yMin : a.xMin - b.xMin,
-  );
+): RawBboxLine[][] {
+  const byY = lines.toSorted(compareByYThenX);
   const bands: RawBboxLine[][] = [];
   let curBand: RawBboxLine[] = [];
-  const flushBand = () => {
-    if (curBand.length) {
-      bands.push(curBand);
-      curBand = [];
-    }
-  };
   for (const line of byY) {
     const spansCenter =
       line.xMin < pageWidth * 0.4 && line.xMax > pageWidth * 0.52;
     if (spansCenter) {
-      flushBand();
+      if (curBand.length) {
+        bands.push(curBand);
+        curBand = [];
+      }
       bands.push([line]);
     } else {
       curBand.push(line);
     }
   }
-  flushBand();
+  if (curBand.length) bands.push(curBand);
+  return bands;
+}
 
+function appendSortedFlow(
+  ordered: { line: RawBboxLine; flowIndex: number }[],
+  bandLines: RawBboxLine[],
+  flowIndex: number,
+): void {
+  for (const line of bandLines.toSorted((a, b) => a.yMin - b.yMin)) {
+    ordered.push({ line, flowIndex });
+  }
+}
+
+function orderLinesIntoColumnFlows(
+  lines: RawBboxLine[],
+  pageWidth: number,
+): { line: RawBboxLine; flowIndex: number }[] {
+  const bands = splitIntoHorizontalBands(lines, pageWidth);
   const ordered: { line: RawBboxLine; flowIndex: number }[] = [];
   let flowIndex = 0;
   for (const band of bands) {
     const gutter = findColumnGutter(band, pageWidth);
     if (gutter !== undefined) {
-      const left = band
-        .filter((l) => l.xMax <= gutter)
-        .sort((a, b) => a.yMin - b.yMin);
-      const right = band
-        .filter((l) => l.xMin >= gutter)
-        .sort((a, b) => a.yMin - b.yMin);
-      const leftFlow = flowIndex++;
-      for (const l of left) ordered.push({ line: l, flowIndex: leftFlow });
-      const rightFlow = flowIndex++;
-      for (const l of right) ordered.push({ line: l, flowIndex: rightFlow });
+      appendSortedFlow(
+        ordered,
+        band.filter((l) => l.xMax <= gutter),
+        flowIndex++,
+      );
+      appendSortedFlow(
+        ordered,
+        band.filter((l) => l.xMin >= gutter),
+        flowIndex++,
+      );
     } else {
-      const f = flowIndex++;
-      for (const l of band.sort((a, b) => a.yMin - b.yMin)) {
-        ordered.push({ line: l, flowIndex: f });
-      }
+      appendSortedFlow(ordered, band, flowIndex++);
     }
   }
   return ordered;

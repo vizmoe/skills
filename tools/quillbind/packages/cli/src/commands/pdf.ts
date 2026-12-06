@@ -67,8 +67,95 @@ function parsePreviewFormat(
   return raw;
 }
 
+function parseShardFormat(raw: string | undefined): "md" | "json" {
+  const fmt = raw ?? "md";
+  if (fmt !== "md" && fmt !== "json") {
+    fail("ARGUMENT_CONFLICT", "--format must be md or json");
+  }
+  return fmt;
+}
+
+function parseUpscale(raw: string | undefined): 1 | 2 | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === "1") return 1;
+  if (raw === "2") return 2;
+  fail("ARGUMENT_CONFLICT", "--upscale supports 1 or 2 only");
+}
+
+function parseDeskew(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) {
+    fail("ARGUMENT_CONFLICT", "--deskew must be a number");
+  }
+  return value;
+}
+
+async function runPdfLedger(
+  ctx: CliContext,
+  action: string,
+): Promise<CommandResult> {
+  const { values, positionals } = ctx;
+  const ledgerTarget = required(positionals[3], "base spec or ledger path");
+  if (action === "init") {
+    return {
+      output: await initPdfLedger(
+        ledgerTarget,
+        required(values.output, "--output"),
+        { renderManifest: values["render-manifest"] },
+      ),
+    };
+  }
+  if (action === "sync") {
+    return {
+      output: await syncPdfLedger(ledgerTarget, {
+        shards: values.shards,
+        spec: values.spec,
+        verification: values.verification,
+        renderManifest: values["render-manifest"],
+        blockedPages: values["blocked-pages"],
+        output: values.output,
+      }),
+    };
+  }
+  if (action === "status") {
+    return { output: await getPdfLedgerStatus(ledgerTarget) };
+  }
+  return fail(
+    "COMMAND_UNKNOWN",
+    `Unknown pdf ledger action "${action}"; use init, sync or status`,
+  );
+}
+
+async function runBuildEpubFromPdf(
+  ctx: CliContext,
+  target: string,
+): Promise<CommandResult> {
+  const { values, parsedTheme, signal } = ctx;
+  const glossary = values.glossary
+    ? await readZhconvertGlossaryFile(values.glossary)
+    : undefined;
+  return {
+    output: await buildEpubFromPdfSpec(
+      target,
+      required(values.output, "--output"),
+      {
+        theme: parsedTheme,
+        verification: values.verification,
+        renderManifest: values["render-manifest"],
+        release: values.release,
+        to: values.to ? conversionTarget(values.to) : undefined,
+        glossary,
+        online: values.online,
+        reports: values.reports,
+        signal,
+      },
+    ),
+  };
+}
+
 export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
-  const { values, positionals, subcommand, third, parsedTheme, signal } = ctx;
+  const { values, subcommand, third, parsedTheme, signal } = ctx;
   const target = required(
     third,
     "PDF, spec, ledger, crop-plan or work-dir path",
@@ -115,16 +202,13 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
         }),
       };
     case "shard-init": {
-      const fmt = values.format ?? "md";
-      if (fmt !== "md" && fmt !== "json") {
-        fail("ARGUMENT_CONFLICT", "--format must be md or json");
-      }
+      const format = parseShardFormat(values.format);
       return {
         output: await initPdfShards(
           target,
           required(values.output, "--output"),
           {
-            format: fmt,
+            format,
             renderManifest: values["render-manifest"],
             includeOcrDraft: values["include-ocr-draft"],
           },
@@ -160,38 +244,8 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
           required(values.output, "--output"),
         ),
       };
-    case "ledger": {
-      const action = target;
-      const ledgerTarget = required(positionals[3], "base spec or ledger path");
-      if (action === "init") {
-        return {
-          output: await initPdfLedger(
-            ledgerTarget,
-            required(values.output, "--output"),
-            { renderManifest: values["render-manifest"] },
-          ),
-        };
-      }
-      if (action === "sync") {
-        return {
-          output: await syncPdfLedger(ledgerTarget, {
-            shards: values.shards,
-            spec: values.spec,
-            verification: values.verification,
-            renderManifest: values["render-manifest"],
-            blockedPages: values["blocked-pages"],
-            output: values.output,
-          }),
-        };
-      }
-      if (action === "status") {
-        return { output: await getPdfLedgerStatus(ledgerTarget) };
-      }
-      return fail(
-        "COMMAND_UNKNOWN",
-        `Unknown pdf ledger action "${action}"; use init, sync or status`,
-      );
-    }
+    case "ledger":
+      return runPdfLedger(ctx, target);
     case "crop-figures":
       return {
         output: await cropPdfFigures(
@@ -212,19 +266,8 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
         }),
       };
     case "enhance-image": {
-      const upscaleVal =
-        values.upscale === undefined
-          ? undefined
-          : values.upscale === "1"
-            ? 1
-            : values.upscale === "2"
-              ? 2
-              : fail("ARGUMENT_CONFLICT", "--upscale supports 1 or 2 only");
-      const deskewVal =
-        values.deskew === undefined ? undefined : Number(values.deskew);
-      if (deskewVal !== undefined && !Number.isFinite(deskewVal)) {
-        fail("ARGUMENT_CONFLICT", "--deskew must be a number");
-      }
+      const upscaleVal = parseUpscale(values.upscale);
+      const deskewVal = parseDeskew(values.deskew);
       return {
         output: await enhancePdfImage(
           target,
@@ -242,28 +285,8 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
         ),
       };
     }
-    case "build-epub": {
-      const glossary = values.glossary
-        ? await readZhconvertGlossaryFile(values.glossary)
-        : undefined;
-      return {
-        output: await buildEpubFromPdfSpec(
-          target,
-          required(values.output, "--output"),
-          {
-            theme: parsedTheme,
-            verification: values.verification,
-            renderManifest: values["render-manifest"],
-            release: values.release,
-            to: values.to ? conversionTarget(values.to) : undefined,
-            glossary,
-            online: values.online,
-            reports: values.reports,
-            signal,
-          },
-        ),
-      };
-    }
+    case "build-epub":
+      return runBuildEpubFromPdf(ctx, target);
     case "repair-ocr":
       return {
         output: await repairScannedPdf(

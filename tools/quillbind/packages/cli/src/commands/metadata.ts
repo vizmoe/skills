@@ -48,49 +48,33 @@ export const METADATA_HELP = [
   "quillbind metadata cover-adopt <file.epub|file.cbz> --image original.jpg|original.png --plan plan.json --output covered.epub|covered.cbz",
 ] as const;
 
-const FILE_METADATA_SUBCOMMANDS = new Set([
-  "bibliography-audit",
-  "bibliography-clean",
-  "tags-audit",
-  "tags-apply",
-  "ratings-audit",
-  "ratings-clean",
-  "series-audit",
-  "series-normalize",
-  "cover-audit",
-  "cover-adopt",
-]);
-
-const FILE_METADATA_WRITE_SUBCOMMANDS = new Set([
-  "bibliography-clean",
-  "tags-apply",
-  "ratings-clean",
-  "series-normalize",
-  "cover-adopt",
+const FILE_METADATA_ALLOWED_OPTIONS: ReadonlyMap<
+  string,
+  ReadonlySet<string>
+> = new Map([
+  ["bibliography-audit", new Set(["json", "output"])],
+  ["bibliography-clean", new Set(["json", "output", "plan"])],
+  ["tags-audit", new Set(["json", "output", "vocabulary", "decisions"])],
+  ["tags-apply", new Set(["json", "output", "plan", "vocabulary"])],
+  ["ratings-audit", new Set(["json", "output"])],
+  ["ratings-clean", new Set(["json", "output", "plan"])],
+  ["series-audit", new Set(["json", "output"])],
+  ["series-normalize", new Set(["json", "output", "plan"])],
+  ["cover-audit", new Set(["json", "output", "image"])],
+  ["cover-adopt", new Set(["json", "output", "plan", "image"])],
 ]);
 
 export async function runMetadataCommand(
   ctx: CliContext,
 ): Promise<CommandResult> {
   const { values, positionals, subcommand, third, signal } = ctx;
-  if (subcommand && FILE_METADATA_SUBCOMMANDS.has(subcommand)) {
-    const allowed = new Set([
-      "json",
-      "output",
-      ...(FILE_METADATA_WRITE_SUBCOMMANDS.has(subcommand) ? ["plan"] : []),
-      ...(subcommand === "tags-audit" || subcommand === "tags-apply"
-        ? ["vocabulary"]
-        : []),
-      ...(subcommand === "tags-audit" ? ["decisions"] : []),
-      ...(subcommand === "cover-audit" || subcommand === "cover-adopt"
-        ? ["image"]
-        : []),
-    ]);
+  const fileAllowed = FILE_METADATA_ALLOWED_OPTIONS.get(subcommand ?? "");
+  if (fileAllowed) {
     assertOnlyOptions(
       values,
       positionals,
       3,
-      allowed,
+      fileAllowed,
       "File metadata operations accept one ebook, --output, --plan for writes, --vocabulary/--decisions for tags and --image for covers only",
     );
   }

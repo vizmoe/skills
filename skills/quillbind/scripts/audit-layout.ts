@@ -7,6 +7,139 @@ import {
 } from "./audit-shared.ts";
 
 const SHA256_RE = /^[a-f0-9]{64}$/u;
+const QA_VERSION_FIELDS = [
+  "toolVersion",
+  "epubcheckVersion",
+  "chromiumVersion",
+] as const;
+const VALID_IMAGE_LAYOUT_STATUSES = new Set(["pass", "fail", "not-run"]);
+
+function stringOrEmpty(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function isValidMatchingSha(
+  actual: string,
+  expectedValues: Array<string | undefined>,
+): boolean {
+  if (!SHA256_RE.test(actual)) return false;
+  return expectedValues.every((expected) => !expected || actual === expected);
+}
+
+async function resolveQaReuseReport(
+  rawQaReuse: Record<string, unknown>,
+  loadedImportRep: Record<string, unknown> | null,
+  label: string,
+): Promise<
+  | { ok: true; report: Record<string, unknown> }
+  | { ok: false; issues: AuditIssue[] }
+> {
+  if (typeof rawQaReuse.sourceReport !== "string") {
+    if (!loadedImportRep) {
+      return {
+        ok: false,
+        issues: [{ code: "QA_REUSE_REPORT_MISSING", item: label }],
+      };
+    }
+    return { ok: true, report: loadedImportRep };
+  }
+  const loaded = await readEvidenceJson(rawQaReuse.sourceReport);
+  if (!loaded.ok) {
+    return {
+      ok: false,
+      issues: [
+        {
+          code: "QA_REUSE_REPORT_MISSING",
+          item: label,
+          path: rawQaReuse.sourceReport,
+        },
+      ],
+    };
+  }
+  return { ok: true, report: loaded.value };
+}
+
+function auditQaReuseHashes(
+  ev: Record<string, unknown>,
+  report: Record<string, unknown>,
+  rawQaReuse: Record<string, unknown>,
+  expectedFinalSha: string | undefined,
+  label: string,
+): AuditIssue[] {
+  const issues: AuditIssue[] = [];
+  const evSha = stringOrEmpty(ev.outputSha256);
+  const repSha = stringOrEmpty(report.outputSha256);
+  const claimSha = optionalString(rawQaReuse.outputSha256);
+  if (!isValidMatchingSha(evSha, [repSha, expectedFinalSha, claimSha])) {
+    issues.push({
+      code: "QA_REUSE_HASH_MISMATCH",
+      item: label,
+      expected: expectedFinalSha ?? claimSha ?? repSha,
+      actual: evSha,
+    });
+  }
+  const scenHash = stringOrEmpty(ev.scenarioSetHash);
+  const claimScen = optionalString(rawQaReuse.scenarioSetHash);
+  if (!isValidMatchingSha(scenHash, [claimScen])) {
+    issues.push({
+      code: "QA_REUSE_CONFIG_MISMATCH",
+      item: label,
+      field: "scenarioSetHash",
+    });
+  }
+  return issues;
+}
+
+function auditQaReuseVersions(
+  ev: Record<string, unknown>,
+  rawQaReuse: Record<string, unknown>,
+  label: string,
+): AuditIssue[] {
+  const issues: AuditIssue[] = [];
+  for (const field of QA_VERSION_FIELDS) {
+    const actual = stringOrEmpty(ev[field]).trim();
+    const expected = optionalString(rawQaReuse[field])?.trim();
+    if (!actual || (expected && actual !== expected)) {
+      issues.push({
+        code: "QA_REUSE_VERSION_MISMATCH",
+        item: label,
+        field,
+        ...(expected ? { expected } : {}),
+        actual,
+      });
+    }
+  }
+  return issues;
+}
+
+async function auditQaReuseReportFile(
+  reportPath: unknown,
+  expectedFinalSha: string | undefined,
+  label: string,
+): Promise<AuditIssue[]> {
+  if (typeof reportPath !== "string" || !reportPath.trim()) {
+    return [];
+  }
+  const qaLoaded = await readEvidenceJson(reportPath);
+  const shaMismatch =
+    Boolean(expectedFinalSha) &&
+    qaLoaded.ok &&
+    qaLoaded.value.artifactSha256 !== expectedFinalSha;
+  if (!qaLoaded.ok || qaLoaded.value.status !== "pass" || shaMismatch) {
+    return [
+      {
+        code: "QA_REUSE_HASH_MISMATCH",
+        item: label,
+        path: reportPath,
+      },
+    ];
+  }
+  return [];
+}
 
 export async function auditPdfQaReuse(
   rawQaReuse: unknown,
@@ -18,24 +151,15 @@ export async function auditPdfQaReuse(
   if (!object(rawQaReuse)) {
     return [{ code: "QA_REUSE_INVALID", item: label }];
   }
-  let report: Record<string, unknown> | null = loadedImportRep;
-  if (typeof rawQaReuse.sourceReport === "string") {
-    const loaded = await readEvidenceJson(rawQaReuse.sourceReport);
-    if (!loaded.ok) {
-      return [
-        {
-          code: "QA_REUSE_REPORT_MISSING",
-          item: label,
-          path: rawQaReuse.sourceReport,
-        },
-      ];
-    }
-    report = loaded.value;
-  }
-  if (!report) {
-    return [{ code: "QA_REUSE_REPORT_MISSING", item: label }];
-  }
-  const ev = object(report.qaEvidence) ? report.qaEvidence : null;
+  const resolved = await resolveQaReuseReport(
+    rawQaReuse,
+    loadedImportRep,
+    label,
+  );
+  if (!resolved.ok) return resolved.issues;
+  const ev = object(resolved.report.qaEvidence)
+    ? resolved.report.qaEvidence
+    : null;
   if (!ev) {
     return [{ code: "QA_REUSE_EVIDENCE_MISSING", item: label }];
   }
@@ -48,73 +172,17 @@ export async function auditPdfQaReuse(
       reusable: ev.reusable,
     });
   }
-  const evSha = typeof ev.outputSha256 === "string" ? ev.outputSha256 : "";
-  const repSha =
-    typeof report.outputSha256 === "string" ? report.outputSha256 : "";
-  const claimSha =
-    typeof rawQaReuse.outputSha256 === "string"
-      ? rawQaReuse.outputSha256
-      : undefined;
-  if (
-    !SHA256_RE.test(evSha) ||
-    (repSha && evSha !== repSha) ||
-    (expectedFinalSha && evSha !== expectedFinalSha) ||
-    (claimSha && evSha !== claimSha)
-  ) {
-    issues.push({
-      code: "QA_REUSE_HASH_MISMATCH",
-      item: label,
-      expected: expectedFinalSha ?? claimSha ?? repSha,
-      actual: evSha,
-    });
-  }
-  const scenHash =
-    typeof ev.scenarioSetHash === "string" ? ev.scenarioSetHash : "";
-  const claimScen =
-    typeof rawQaReuse.scenarioSetHash === "string"
-      ? rawQaReuse.scenarioSetHash
-      : undefined;
-  if (!SHA256_RE.test(scenHash) || (claimScen && scenHash !== claimScen)) {
-    issues.push({
-      code: "QA_REUSE_CONFIG_MISMATCH",
-      item: label,
-      field: "scenarioSetHash",
-    });
-  }
-  for (const field of [
-    "toolVersion",
-    "epubcheckVersion",
-    "chromiumVersion",
-  ] as const) {
-    const actual = typeof ev[field] === "string" ? ev[field].trim() : "";
-    const expected =
-      typeof rawQaReuse[field] === "string"
-        ? rawQaReuse[field].trim()
-        : undefined;
-    if (!actual || (expected && actual !== expected)) {
-      issues.push({
-        code: "QA_REUSE_VERSION_MISMATCH",
-        item: label,
-        field,
-        ...(expected ? { expected } : {}),
-        actual,
-      });
-    }
-  }
-  if (typeof ev.reportPath === "string" && ev.reportPath.trim()) {
-    const qaLoaded = await readEvidenceJson(ev.reportPath);
-    if (
-      !qaLoaded.ok ||
-      qaLoaded.value.status !== "pass" ||
-      (expectedFinalSha && qaLoaded.value.artifactSha256 !== expectedFinalSha)
-    ) {
-      issues.push({
-        code: "QA_REUSE_HASH_MISMATCH",
-        item: label,
-        path: ev.reportPath,
-      });
-    }
-  }
+  issues.push(
+    ...auditQaReuseHashes(
+      ev,
+      resolved.report,
+      rawQaReuse,
+      expectedFinalSha,
+      label,
+    ),
+    ...auditQaReuseVersions(ev, rawQaReuse, label),
+    ...(await auditQaReuseReportFile(ev.reportPath, expectedFinalSha, label)),
+  );
   return issues;
 }
 
@@ -133,6 +201,36 @@ function checkNonNegativeInt(
   }
 }
 
+function auditImageLayoutHazards(
+  hazards: unknown,
+  reportStatus: string,
+  label: string,
+  imageLayoutRules: ImageLayoutRules,
+): AuditIssue[] {
+  if (hazards === undefined) return [];
+  if (!strings(hazards)) {
+    return [{ code: "IMAGE_LAYOUT_CHECK_INVALID", item: label }];
+  }
+  const issues: AuditIssue[] = [];
+  for (const code of hazards) {
+    if (!Object.hasOwn(imageLayoutRules.hazards, code)) {
+      issues.push({
+        code: "IMAGE_LAYOUT_CHECK_INVALID",
+        item: label,
+        hazard: code,
+      });
+    }
+  }
+  if (reportStatus === "completed" && hazards.length > 0) {
+    issues.push({
+      code: "IMAGE_LAYOUT_HAZARDS_UNRESOLVED",
+      item: label,
+      hazards,
+    });
+  }
+  return issues;
+}
+
 export function auditItemImageLayoutEvidence(
   item: Record<string, unknown>,
   reportStatus: string,
@@ -146,9 +244,8 @@ export function auditItemImageLayoutEvidence(
   const checkObj = item.imageLayoutCheck;
   const issues: AuditIssue[] = [];
   if (
-    checkObj.status !== "pass" &&
-    checkObj.status !== "fail" &&
-    checkObj.status !== "not-run"
+    typeof checkObj.status !== "string" ||
+    !VALID_IMAGE_LAYOUT_STATUSES.has(checkObj.status)
   ) {
     issues.push({
       code: "IMAGE_LAYOUT_CHECK_INVALID",
@@ -156,28 +253,14 @@ export function auditItemImageLayoutEvidence(
       status: formatUnknownValue(checkObj.status),
     });
   }
-  if (checkObj.hazards !== undefined) {
-    if (!strings(checkObj.hazards)) {
-      issues.push({ code: "IMAGE_LAYOUT_CHECK_INVALID", item: label });
-    } else {
-      for (const code of checkObj.hazards) {
-        if (!Object.hasOwn(imageLayoutRules.hazards, code)) {
-          issues.push({
-            code: "IMAGE_LAYOUT_CHECK_INVALID",
-            item: label,
-            hazard: code,
-          });
-        }
-      }
-      if (reportStatus === "completed" && checkObj.hazards.length > 0) {
-        issues.push({
-          code: "IMAGE_LAYOUT_HAZARDS_UNRESOLVED",
-          item: label,
-          hazards: checkObj.hazards,
-        });
-      }
-    }
-  }
+  issues.push(
+    ...auditImageLayoutHazards(
+      checkObj.hazards,
+      reportStatus,
+      label,
+      imageLayoutRules,
+    ),
+  );
   checkNonNegativeInt(
     checkObj.paginatedOverlaps,
     label,

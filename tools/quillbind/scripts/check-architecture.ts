@@ -113,8 +113,13 @@ const SKIP_DIRS = new Set([
   "playwright-report",
 ]);
 
-const RELATIVE_IMPORT_RE =
-  /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\sfrom\s+)?["'](\.\.?\/[^"']+)["']/gu;
+const IMPORT_START_RE =
+  /^[ \t]*(?:import[ \t*{]|export[ \t]+(?:type[ \t]+)?[*{])/u;
+const SIDE_EFFECT_IMPORT_RE = /^[ \t]*import[ \t]+["']([^"']+)["']/u;
+const FROM_SPECIFIER_RE = /\bfrom[ \t]+["']([^"']+)["']/u;
+const TRAILING_FROM_RE = /\bfrom[ \t]*$/u;
+const BARE_SPECIFIER_RE = /^[ \t]*["']([^"']+)["']/u;
+const CORE_SRC_PREFIX = "tools/quillbind/packages/core/src/";
 const ANY_USAGE_RE = /(?:[:<,]|\bas\b)\s*any\b/u;
 const TS_SUPPRESSION_RE = /@ts-(?:ignore|expect-error|nocheck)\b/u;
 const ESLINT_DISABLE_RE = /eslint-disable/u;
@@ -132,18 +137,19 @@ async function listTsFiles(dirPath: string): Promise<string[]> {
   } catch {
     return [];
   }
-  const out: string[] = [];
-  const entries = await fs.readdir(dirPath, { withFileTypes: true });
-  for (const entry of entries) {
-    if (SKIP_DIRS.has(entry.name)) continue;
-    const full = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...(await listTsFiles(full)));
-    } else if (entry.isFile() && entry.name.endsWith(".ts")) {
-      out.push(full);
-    }
-  }
-  return out.sort();
+  const entries = (await fs.readdir(dirPath, { withFileTypes: true })).filter(
+    (entry) => !SKIP_DIRS.has(entry.name),
+  );
+  const directFiles = entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".ts"))
+    .map((entry) => path.join(dirPath, entry.name));
+  const subDirs = entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => listTsFiles(path.join(dirPath, entry.name)));
+  const nestedFiles = (await Promise.all(subDirs)).flat();
+  return [...directFiles, ...nestedFiles].sort((a, b) =>
+    a.localeCompare(b, "en"),
+  );
 }
 
 function toRepoPosix(repoRoot: string, filePath: string): string {
@@ -156,13 +162,49 @@ function stripCommentsForScan(source: string): string {
     .replace(/(^|[^:\\])\/\/[^\n]*/gu, "$1");
 }
 
+function relativeSpecifier(spec: string | undefined): string | null {
+  if (!spec) return null;
+  return spec.startsWith("./") || spec.startsWith("../") ? spec : null;
+}
+
+function matchImportLine(
+  line: string,
+  state: { inStatement: boolean; expectingSpecifier: boolean },
+): string | null {
+  if (state.expectingSpecifier) {
+    state.expectingSpecifier = false;
+    state.inStatement = false;
+    return relativeSpecifier(BARE_SPECIFIER_RE.exec(line)?.[1]);
+  }
+  const sideEffect = SIDE_EFFECT_IMPORT_RE.exec(line)?.[1];
+  if (sideEffect !== undefined) {
+    state.inStatement = false;
+    return relativeSpecifier(sideEffect);
+  }
+  if (!state.inStatement && !IMPORT_START_RE.test(line)) return null;
+  state.inStatement = true;
+  const fromSpec = FROM_SPECIFIER_RE.exec(line)?.[1];
+  if (fromSpec !== undefined) {
+    state.inStatement = false;
+    return relativeSpecifier(fromSpec);
+  }
+  if (line.includes(";")) {
+    state.inStatement = false;
+  } else if (TRAILING_FROM_RE.test(line)) {
+    state.expectingSpecifier = true;
+  }
+  return null;
+}
+
 function extractRelativeImports(source: string): string[] {
   const cleaned = stripCommentsForScan(source);
-  const specifiers: string[] = [];
-  for (const match of cleaned.matchAll(RELATIVE_IMPORT_RE)) {
-    if (match[1]) specifiers.push(match[1]);
+  const specifiers = new Set<string>();
+  const state = { inStatement: false, expectingSpecifier: false };
+  for (const line of cleaned.split(/\r?\n/u)) {
+    const spec = matchImportLine(line, state);
+    if (spec) specifiers.add(spec);
   }
-  return [...new Set(specifiers)].sort();
+  return [...specifiers].sort((a, b) => a.localeCompare(b, "en"));
 }
 
 function resolveRelativeTsTarget(
@@ -201,7 +243,7 @@ function findImportCycles(graph: ReadonlyMap<string, string[]>): string[][] {
       if (active.has(next)) {
         const start = stack.indexOf(next);
         const loop = stack.slice(start);
-        const minNode = [...loop].sort()[0]!;
+        const minNode = [...loop].sort((a, b) => a.localeCompare(b, "en"))[0]!;
         const minIdx = loop.indexOf(minNode);
         const canonical = [...loop.slice(minIdx), ...loop.slice(0, minIdx)];
         const key = canonical.join(" -> ");
@@ -217,17 +259,68 @@ function findImportCycles(graph: ReadonlyMap<string, string[]>): string[][] {
     active.delete(node);
   };
 
-  for (const node of [...graph.keys()].sort()) {
+  for (const node of [...graph.keys()].sort((a, b) =>
+    a.localeCompare(b, "en"),
+  )) {
     if (!visited.has(node)) dfs(node);
   }
   return cycles;
 }
 
 function extractStringArray(source: string, key: string): string[] {
-  const re = new RegExp(`${key}\\s*:\\s*\\[([\\s\\S]*?)\\]`, "u");
+  const re = new RegExp(String.raw`${key}\s*:\s*\[([\s\S]*?)\]`, "u");
   const match = re.exec(source);
   if (!match?.[1]) return [];
   return [...match[1].matchAll(/["']([^"']+)["']/gu)].map((m) => m[1]!);
+}
+
+function checkCoreImportLayer(
+  relFile: string,
+  spec: string,
+  target: string | null,
+  policy: ArchitecturePolicy,
+  findings: ArchitectureFinding[],
+): void {
+  const coreRel = relFile.slice(CORE_SRC_PREFIX.length);
+  if (target && !target.startsWith(CORE_SRC_PREFIX)) {
+    findings.push({
+      code: "ARCH_LAYER_VIOLATION",
+      file: relFile,
+      message: `Core module cannot import outside packages/core/src: ${target}`,
+    });
+  }
+  if (coreRel === "errors.ts") {
+    findings.push({
+      code: "ARCH_LAYER_VIOLATION",
+      file: relFile,
+      message: `Foundation leaf errors.ts must have zero internal imports (found "${spec}")`,
+    });
+    return;
+  }
+  if (!target?.startsWith(CORE_SRC_PREFIX)) return;
+  const targetCoreRel = target.slice(CORE_SRC_PREFIX.length);
+  if (policy.foundationCoreModules.has(coreRel)) {
+    if (!policy.foundationCoreModules.has(targetCoreRel)) {
+      findings.push({
+        code: "ARCH_LAYER_VIOLATION",
+        file: relFile,
+        message: `Foundation module "${coreRel}" cannot import non-foundation module "${targetCoreRel}"`,
+      });
+    }
+    return;
+  }
+  const orchestration = policy.orchestrationCoreModules;
+  if (
+    orchestration &&
+    !orchestration.has(coreRel) &&
+    orchestration.has(targetCoreRel)
+  ) {
+    findings.push({
+      code: "ARCH_LAYER_VIOLATION",
+      file: relFile,
+      message: `Domain module "${coreRel}" cannot import orchestration module "${targetCoreRel}"`,
+    });
+  }
 }
 
 function checkCyclesAndLayers(
@@ -238,10 +331,10 @@ function checkCyclesAndLayers(
 ): string[][] {
   const knownFiles = new Set(graphFiles.keys());
   const graph = new Map<string, string[]>();
-  const corePrefix = "tools/quillbind/packages/core/src/";
 
   for (const [relFile, content] of graphFiles.entries()) {
     const absFile = path.join(repoRoot, relFile);
+    const isCoreFile = relFile.startsWith(CORE_SRC_PREFIX);
     const resolvedTargets: string[] = [];
     for (const spec of extractRelativeImports(content)) {
       const target = resolveRelativeTsTarget(
@@ -251,47 +344,8 @@ function checkCyclesAndLayers(
         knownFiles,
       );
       if (target) resolvedTargets.push(target);
-      if (relFile.startsWith(corePrefix)) {
-        const coreRel = relFile.slice(corePrefix.length);
-        if (target && !target.startsWith(corePrefix)) {
-          findings.push({
-            code: "ARCH_LAYER_VIOLATION",
-            file: relFile,
-            message: `Core module cannot import outside packages/core/src: ${target}`,
-          });
-        }
-        if (coreRel === "errors.ts") {
-          findings.push({
-            code: "ARCH_LAYER_VIOLATION",
-            file: relFile,
-            message: `Foundation leaf errors.ts must have zero internal imports (found "${spec}")`,
-          });
-        } else if (
-          policy.foundationCoreModules.has(coreRel) &&
-          target?.startsWith(corePrefix)
-        ) {
-          const targetCoreRel = target.slice(corePrefix.length);
-          if (!policy.foundationCoreModules.has(targetCoreRel)) {
-            findings.push({
-              code: "ARCH_LAYER_VIOLATION",
-              file: relFile,
-              message: `Foundation module "${coreRel}" cannot import non-foundation module "${targetCoreRel}"`,
-            });
-          }
-        } else if (
-          policy.orchestrationCoreModules &&
-          !policy.orchestrationCoreModules.has(coreRel) &&
-          target?.startsWith(corePrefix)
-        ) {
-          const targetCoreRel = target.slice(corePrefix.length);
-          if (policy.orchestrationCoreModules.has(targetCoreRel)) {
-            findings.push({
-              code: "ARCH_LAYER_VIOLATION",
-              file: relFile,
-              message: `Domain module "${coreRel}" cannot import orchestration module "${targetCoreRel}"`,
-            });
-          }
-        }
+      if (isCoreFile) {
+        checkCoreImportLayer(relFile, spec, target, policy, findings);
       }
     }
     graph.set(relFile, resolvedTargets);
@@ -308,40 +362,46 @@ function checkCyclesAndLayers(
   return cycles;
 }
 
-function checkSuppressionsAndSize(
+function scanProdFileSuppressions(
+  relFile: string,
+  content: string,
+  findings: ArchitectureFinding[],
+): number {
+  const lines = content.split(/\r?\n/u);
+  const codeOnly = stripCommentsForScan(content).split(/\r?\n/u);
+  let disableCount = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]!;
+    const codeLine = codeOnly[i] ?? "";
+    if (ESLINT_DISABLE_RE.test(rawLine)) disableCount += 1;
+    if (TS_SUPPRESSION_RE.test(rawLine)) {
+      findings.push({
+        code: "ARCH_PROD_TS_SUPPRESSION",
+        file: relFile,
+        message: `Line ${i + 1}: TypeScript suppression directive forbidden in production code`,
+      });
+    }
+    if (ANY_USAGE_RE.test(codeLine)) {
+      findings.push({
+        code: "ARCH_PROD_ANY",
+        file: relFile,
+        message: `Line ${i + 1}: explicit "any" type/cast forbidden in production code`,
+      });
+    }
+  }
+  return disableCount;
+}
+
+function checkProdSuppressions(
   prodFiles: Map<string, string>,
-  scriptFiles: Map<string, string>,
-  testFiles: Map<string, string>,
   policy: ArchitecturePolicy,
   findings: ArchitectureFinding[],
 ): void {
   const seenDisableCounts = new Map<string, number>();
 
   for (const [relFile, content] of prodFiles.entries()) {
-    const lines = content.split(/\r?\n/u);
-    const codeOnly = stripCommentsForScan(content).split(/\r?\n/u);
-    let disableCount = 0;
-
-    for (let i = 0; i < lines.length; i++) {
-      const rawLine = lines[i]!;
-      const codeLine = codeOnly[i] ?? "";
-      if (ESLINT_DISABLE_RE.test(rawLine)) disableCount += 1;
-      if (TS_SUPPRESSION_RE.test(rawLine)) {
-        findings.push({
-          code: "ARCH_PROD_TS_SUPPRESSION",
-          file: relFile,
-          message: `Line ${i + 1}: TypeScript suppression directive forbidden in production code`,
-        });
-      }
-      if (ANY_USAGE_RE.test(codeLine)) {
-        findings.push({
-          code: "ARCH_PROD_ANY",
-          file: relFile,
-          message: `Line ${i + 1}: explicit "any" type/cast forbidden in production code`,
-        });
-      }
-    }
-
+    const disableCount = scanProdFileSuppressions(relFile, content, findings);
     if (disableCount > 0) seenDisableCounts.set(relFile, disableCount);
     const allowedDisables = policy.legacyEslintDisableBaseline[relFile] ?? 0;
     if (disableCount > allowedDisables) {
@@ -365,7 +425,12 @@ function checkSuppressionsAndSize(
       });
     }
   }
+}
 
+function checkSkippedTests(
+  testFiles: Map<string, string>,
+  findings: ArchitectureFinding[],
+): void {
   for (const [relFile, content] of testFiles.entries()) {
     const codeLines = stripCommentsForScan(content).split(/\r?\n/u);
     for (let i = 0; i < codeLines.length; i++) {
@@ -378,7 +443,14 @@ function checkSuppressionsAndSize(
       }
     }
   }
+}
 
+function checkFileSizes(
+  prodFiles: Map<string, string>,
+  scriptFiles: Map<string, string>,
+  policy: ArchitecturePolicy,
+  findings: ArchitectureFinding[],
+): void {
   const sizeChecked = new Map<string, string>([...prodFiles, ...scriptFiles]);
   for (const [relFile, content] of sizeChecked.entries()) {
     const lineCount = countLines(content);
@@ -497,7 +569,9 @@ export async function auditArchitecture(
   ]);
   const findings: ArchitectureFinding[] = [];
   const cycles = checkCyclesAndLayers(repoRoot, prodFiles, policy, findings);
-  checkSuppressionsAndSize(prodFiles, toolScripts, testFiles, policy, findings);
+  checkProdSuppressions(prodFiles, policy, findings);
+  checkSkippedTests(testFiles, findings);
+  checkFileSizes(prodFiles, toolScripts, policy, findings);
   checkCliFormatsParity(
     coreFiles.get("tools/quillbind/packages/core/src/index.ts"),
     cliFiles,

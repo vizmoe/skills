@@ -120,33 +120,41 @@ function isSkippableEntry(name: string): boolean {
   return false;
 }
 
-async function collectBooks(
+function isInsideWorkDir(fullPath: string, workDirResolved: string): boolean {
+  return (
+    fullPath === workDirResolved ||
+    fullPath.startsWith(workDirResolved + path.sep)
+  );
+}
+
+function isSupportedBookFile(entry: {
+  isFile(): boolean;
+  name: string;
+}): boolean {
+  return (
+    entry.isFile() &&
+    SUPPORTED_BOOK_EXTS.has(path.extname(entry.name).toLowerCase())
+  );
+}
+
+async function visitBookDirectory(
+  dir: string,
   rootDir: string,
   workDirResolved: string,
 ): Promise<{ file: string; relativePath: string }[]> {
-  const discovered: { file: string; relativePath: string }[] = [];
-  const visit = async (dir: string): Promise<void> => {
-    const entries = (await fs.readdir(dir, { withFileTypes: true })).sort(
-      (a, b) => compareCodeUnits(a.name, b.name),
-    );
-    for (const entry of entries) {
-      if (isSkippableEntry(entry.name)) continue;
-      if (entry.isSymbolicLink()) continue;
-      const fullPath = path.join(dir, entry.name);
-      if (
-        fullPath === workDirResolved ||
-        fullPath.startsWith(workDirResolved + path.sep)
-      ) {
-        continue;
-      }
-      if (entry.isDirectory()) {
-        await visit(fullPath);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      const ext = path.extname(entry.name).toLowerCase();
-      if (!SUPPORTED_BOOK_EXTS.has(ext)) continue;
-      discovered.push({
+  const entries = (await fs.readdir(dir, { withFileTypes: true })).sort(
+    (a, b) => compareCodeUnits(a.name, b.name),
+  );
+  const files: { file: string; relativePath: string }[] = [];
+  const subdirs: string[] = [];
+  for (const entry of entries) {
+    if (isSkippableEntry(entry.name) || entry.isSymbolicLink()) continue;
+    const fullPath = path.join(dir, entry.name);
+    if (isInsideWorkDir(fullPath, workDirResolved)) continue;
+    if (entry.isDirectory()) {
+      subdirs.push(fullPath);
+    } else if (isSupportedBookFile(entry)) {
+      files.push({
         file: fullPath,
         relativePath: path
           .relative(rootDir, fullPath)
@@ -154,10 +162,46 @@ async function collectBooks(
           .join("/"),
       });
     }
-  };
-  await visit(rootDir);
+  }
+  const nested = await Promise.all(
+    subdirs.map((subdir) =>
+      visitBookDirectory(subdir, rootDir, workDirResolved),
+    ),
+  );
+  return [...files, ...nested.flat()];
+}
+
+async function collectBooks(
+  rootDir: string,
+  workDirResolved: string,
+): Promise<{ file: string; relativePath: string }[]> {
+  const discovered = await visitBookDirectory(
+    rootDir,
+    rootDir,
+    workDirResolved,
+  );
   discovered.sort((a, b) => compareCodeUnits(a.relativePath, b.relativePath));
   return discovered;
+}
+
+async function hashBooksWithConcurrency(
+  books: { file: string }[],
+  concurrency: number,
+): Promise<string[]> {
+  const hashes: string[] = new Array(books.length);
+  let nextIdx = 0;
+  async function runNext(): Promise<void> {
+    if (nextIdx >= books.length) return;
+    const idx = nextIdx++;
+    hashes[idx] = await digestFile(books[idx]!.file);
+    return runNext();
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, books.length) }, () =>
+      runNext(),
+    ),
+  );
+  return hashes;
 }
 
 export async function partitionBooks(options: {
@@ -190,17 +234,7 @@ export async function partitionBooks(options: {
   const books = await collectBooks(realInputDir, workDirResolved);
   check(books.length > 0, `No supported ebook files found in ${realInputDir}`);
 
-  const hashes: string[] = new Array(books.length);
-  let nextIdx = 0;
-  const hashWorker = async () => {
-    while (nextIdx < books.length) {
-      const idx = nextIdx++;
-      hashes[idx] = await digestFile(books[idx]!.file);
-    }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(4, books.length) }, () => hashWorker()),
-  );
+  const hashes = await hashBooksWithConcurrency(books, 4);
 
   let sidecarSnapshot: { path: string; sha256: string } | null = null;
   if (options.snapshotPath) {
@@ -320,6 +354,123 @@ function itemSortKey(item: Record<string, unknown>): string {
   return `${sourcePath}\0${id}`;
 }
 
+interface MergeAccumulator {
+  issues: AuditIssue[];
+  workflows: Set<string>;
+  statuses: string[];
+  actionsExecuted: Set<string>;
+  explicitlyRequestedActions: Set<string>;
+  items: Record<string, unknown>[];
+  seenSources: Map<string, string>;
+  seenOutputs: Map<string, string>;
+}
+
+function addStringsToSet(raw: unknown, target: Set<string>): void {
+  if (!Array.isArray(raw)) return;
+  for (const entry of raw) {
+    if (typeof entry === "string") target.add(entry);
+  }
+}
+
+function recordUniquePath(
+  map: Map<string, string>,
+  rawPath: string,
+  sourceFile: string,
+  collisionCode: string,
+  issues: AuditIssue[],
+): void {
+  const pathKey = normalizePathKey(rawPath);
+  const prevReport = map.get(pathKey);
+  if (prevReport !== undefined) {
+    issues.push({
+      code: collisionCode,
+      path: rawPath,
+      report: sourceFile,
+      conflictsWith: prevReport,
+    });
+    return;
+  }
+  map.set(pathKey, sourceFile);
+}
+
+function mergeWorkerItem(
+  rawItem: unknown,
+  idx: number,
+  sourceFile: string,
+  acc: MergeAccumulator,
+): void {
+  if (
+    !object(rawItem) ||
+    !object(rawItem.source) ||
+    typeof rawItem.source.path !== "string"
+  ) {
+    acc.issues.push({
+      code: "INVALID_ITEM",
+      report: sourceFile,
+      item: `item[${idx}]`,
+    });
+    return;
+  }
+  recordUniquePath(
+    acc.seenSources,
+    rawItem.source.path,
+    sourceFile,
+    "DUPLICATE_SOURCE_ITEM",
+    acc.issues,
+  );
+  for (const outPath of collectItemOutputPaths(rawItem)) {
+    recordUniquePath(
+      acc.seenOutputs,
+      outPath,
+      sourceFile,
+      "FINAL_OUTPUT_COLLISION",
+      acc.issues,
+    );
+  }
+  acc.items.push(rawItem);
+}
+
+function mergeWorkerReportRecord(
+  raw: unknown,
+  sourceFile: string,
+  acc: MergeAccumulator,
+): void {
+  if (
+    !object(raw) ||
+    raw.schemaVersion !== 1 ||
+    typeof raw.status !== "string" ||
+    !Array.isArray(raw.items)
+  ) {
+    acc.issues.push({
+      code: "INVALID_WORKER_REPORT",
+      report: sourceFile,
+      detail:
+        "Expected schemaVersion 1 delivery report with status and items[]",
+    });
+    return;
+  }
+  if (Object.hasOwn(DELIVERY_RULES.statuses, raw.status)) {
+    acc.statuses.push(raw.status);
+  } else {
+    acc.issues.push({
+      code: "UNKNOWN_DELIVERY_STATUS",
+      report: sourceFile,
+      status: raw.status,
+    });
+  }
+  if (typeof raw.workflow === "string" && raw.workflow.trim()) {
+    acc.workflows.add(raw.workflow);
+  }
+  addStringsToSet(raw.actionsExecuted, acc.actionsExecuted);
+  addStringsToSet(
+    raw.explicitlyRequestedActions,
+    acc.explicitlyRequestedActions,
+  );
+  for (const [idx, rawItem] of raw.items.entries()) {
+    mergeWorkerItem(rawItem, idx, sourceFile, acc);
+  }
+}
+
 export async function mergeDeliveryReports(
   inputPaths: string[],
 ): Promise<
@@ -333,123 +484,47 @@ export async function mergeDeliveryReports(
   const loaded = await Promise.all(
     inputPaths.map((filePath) => readInput(filePath)),
   );
-  const issues: AuditIssue[] = [];
-  const workflows = new Set<string>();
-  const statuses: string[] = [];
-  const actionsExecuted = new Set<string>();
-  const explicitlyRequestedActions = new Set<string>();
-  const items: Record<string, unknown>[] = [];
-  const seenSources = new Map<string, string>();
-  const seenOutputs = new Map<string, string>();
+  const acc: MergeAccumulator = {
+    issues: [],
+    workflows: new Set<string>(),
+    statuses: [],
+    actionsExecuted: new Set<string>(),
+    explicitlyRequestedActions: new Set<string>(),
+    items: [],
+    seenSources: new Map<string, string>(),
+    seenOutputs: new Map<string, string>(),
+  };
 
   for (const record of loaded) {
-    const raw = record.value;
-    const sourceFile = record.source.path;
-    if (
-      !object(raw) ||
-      raw.schemaVersion !== 1 ||
-      typeof raw.status !== "string" ||
-      !Array.isArray(raw.items)
-    ) {
-      issues.push({
-        code: "INVALID_WORKER_REPORT",
-        report: sourceFile,
-        detail:
-          "Expected schemaVersion 1 delivery report with status and items[]",
-      });
-      continue;
-    }
-    if (!Object.hasOwn(DELIVERY_RULES.statuses, raw.status)) {
-      issues.push({
-        code: "UNKNOWN_DELIVERY_STATUS",
-        report: sourceFile,
-        status: raw.status,
-      });
-    } else {
-      statuses.push(raw.status);
-    }
-    if (typeof raw.workflow === "string" && raw.workflow.trim()) {
-      workflows.add(raw.workflow);
-    }
-    if (Array.isArray(raw.actionsExecuted)) {
-      for (const action of raw.actionsExecuted) {
-        if (typeof action === "string") actionsExecuted.add(action);
-      }
-    }
-    if (Array.isArray(raw.explicitlyRequestedActions)) {
-      for (const action of raw.explicitlyRequestedActions) {
-        if (typeof action === "string") explicitlyRequestedActions.add(action);
-      }
-    }
-    for (const [idx, rawItem] of raw.items.entries()) {
-      if (
-        !object(rawItem) ||
-        !object(rawItem.source) ||
-        typeof rawItem.source.path !== "string"
-      ) {
-        issues.push({
-          code: "INVALID_ITEM",
-          report: sourceFile,
-          item: `item[${idx}]`,
-        });
-        continue;
-      }
-      const srcKey = normalizePathKey(rawItem.source.path);
-      const prevSourceReport = seenSources.get(srcKey);
-      if (prevSourceReport !== undefined) {
-        issues.push({
-          code: "DUPLICATE_SOURCE_ITEM",
-          path: rawItem.source.path,
-          report: sourceFile,
-          conflictsWith: prevSourceReport,
-        });
-      } else {
-        seenSources.set(srcKey, sourceFile);
-      }
-      for (const outPath of collectItemOutputPaths(rawItem)) {
-        const outKey = normalizePathKey(outPath);
-        const prevOutputReport = seenOutputs.get(outKey);
-        if (prevOutputReport !== undefined) {
-          issues.push({
-            code: "FINAL_OUTPUT_COLLISION",
-            path: outPath,
-            report: sourceFile,
-            conflictsWith: prevOutputReport,
-          });
-        } else {
-          seenOutputs.set(outKey, sourceFile);
-        }
-      }
-      items.push(rawItem);
-    }
+    mergeWorkerReportRecord(record.value, record.source.path, acc);
   }
 
-  if (workflows.size > 1) {
-    issues.push({
+  if (acc.workflows.size > 1) {
+    acc.issues.push({
       code: "WORKFLOW_MISMATCH",
-      workflows: [...workflows].sort(compareCodeUnits),
+      workflows: [...acc.workflows].sort(compareCodeUnits),
     });
   }
-  if (issues.length > 0) {
-    return { ok: false, issues };
+  if (acc.issues.length > 0) {
+    return { ok: false, issues: acc.issues };
   }
 
-  items.sort((a, b) => compareCodeUnits(itemSortKey(a), itemSortKey(b)));
+  acc.items.sort((a, b) => compareCodeUnits(itemSortKey(a), itemSortKey(b)));
   const merged: Record<string, unknown> = {
     schemaVersion: 1,
-    status: combineStatuses(statuses),
-    ...(workflows.size === 1 ? { workflow: [...workflows][0] } : {}),
-    ...(actionsExecuted.size > 0
-      ? { actionsExecuted: sortActions(actionsExecuted) }
+    status: combineStatuses(acc.statuses),
+    ...(acc.workflows.size === 1 ? { workflow: [...acc.workflows][0] } : {}),
+    ...(acc.actionsExecuted.size > 0
+      ? { actionsExecuted: sortActions(acc.actionsExecuted) }
       : {}),
-    ...(explicitlyRequestedActions.size > 0
+    ...(acc.explicitlyRequestedActions.size > 0
       ? {
-          explicitlyRequestedActions: [...explicitlyRequestedActions].sort(
+          explicitlyRequestedActions: [...acc.explicitlyRequestedActions].sort(
             compareCodeUnits,
           ),
         }
       : {}),
-    items,
+    items: acc.items,
   };
   return { ok: true, report: merged };
 }

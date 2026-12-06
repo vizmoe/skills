@@ -58,57 +58,74 @@ function tryResolveDirectDist(
   }
 }
 
-function main(): number {
+interface CliInvocation {
+  cmd: string;
+  args: string[];
+  env?: NodeJS.ProcessEnv;
+}
+
+function findMatchedRoot(): string | undefined {
   const roots = [
     ...(process.env.QUILLBIND_ROOT
       ? [path.resolve(process.env.QUILLBIND_ROOT)]
       : []),
     fileURLToPath(new URL("../../../tools/quillbind/", import.meta.url)),
   ];
-  const matchedRoot = roots.find((root) => {
+  return roots.find((root) => {
     const entry = path.join(root, "bin/quillbind.ts");
     return fs.existsSync(entry) && fs.statSync(entry).isFile();
   });
+}
+
+function resolveCliInvocation(
+  matchedRoot: string | undefined,
+  cliArgs: string[],
+): CliInvocation {
+  if (!matchedRoot) {
+    return { cmd: "quillbind", args: cliArgs };
+  }
+  const direct = tryResolveDirectDist(matchedRoot);
+  if (direct) {
+    return {
+      cmd: direct.runtime,
+      args: [direct.distEntry, ...cliArgs],
+      env: {
+        ...process.env,
+        PATH:
+          path.dirname(direct.runtime) +
+          path.delimiter +
+          (process.env.PATH ?? ""),
+      },
+    };
+  }
+  return {
+    cmd: process.execPath,
+    args: [path.join(matchedRoot, "bin/quillbind.ts"), ...cliArgs],
+  };
+}
+
+function main(): number {
+  const matchedRoot = findMatchedRoot();
   const seconds = Number(process.env.QUILLBIND_TIMEOUT_SECONDS ?? "1800");
   if (!Number.isSafeInteger(seconds) || seconds <= 0) {
     throw codedError("QUILLBIND_TIMEOUT_SECONDS must be a positive integer");
   }
-  const direct = matchedRoot ? tryResolveDirectDist(matchedRoot) : null;
-  const entry = matchedRoot
-    ? path.join(matchedRoot, "bin/quillbind.ts")
-    : undefined;
-  const execCmd = direct
-    ? direct.runtime
-    : entry
-      ? process.execPath
-      : "quillbind";
-  const execArgs = direct
-    ? [direct.distEntry, ...process.argv.slice(2)]
-    : [...(entry ? [entry] : []), ...process.argv.slice(2)];
-  const result = spawnSync(execCmd, execArgs, {
+  const invocation = resolveCliInvocation(matchedRoot, process.argv.slice(2));
+  const result = spawnSync(invocation.cmd, invocation.args, {
     stdio: "inherit",
     shell: false,
     timeout: seconds * 1000,
-    ...(direct
-      ? {
-          env: {
-            ...process.env,
-            PATH:
-              path.dirname(direct.runtime) +
-              path.delimiter +
-              (process.env.PATH ?? ""),
-          },
-        }
-      : {}),
+    ...(invocation.env ? { env: invocation.env } : {}),
   });
   if (result.error) {
     const err = result.error as NodeJS.ErrnoException;
+    const isMissing = err.code === "ENOENT";
     throw codedError(
-      err.code === "ENOENT"
+      isMissing
         ? "Quillbind CLI is missing. Set QUILLBIND_ROOT to its checkout or put quillbind on PATH."
         : `Quillbind failed: ${err.message}`,
       "ENVIRONMENT_ERROR",
-      err.code === "ENOENT" ? RUNTIME_SETUP_HINT : undefined,
+      isMissing ? RUNTIME_SETUP_HINT : undefined,
     );
   }
   return result.status ?? (result.signal === "SIGINT" ? 130 : 1);

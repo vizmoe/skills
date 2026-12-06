@@ -124,14 +124,29 @@ function checkTaxonomy(condition: unknown, message: string): asserts condition {
   requireValue(condition, "TAXONOMY_INVALID", message);
 }
 
-export async function loadVocabulary(
-  file: string = process.env.QUILLBIND_VOCABULARY ||
-    fileURLToPath(
-      new URL("../references/tag-vocabulary.json", import.meta.url),
-    ),
-): Promise<Vocabulary> {
-  const input = await readInput<unknown>(path.resolve(file));
-  const data = input.value;
+function isValidComponent(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[A-Za-z][A-Za-z0-9 &'()/+-]*$/.test(value) &&
+    value === value.trim() &&
+    !/\s{2}/.test(value)
+  );
+}
+
+function registerAlias(
+  aliases: Map<string, string>,
+  name: string,
+  target: string,
+): void {
+  const normalized = key(name);
+  checkTaxonomy(
+    !aliases.has(normalized) || aliases.get(normalized) === target,
+    `Ambiguous normalized tag: ${name}`,
+  );
+  aliases.set(normalized, target);
+}
+
+function parseRawVocabulary(data: unknown): RawVocabulary {
   checkTaxonomy(
     object(data) &&
       Number.isSafeInteger(data.version) &&
@@ -153,35 +168,33 @@ export async function loadVocabulary(
       Object.keys(raw.controlled_subclasses).length === majors.length,
     "Major classes and subclass tables must match",
   );
-  const component = (value: unknown): value is string =>
-    typeof value === "string" &&
-    /^[A-Za-z][A-Za-z0-9 &'()/+-]*$/.test(value) &&
-    value === value.trim() &&
-    !/\s{2}/.test(value);
+  return raw;
+}
+
+function buildTaxonomySubjects(raw: RawVocabulary): {
+  subjects: Taxon[];
+  canonical: Set<string>;
+  aliases: Map<string, string>;
+} {
   const subjects: Taxon[] = [];
   const canonical = new Set<string>();
   const aliases = new Map<string, string>();
-  function alias(name: string, target: string): void {
-    const normalized = key(name);
+  const sources = typeof raw.reference === "string" ? [raw.reference] : [];
+
+  for (const major of Object.keys(raw.fixed_major_classes)) {
     checkTaxonomy(
-      !aliases.has(normalized) || aliases.get(normalized) === target,
-      `Ambiguous normalized tag: ${name}`,
-    );
-    aliases.set(normalized, target);
-  }
-  for (const major of majors) {
-    checkTaxonomy(
-      component(major) && typeof raw.fixed_major_classes[major] === "string",
+      isValidComponent(major) &&
+        typeof raw.fixed_major_classes[major] === "string",
       `Invalid major: ${major}`,
     );
     const subclasses = raw.controlled_subclasses[major];
     checkTaxonomy(strings(subclasses), `Invalid subclass list: ${major}`);
     for (const child of subclasses) {
-      checkTaxonomy(component(child), `Invalid subclass: ${child}`);
+      checkTaxonomy(isValidComponent(child), `Invalid subclass: ${child}`);
       const id = `${major}.${child}`;
       checkTaxonomy(!canonical.has(id), `Duplicate tag: ${id}`);
       canonical.add(id);
-      alias(id, id);
+      registerAlias(aliases, id, id);
       subjects.push({
         id,
         label: child,
@@ -190,75 +203,120 @@ export async function loadVocabulary(
           scheme: "LCC-inspired",
           classes: [raw.fixed_major_classes[major]],
         },
-        sources: typeof raw.reference === "string" ? [raw.reference] : [],
+        sources: [...sources],
         aliases: [],
         deprecated: false,
       });
     }
   }
-  for (const [name, target] of Object.entries(raw.flat_to_hierarchical)) {
+
+  return { subjects, canonical, aliases };
+}
+
+function registerFlatAliases(
+  flatToHierarchical: Record<string, string>,
+  subjects: Taxon[],
+  canonical: Set<string>,
+  aliases: Map<string, string>,
+): void {
+  const subjectById = new Map(subjects.map((item) => [item.id, item]));
+  for (const [name, target] of Object.entries(flatToHierarchical)) {
     checkTaxonomy(
-      component(name) && typeof target === "string" && canonical.has(target),
+      isValidComponent(name) &&
+        typeof target === "string" &&
+        canonical.has(target),
       `Invalid alias mapping: ${name}`,
     );
-    alias(name, target);
-    const subject = subjects.find((item) => item.id === target);
+    registerAlias(aliases, name, target);
+    const subject = subjectById.get(target);
     checkTaxonomy(subject !== undefined, `Missing target subject: ${target}`);
     subject.aliases.push(name);
   }
+}
+
+function parseMigrations(
+  rawMigrations: Record<string, string> | undefined,
+  canonical: Set<string>,
+  aliases: Map<string, string>,
+): Map<string, string> {
   const migrations = new Map<string, string>();
-  if (raw.migrations !== undefined) {
-    checkTaxonomy(object(raw.migrations), "Invalid migrations table");
-    for (const [legacy, target] of Object.entries(raw.migrations)) {
-      const parts = legacy.split(".");
-      checkTaxonomy(
-        parts.length === 2 &&
-          component(parts[0]) &&
-          component(parts[1]) &&
-          typeof target === "string" &&
-          canonical.has(target) &&
-          !canonical.has(legacy),
-        `Invalid dot-form migration: ${legacy}`,
-      );
-      const normalized = key(legacy);
-      checkTaxonomy(
-        !aliases.has(normalized) && !migrations.has(normalized),
-        `Ambiguous migration key: ${legacy}`,
-      );
-      migrations.set(normalized, target);
-    }
+  if (rawMigrations === undefined) return migrations;
+  checkTaxonomy(object(rawMigrations), "Invalid migrations table");
+  for (const [legacy, target] of Object.entries(rawMigrations)) {
+    const parts = legacy.split(".");
+    checkTaxonomy(
+      parts.length === 2 &&
+        isValidComponent(parts[0]) &&
+        isValidComponent(parts[1]) &&
+        typeof target === "string" &&
+        canonical.has(target) &&
+        !canonical.has(legacy),
+      `Invalid dot-form migration: ${legacy}`,
+    );
+    const normalized = key(legacy);
+    checkTaxonomy(
+      !aliases.has(normalized) && !migrations.has(normalized),
+      `Ambiguous migration key: ${legacy}`,
+    );
+    migrations.set(normalized, target);
   }
+  return migrations;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && Boolean(value.trim());
+}
+
+function isOptionalNonEmptyString(value: unknown): boolean {
+  return value === undefined || isNonEmptyString(value);
+}
+
+function parseWorkKindRule(kindName: string, rawRule: unknown): WorkKindRule {
+  checkTaxonomy(
+    object(rawRule) &&
+      Array.isArray(rawRule.forbidden) &&
+      rawRule.forbidden.every((item) => isNonEmptyString(item)) &&
+      isOptionalNonEmptyString(rawRule.required) &&
+      isOptionalNonEmptyString(rawRule.requiresPrefix),
+    `Invalid work_kind rule: ${kindName}`,
+  );
+  return {
+    ...(rawRule.required !== undefined
+      ? { required: rawRule.required as string }
+      : {}),
+    forbidden: [...(rawRule.forbidden as string[])],
+    ...(rawRule.requiresPrefix !== undefined
+      ? { requiresPrefix: rawRule.requiresPrefix as string }
+      : {}),
+  };
+}
+
+function parseWorkKinds(
+  rawWorkKinds: Record<string, unknown> | undefined,
+): Record<string, WorkKindRule> {
+  if (rawWorkKinds === undefined) {
+    return { ...DEFAULT_WORK_KINDS };
+  }
+  checkTaxonomy(object(rawWorkKinds), "Invalid work_kinds table");
   const workKinds: Record<string, WorkKindRule> = {};
-  if (raw.work_kinds !== undefined) {
-    checkTaxonomy(object(raw.work_kinds), "Invalid work_kinds table");
-    for (const [kindName, rawRule] of Object.entries(raw.work_kinds)) {
-      checkTaxonomy(
-        object(rawRule) &&
-          Array.isArray(rawRule.forbidden) &&
-          rawRule.forbidden.every(
-            (item) => typeof item === "string" && Boolean(item.trim()),
-          ) &&
-          (rawRule.required === undefined ||
-            (typeof rawRule.required === "string" &&
-              Boolean(rawRule.required.trim()))) &&
-          (rawRule.requiresPrefix === undefined ||
-            (typeof rawRule.requiresPrefix === "string" &&
-              Boolean(rawRule.requiresPrefix.trim()))),
-        `Invalid work_kind rule: ${kindName}`,
-      );
-      workKinds[kindName] = {
-        ...(rawRule.required !== undefined
-          ? { required: rawRule.required as string }
-          : {}),
-        forbidden: [...(rawRule.forbidden as string[])],
-        ...(rawRule.requiresPrefix !== undefined
-          ? { requiresPrefix: rawRule.requiresPrefix as string }
-          : {}),
-      };
-    }
-  } else {
-    Object.assign(workKinds, DEFAULT_WORK_KINDS);
+  for (const [kindName, rawRule] of Object.entries(rawWorkKinds)) {
+    workKinds[kindName] = parseWorkKindRule(kindName, rawRule);
   }
+  return workKinds;
+}
+
+export async function loadVocabulary(
+  file: string = process.env.QUILLBIND_VOCABULARY ||
+    fileURLToPath(
+      new URL("../references/tag-vocabulary.json", import.meta.url),
+    ),
+): Promise<Vocabulary> {
+  const input = await readInput<unknown>(path.resolve(file));
+  const raw = parseRawVocabulary(input.value);
+  const { subjects, canonical, aliases } = buildTaxonomySubjects(raw);
+  registerFlatAliases(raw.flat_to_hierarchical, subjects, canonical, aliases);
+  const migrations = parseMigrations(raw.migrations, canonical, aliases);
+  const workKinds = parseWorkKinds(raw.work_kinds);
   return {
     schemaVersion: 1,
     version: `calibre-${raw.version}-${input.source.sha256}`,

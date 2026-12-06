@@ -9,6 +9,26 @@ import {
 } from "../../packages/core/src/index.js";
 import { json, readJson, sha256, type ScenarioContext } from "./harness.js";
 
+async function translateShardFile(
+  file: string,
+  workerIndex: number,
+  unitById: ReadonlyMap<string, TranslationPlan["units"][number]>,
+): Promise<void> {
+  const original = await fs.readFile(file, "utf8");
+  const updated = original
+    .replace('translatedBy: ""', `translatedBy: "worker-eval-${workerIndex}"`)
+    .replace(
+      /^(:{3,})target\{id="([^"]+)"\}\n\1$/gmu,
+      (_, fence: string, uid: string) => {
+        const unit = unitById.get(uid)!;
+        const markers = unit.markers.map((m) => m.token).join(" ");
+        const markerSuffix = markers ? ` ${markers}` : "";
+        return `${fence}target{id="${uid}"}\n中文双语译文（${uid}）${markerSuffix}。\n${fence}`;
+      },
+    );
+  await fs.writeFile(file, updated, "utf8");
+}
+
 export async function runBilingualTranslationScenario(
   ctx: ScenarioContext,
 ): Promise<boolean> {
@@ -74,22 +94,11 @@ export async function runBilingualTranslationScenario(
   assert.equal(shardInit.status, "pass");
 
   const unitById = new Map(plan.units.map((u) => [u.id, u]));
-  for (const [idx, s] of shardInit.shards.entries()) {
-    let md = await fs.readFile(s.file, "utf8");
-    md = md.replace(
-      'translatedBy: ""',
-      `translatedBy: "worker-eval-${idx + 1}"`,
-    );
-    md = md.replace(
-      /^(:{3,})target\{id="([^"]+)"\}\n\1$/gmu,
-      (_, fence: string, uid: string) => {
-        const unit = unitById.get(uid)!;
-        const markers = unit.markers.map((m) => m.token).join(" ");
-        return `${fence}target{id="${uid}"}\n中文双语译文（${uid}）${markers ? ` ${markers}` : ""}。\n${fence}`;
-      },
-    );
-    await fs.writeFile(s.file, md, "utf8");
-  }
+  await Promise.all(
+    shardInit.shards.map((s, idx) =>
+      translateShardFile(s.file, idx + 1, unitById),
+    ),
+  );
 
   const valOut = await ctx.invoke<{ status: string }>([
     "epub",

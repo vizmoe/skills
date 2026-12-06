@@ -46,23 +46,84 @@ export const EPUB_HELP = {
   ],
 } as const;
 
-export async function runEpubCommand(ctx: CliContext): Promise<CommandResult> {
-  const { values, positionals, subcommand, third, parsedTheme, signal } = ctx;
-  const file = required(third, "EPUB file");
-  if (subcommand === "split-plan" || subcommand === "split") {
-    const allowed = new Set([
-      "json",
-      "output",
-      ...(subcommand === "split" ? ["plan"] : []),
-    ]);
-    assertOnlyOptions(
-      values,
-      positionals,
-      3,
-      allowed,
-      "Local splitting accepts one EPUB, --output and --plan for application only",
+function assertSplitOptions(ctx: CliContext): void {
+  const { values, positionals, subcommand } = ctx;
+  if (subcommand !== "split-plan" && subcommand !== "split") return;
+  const allowed = new Set([
+    "json",
+    "output",
+    ...(subcommand === "split" ? ["plan"] : []),
+  ]);
+  assertOnlyOptions(
+    values,
+    positionals,
+    3,
+    allowed,
+    "Local splitting accepts one EPUB, --output and --plan for application only",
+  );
+}
+
+async function runConvertSubcommand(
+  ctx: CliContext,
+  file: string,
+): Promise<CommandResult> {
+  const { values, parsedTheme, signal } = ctx;
+  if (parsedTheme && !isPdfPath(file) && !isKindlePath(file)) {
+    fail(
+      "ARGUMENT_CONFLICT",
+      "--theme applies only to PDF or CSS-less Kindle conversions; existing EPUBs preserve their stylesheets",
     );
   }
+  const glossary = values.glossary
+    ? await readZhconvertGlossaryFile(values.glossary)
+    : undefined;
+  if (isPdfPath(file)) {
+    return {
+      output: await convertPdfToEpub(
+        file,
+        required(values.output, "--output"),
+        {
+          theme: parsedTheme,
+          spec: values.spec,
+          verification: values.verification,
+          renderManifest: values["render-manifest"],
+          to: values.to ? conversionTarget(values.to) : undefined,
+          glossary,
+          online: values.online,
+          reports: values.reports,
+          signal,
+        },
+      ),
+    };
+  }
+  if (isKindlePath(file) && !values.to) {
+    return {
+      output: await convertKindleToEpub(file, {
+        output: required(values.output, "--output"),
+        theme: parsedTheme,
+        reports: values.reports,
+        signal,
+      }),
+    };
+  }
+  return {
+    output: await convertEpub(file, {
+      target: conversionTarget(required(values.to, "--to")),
+      glossary,
+      lockPath: values.lock,
+      horizontalize: values["keep-vertical"] ? false : undefined,
+      output: required(values.output, "--output"),
+      theme: parsedTheme,
+      signal,
+      online: values.online,
+    }),
+  };
+}
+
+export async function runEpubCommand(ctx: CliContext): Promise<CommandResult> {
+  const { values, subcommand, third, signal } = ctx;
+  const file = required(third, "EPUB file");
+  assertSplitOptions(ctx);
   if (isTranslateSubcommand(subcommand)) {
     return runTranslateCommand(ctx, subcommand, file);
   }
@@ -123,47 +184,8 @@ export async function runEpubCommand(ctx: CliContext): Promise<CommandResult> {
           signal,
         }),
       };
-    case "convert": {
-      if (parsedTheme && !isPdfPath(file) && !isKindlePath(file))
-        fail(
-          "ARGUMENT_CONFLICT",
-          "--theme applies only to PDF or CSS-less Kindle conversions; existing EPUBs preserve their stylesheets",
-        );
-      const glossary = values.glossary
-        ? await readZhconvertGlossaryFile(values.glossary)
-        : undefined;
-      return {
-        output: isPdfPath(file)
-          ? await convertPdfToEpub(file, required(values.output, "--output"), {
-              theme: parsedTheme,
-              spec: values.spec,
-              verification: values.verification,
-              renderManifest: values["render-manifest"],
-              to: values.to ? conversionTarget(values.to) : undefined,
-              glossary,
-              online: values.online,
-              reports: values.reports,
-              signal,
-            })
-          : isKindlePath(file) && !values.to
-            ? await convertKindleToEpub(file, {
-                output: required(values.output, "--output"),
-                theme: parsedTheme,
-                reports: values.reports,
-                signal,
-              })
-            : await convertEpub(file, {
-                target: conversionTarget(required(values.to, "--to")),
-                glossary,
-                lockPath: values.lock,
-                horizontalize: values["keep-vertical"] ? false : undefined,
-                output: required(values.output, "--output"),
-                theme: parsedTheme,
-                signal,
-                online: values.online,
-              }),
-      };
-    }
+    case "convert":
+      return runConvertSubcommand(ctx, file);
     case "enrich":
       return {
         output: await enrichEpub(file, {

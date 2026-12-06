@@ -22,8 +22,9 @@ interface V8CoveragePayload {
 }
 
 const INSTALLED_SKILL_RE = /\/\.agents\/skills\/quillbind\/scripts\/(.+\.ts)$/u;
+// Exclude packages/(core|cli)/src — Vitest's AST/sourcemap lcov.info owns them.
 const TRACKED_REPO_RE =
-  /^(?:skills\/quillbind\/scripts\/.+\.ts|tools\/quillbind\/(?:packages\/(?:core|cli)\/src|scripts|bin)\/.+\.ts)$/u;
+  /^(?:skills\/quillbind\/scripts\/.+\.ts|tools\/quillbind\/(?:scripts|bin)\/.+\.ts)$/u;
 
 export function mapV8UrlToRepoRelative(
   url: string,

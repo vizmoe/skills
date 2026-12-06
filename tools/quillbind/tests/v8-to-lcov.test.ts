@@ -48,6 +48,28 @@ it("maps repo and installed skill URLs and converts nested V8 coverage ranges to
       repo,
     ),
   ).toBeNull();
+  expect(
+    mapV8UrlToRepoRelative(
+      pathToFileURL(path.join(repo, "tools/quillbind/packages/core/src/x.ts"))
+        .href,
+      repo,
+    ),
+  ).toBeNull();
+  expect(
+    mapV8UrlToRepoRelative(
+      pathToFileURL(
+        path.join(repo, "tools/quillbind/packages/cli/src/index.ts"),
+      ).href,
+      repo,
+    ),
+  ).toBeNull();
+  expect(
+    mapV8UrlToRepoRelative(
+      pathToFileURL(path.join(repo, "tools/quillbind/scripts/check-locks.ts"))
+        .href,
+      repo,
+    ),
+  ).toBe("tools/quillbind/scripts/check-locks.ts");
 
   const return1Start = source.indexOf("    return 1;");
   const return1End = return1Start + "    return 1;".length;

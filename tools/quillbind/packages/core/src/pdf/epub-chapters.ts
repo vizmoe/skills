@@ -1,4 +1,3 @@
-import { fail } from "../errors.js";
 import type { createMathCompiler } from "../math.js";
 import type {
   PdfBlock,
@@ -7,47 +6,96 @@ import type {
   PdfInlineRun,
   PdfOutlineNode,
   PdfSpec,
-  PdfTableCell,
+  PdfSpecPage,
 } from "../pdf-model.js";
-import {
-  isOpeningParagraphAfter,
-  paragraphAlignClass,
-  paragraphGapClass,
-} from "../styles.js";
-import { relative, shell } from "../xhtml.js";
+import { shell } from "../xhtml.js";
 import { escapeXml as e, xml } from "../xml.js";
+import {
+  assertAllNoteRefsResolved,
+  headingPlainTitle,
+  renderBucketEntry,
+  renderBucketFootnotes,
+  renderInlineRuns,
+  type BookNoteRegistry,
+  type ChapterBucket,
+  type ChapterBucketItem,
+  type ChapterFootnote,
+  type ChapterRenderContext,
+} from "./epub-chapters-helpers.js";
 import type { NavItem } from "./epub-render.js";
 
-export interface ChapterFootnote extends PdfFootnoteItem {
-  sourcePage: number;
+export type { BookNoteRegistry, ChapterBucket, ChapterFootnote };
+
+interface BucketBuilderState {
+  buckets: ChapterBucket[];
+  current: ChapterBucket | undefined;
+  lastSectionId: string | undefined;
 }
 
-export interface ChapterBucket {
-  id: string;
-  href: string;
-  title: string;
-  inlines?: PdfInlineRun[];
-  subtitle?: string;
-  byline?: string;
-  startPage: number;
-  items: (
-    | { kind: "pagebreak"; page: number }
-    | { kind: "block"; block: PdfBlock; page: number }
-  )[];
-  footnotes: ChapterFootnote[];
+function collectBlockInlineRuns(
+  block: PdfBlock,
+): (PdfInlineRun[] | undefined)[] {
+  if (block.kind === "heading" || block.kind === "paragraph") {
+    return [block.inlines];
+  }
+  if (block.kind === "table") {
+    const rows = [...(block.head ?? []), ...block.body, ...(block.foot ?? [])];
+    return rows.flatMap((row) => row.map((cell) => cell.inlines));
+  }
+  if (block.kind === "list") {
+    return block.items.flatMap((item) =>
+      typeof item === "string" ? [] : [item.inlines],
+    );
+  }
+  return [];
 }
 
-export interface BookNoteRegistry {
-  targets: Map<string, { bucketId: string; href: string; elementId: string }>;
-  refsByNoteId: Map<
-    string,
-    {
-      sourceBucketId: string;
-      sourceHref: string;
-      refId: string;
-      page: number;
-    }[]
-  >;
+function recordNoteRefsInRuns(
+  runs: PdfInlineRun[] | undefined,
+  page: number,
+  bucket: ChapterBucket,
+  state: { seq: number; refsByNoteId: BookNoteRegistry["refsByNoteId"] },
+): void {
+  if (!runs) return;
+  for (const r of runs) {
+    if (r.kind !== "noteref") continue;
+    state.seq++;
+    const list = state.refsByNoteId.get(r.id) ?? [];
+    list.push({
+      sourceBucketId: bucket.id,
+      sourceHref: bucket.href,
+      refId: `fnref-${bucket.id}-${r.id}-${state.seq}`,
+      page,
+    });
+    state.refsByNoteId.set(r.id, list);
+  }
+}
+
+function indexBucketNotes(
+  bucket: ChapterBucket,
+  targets: BookNoteRegistry["targets"],
+  refsByNoteId: BookNoteRegistry["refsByNoteId"],
+): void {
+  for (const fn of bucket.footnotes) {
+    if (!targets.has(fn.id)) {
+      targets.set(fn.id, {
+        bucketId: bucket.id,
+        href: bucket.href,
+        elementId: `fn-${bucket.id}-${fn.id}`,
+      });
+    }
+  }
+  const state = { seq: 0, refsByNoteId };
+  recordNoteRefsInRuns(bucket.inlines, bucket.startPage, bucket, state);
+  for (const entry of bucket.items) {
+    if (entry.kind !== "block") continue;
+    for (const runs of collectBlockInlineRuns(entry.block)) {
+      recordNoteRefsInRuns(runs, entry.page, bucket, state);
+    }
+  }
+  for (const fn of bucket.footnotes) {
+    recordNoteRefsInRuns(fn.inlines, fn.sourcePage, bucket, state);
+  }
 }
 
 /** Pre-index all footnote/endnote definitions and in-text references across every chapter bucket. */
@@ -57,69 +105,9 @@ export function buildBookNoteRegistry(
   const targets: BookNoteRegistry["targets"] = new Map();
   const refsByNoteId: BookNoteRegistry["refsByNoteId"] = new Map();
   for (const bucket of buckets) {
-    for (const fn of bucket.footnotes) {
-      if (!targets.has(fn.id)) {
-        targets.set(fn.id, {
-          bucketId: bucket.id,
-          href: bucket.href,
-          elementId: `fn-${bucket.id}-${fn.id}`,
-        });
-      }
-    }
-    let seq = 0;
-    const visitRuns = (runs: PdfInlineRun[] | undefined, page: number) => {
-      if (!runs) return;
-      for (const r of runs) {
-        if (r.kind !== "noteref") continue;
-        seq++;
-        const list = refsByNoteId.get(r.id) ?? [];
-        list.push({
-          sourceBucketId: bucket.id,
-          sourceHref: bucket.href,
-          refId: `fnref-${bucket.id}-${r.id}-${seq}`,
-          page,
-        });
-        refsByNoteId.set(r.id, list);
-      }
-    };
-    visitRuns(bucket.inlines, bucket.startPage);
-    for (const entry of bucket.items) {
-      if (entry.kind !== "block") continue;
-      const b = entry.block;
-      if (b.kind === "heading" || b.kind === "paragraph") {
-        visitRuns(b.inlines, entry.page);
-      } else if (b.kind === "table") {
-        for (const row of [...(b.head ?? []), ...b.body, ...(b.foot ?? [])]) {
-          for (const cell of row) visitRuns(cell.inlines, entry.page);
-        }
-      } else if (b.kind === "list") {
-        for (const item of b.items) {
-          if (typeof item !== "string") visitRuns(item.inlines, entry.page);
-        }
-      }
-    }
-    for (const fn of bucket.footnotes) {
-      visitRuns(fn.inlines, fn.sourcePage);
-    }
+    indexBucketNotes(bucket, targets, refsByNoteId);
   }
   return { targets, refsByNoteId };
-}
-
-function headingPlainTitle(
-  inlines: PdfInlineRun[] | undefined,
-  fallback: string,
-): string {
-  if (!inlines || inlines.length === 0) return fallback;
-  const plain = inlines
-    .filter((r) => r.kind !== "noteref")
-    .map((r) => {
-      if (r.kind === "text") return r.text;
-      if (r.kind === "ruby") return r.base;
-      return r.alt || r.tex || "";
-    })
-    .join("")
-    .trim();
-  return plain || fallback;
 }
 
 function joinStitchedText(prev: string, next: string): string {
@@ -143,7 +131,7 @@ function joinStitchedInlines(
   if (nextRuns.length === 0) return [...prevRuns];
   const left = prevRuns.map((r) => ({ ...r }));
   const right = nextRuns.map((r) => ({ ...r }));
-  const last = left[left.length - 1];
+  const last = left.at(-1);
   const first = right[0];
   if (last?.kind === "text" && first?.kind === "text") {
     if (last.text.endsWith("-") && /^[a-z]/.test(first.text)) {
@@ -166,12 +154,11 @@ function joinStitchedInlines(
   return [...left, ...right];
 }
 
-export function buildChapterBuckets(spec: PdfSpec): {
-  buckets: ChapterBucket[];
-  warnings: PdfDiagnostic[];
-} {
+function indexTopLevelOutlineByPage(
+  outline: PdfOutlineNode[],
+): Map<number, string> {
   const outlineByPage = new Map<number, string>();
-  const walkOutline = (nodes: PdfOutlineNode[], topLevel = true) => {
+  const walkOutline = (nodes: PdfOutlineNode[], topLevel: boolean) => {
     for (const node of nodes) {
       if (topLevel && !outlineByPage.has(node.page)) {
         outlineByPage.set(node.page, node.title);
@@ -179,207 +166,280 @@ export function buildChapterBuckets(spec: PdfSpec): {
       if (node.children.length) walkOutline(node.children, false);
     }
   };
-  walkOutline(spec.outline, true);
+  walkOutline(outline, true);
+  return outlineByPage;
+}
 
-  const buckets: ChapterBucket[] = [];
-  const warnings: PdfDiagnostic[] = [];
-  let current: ChapterBucket | undefined;
-
-  const openBucket = (
-    page: number,
-    title: string,
-    subtitle?: string,
-    byline?: string,
-    inlines?: PdfInlineRun[],
-  ): ChapterBucket => {
-    const idx = buckets.length + 1;
-    const id = `ch-${String(idx).padStart(3, "0")}`;
-    const cleanTitle = headingPlainTitle(inlines, title).trim();
-    const bucket: ChapterBucket = {
-      id,
-      href: `EPUB/text/${id}.xhtml`,
-      title: cleanTitle || `Chapter ${idx}`,
-      ...(inlines?.length ? { inlines } : {}),
-      subtitle,
-      byline,
-      startPage: page,
-      items: [],
-      footnotes: [],
-    };
-    buckets.push(bucket);
-    current = bucket;
-    return bucket;
+function openChapterBucket(
+  state: BucketBuilderState,
+  args: {
+    page: number;
+    title: string;
+    subtitle?: string;
+    byline?: string;
+    inlines?: PdfInlineRun[];
+  },
+): ChapterBucket {
+  const idx = state.buckets.length + 1;
+  const id = `ch-${String(idx).padStart(3, "0")}`;
+  const cleanTitle = headingPlainTitle(args.inlines, args.title).trim();
+  const bucket: ChapterBucket = {
+    id,
+    href: `EPUB/text/${id}.xhtml`,
+    title: cleanTitle || `Chapter ${idx}`,
+    ...(args.inlines?.length ? { inlines: args.inlines } : {}),
+    subtitle: args.subtitle,
+    byline: args.byline,
+    startPage: args.page,
+    items: [],
+    footnotes: [],
   };
+  state.buckets.push(bucket);
+  state.current = bucket;
+  return bucket;
+}
 
-  let lastSectionId: string | undefined;
+function resolvePageBucket(
+  state: BucketBuilderState,
+  page: PdfSpecPage,
+  outlineByPage: Map<number, string>,
+  bookTitle: string,
+): { hasTopH1: boolean } {
+  const firstBlock = page.blocks[0];
+  const hasTopH1 = firstBlock?.kind === "heading" && firstBlock.level === 1;
+  const outlineTitle = outlineByPage.get(page.page);
+  const sectionChanged = Boolean(
+    page.sectionId && page.sectionId !== state.lastSectionId,
+  );
+
+  if (hasTopH1) {
+    openChapterBucket(state, {
+      page: page.page,
+      title: firstBlock.text,
+      subtitle: firstBlock.subtitle,
+      byline: firstBlock.byline,
+      inlines: firstBlock.inlines,
+    });
+    state.lastSectionId = page.sectionId ?? state.lastSectionId;
+  } else if (
+    outlineTitle &&
+    (!state.current || page.page > state.current.startPage)
+  ) {
+    openChapterBucket(state, { page: page.page, title: outlineTitle });
+    state.lastSectionId = page.sectionId ?? state.lastSectionId;
+  } else if (sectionChanged) {
+    openChapterBucket(state, { page: page.page, title: page.sectionId! });
+    state.lastSectionId = page.sectionId;
+  } else if (!state.current) {
+    openChapterBucket(state, { page: page.page, title: bookTitle });
+    state.lastSectionId = page.sectionId;
+  }
+  return { hasTopH1 };
+}
+
+function mergeParagraphBlocks(
+  prevPara: Extract<PdfBlock, { kind: "paragraph" }>,
+  nextPara: Extract<PdfBlock, { kind: "paragraph" }>,
+): Extract<PdfBlock, { kind: "paragraph" }> {
+  const mergedInlines =
+    prevPara.inlines || nextPara.inlines
+      ? joinStitchedInlines(
+          prevPara.inlines ?? [{ kind: "text" as const, text: prevPara.text }],
+          nextPara.inlines ?? [{ kind: "text" as const, text: nextPara.text }],
+        )
+      : undefined;
+  return {
+    ...prevPara,
+    text: joinStitchedText(prevPara.text, nextPara.text),
+    ...(mergedInlines ? { inlines: mergedInlines } : {}),
+    stitchWithNextPage: nextPara.stitchWithNextPage,
+  };
+}
+
+function findTargetParagraphItem(
+  items: ChapterBucketItem[],
+  stitchTarget: string,
+): Extract<ChapterBucketItem, { kind: "block" }> | undefined {
+  for (let k = items.length - 1; k >= 0; k--) {
+    const item = items[k];
+    if (
+      item.kind === "block" &&
+      item.block.kind === "paragraph" &&
+      item.block.id === stitchTarget
+    ) {
+      return item;
+    }
+  }
+  return undefined;
+}
+
+function findPrecedingParagraphItem(
+  items: ChapterBucketItem[],
+): Extract<ChapterBucketItem, { kind: "block" }> | undefined {
+  for (let k = items.length - 1; k >= 0; k--) {
+    const item = items[k];
+    if (item.kind === "pagebreak") continue;
+    // Skip intervening floating figures/tables so merged paragraphs keep floats deferred after them.
+    if (item.block.kind === "figure" || item.block.kind === "table") continue;
+    return item.block.kind === "paragraph" ? item : undefined;
+  }
+  return undefined;
+}
+
+function tryStitchParagraphIntoBucket(
+  bucket: ChapterBucket,
+  block: Extract<PdfBlock, { kind: "paragraph" }>,
+): boolean {
+  const target = block.stitchTarget
+    ? findTargetParagraphItem(bucket.items, block.stitchTarget)
+    : findPrecedingParagraphItem(bucket.items);
+  if (
+    !target ||
+    target.block.kind !== "paragraph" ||
+    target.block.stitchWithNextPage === false
+  ) {
+    return false;
+  }
+  target.block = mergeParagraphBlocks(target.block, block);
+  return true;
+}
+
+function tryStitchTableIntoBucket(
+  bucket: ChapterBucket,
+  block: Extract<PdfBlock, { kind: "table" }>,
+): boolean {
+  for (let k = bucket.items.length - 1; k >= 0; k--) {
+    const item = bucket.items[k];
+    if (item.kind === "pagebreak" || item.block.kind === "figure") continue;
+    if (
+      item.block.kind !== "table" ||
+      item.block.stitchWithNextPage === false
+    ) {
+      return false;
+    }
+    item.block = {
+      ...item.block,
+      body: [...item.block.body, ...block.body],
+      foot: block.foot ?? item.block.foot,
+      stitchWithNextPage: block.stitchWithNextPage,
+    };
+    return true;
+  }
+  return false;
+}
+
+function appendPageBlock(
+  state: BucketBuilderState,
+  block: PdfBlock,
+  blockIndex: number,
+  pageNumber: number,
+  warnings: PdfDiagnostic[],
+): void {
+  if (block.kind === "heading" && block.level === 1 && blockIndex > 0) {
+    openChapterBucket(state, {
+      page: pageNumber,
+      title: block.text,
+      subtitle: block.subtitle,
+      byline: block.byline,
+      inlines: block.inlines,
+    });
+    return;
+  }
+  if (block.kind === "paragraph" && block.continueFromPrevPage) {
+    if (tryStitchParagraphIntoBucket(state.current!, block)) return;
+    warnings.push({
+      code: "STITCH_ORPHAN_PARAGRAPH",
+      severity: "warning",
+      page: pageNumber,
+      message: `Page ${pageNumber} paragraph marked continueFromPrevPage=true had no preceding paragraph to merge into; preserved as standalone paragraph`,
+    });
+  }
+  if (block.kind === "table" && block.continueFromPrevPage) {
+    if (tryStitchTableIntoBucket(state.current!, block)) return;
+    warnings.push({
+      code: "STITCH_ORPHAN_TABLE",
+      severity: "warning",
+      page: pageNumber,
+      message: `Page ${pageNumber} table marked continueFromPrevPage=true had no preceding table to merge into; preserved as standalone table`,
+    });
+  }
+  state.current!.items.push({
+    kind: "block",
+    block: structuredClone(block),
+    page: pageNumber,
+  });
+}
+
+function mergeContinuedFootnote(
+  bucket: ChapterBucket,
+  fn: PdfFootnoteItem,
+): boolean {
+  const target =
+    bucket.footnotes.find((existing) => existing.id === fn.id) ??
+    bucket.footnotes.at(-1);
+  if (!target) return false;
+  const prevText = target.text;
+  const prevInlines = target.inlines;
+  target.text = joinStitchedText(prevText, fn.text);
+  if (prevInlines || fn.inlines) {
+    target.inlines = [
+      ...(prevInlines ?? [{ kind: "text", text: prevText }]),
+      ...(fn.inlines ?? [{ kind: "text", text: fn.text }]),
+    ];
+  }
+  return true;
+}
+
+function appendPageFootnotes(
+  bucket: ChapterBucket,
+  footnotes: PdfFootnoteItem[],
+  pageNumber: number,
+  warnings: PdfDiagnostic[],
+): void {
+  for (const fn of footnotes) {
+    if (fn.continueFromPrevPage) {
+      if (mergeContinuedFootnote(bucket, fn)) continue;
+      warnings.push({
+        code: "STITCH_ORPHAN_FOOTNOTE",
+        severity: "warning",
+        page: pageNumber,
+        message: `Page ${pageNumber} footnote "${fn.id}" marked continueFromPrevPage=true had no preceding footnote; preserved as standalone footnote`,
+      });
+    }
+    bucket.footnotes.push({ ...structuredClone(fn), sourcePage: pageNumber });
+  }
+}
+
+export function buildChapterBuckets(spec: PdfSpec): {
+  buckets: ChapterBucket[];
+  warnings: PdfDiagnostic[];
+} {
+  const outlineByPage = indexTopLevelOutlineByPage(spec.outline);
+  const state: BucketBuilderState = {
+    buckets: [],
+    current: undefined,
+    lastSectionId: undefined,
+  };
+  const warnings: PdfDiagnostic[] = [];
 
   for (const p of spec.pages) {
-    const firstBlock = p.blocks[0];
-    const hasTopH1 = firstBlock?.kind === "heading" && firstBlock.level === 1;
-    const outlineTitle = outlineByPage.get(p.page);
-    const sectionChanged = Boolean(
-      p.sectionId && p.sectionId !== lastSectionId,
+    const { hasTopH1 } = resolvePageBucket(
+      state,
+      p,
+      outlineByPage,
+      spec.metadata.title,
     );
-
-    if (hasTopH1) {
-      openBucket(
-        p.page,
-        firstBlock.text,
-        firstBlock.subtitle,
-        firstBlock.byline,
-        firstBlock.inlines,
-      );
-      lastSectionId = p.sectionId ?? lastSectionId;
-    } else if (outlineTitle && (!current || p.page > current.startPage)) {
-      openBucket(p.page, outlineTitle);
-      lastSectionId = p.sectionId ?? lastSectionId;
-    } else if (sectionChanged) {
-      openBucket(p.page, p.sectionId!);
-      lastSectionId = p.sectionId;
-    } else if (!current) {
-      openBucket(p.page, spec.metadata.title);
-      lastSectionId = p.sectionId;
-    }
-
-    current!.items.push({ kind: "pagebreak", page: p.page });
+    state.current!.items.push({ kind: "pagebreak", page: p.page });
 
     const startIndex = hasTopH1 ? 1 : 0;
     for (let bi = startIndex; bi < p.blocks.length; bi++) {
-      const block = p.blocks[bi];
-      if (block.kind === "heading" && block.level === 1 && bi > 0) {
-        openBucket(
-          p.page,
-          block.text,
-          block.subtitle,
-          block.byline,
-          block.inlines,
-        );
-        continue;
-      }
-
-      if (block.kind === "paragraph" && block.continueFromPrevPage) {
-        let merged = false;
-        const mergeParagraphInto = (
-          prevPara: Extract<PdfBlock, { kind: "paragraph" }>,
-        ): Extract<PdfBlock, { kind: "paragraph" }> => {
-          const mergedInlines =
-            prevPara.inlines || block.inlines
-              ? joinStitchedInlines(
-                  prevPara.inlines ?? [
-                    { kind: "text" as const, text: prevPara.text },
-                  ],
-                  block.inlines ?? [
-                    { kind: "text" as const, text: block.text },
-                  ],
-                )
-              : undefined;
-          return {
-            ...prevPara,
-            text: joinStitchedText(prevPara.text, block.text),
-            ...(mergedInlines ? { inlines: mergedInlines } : {}),
-            stitchWithNextPage: block.stitchWithNextPage,
-          };
-        };
-        for (let k = current!.items.length - 1; k >= 0; k--) {
-          const item = current!.items[k];
-          if (item.kind === "pagebreak") continue;
-          if (block.stitchTarget) {
-            if (
-              item.block.kind === "paragraph" &&
-              item.block.id === block.stitchTarget
-            ) {
-              if (item.block.stitchWithNextPage === false) break;
-              item.block = mergeParagraphInto(item.block);
-              merged = true;
-              break;
-            }
-            continue;
-          }
-          // Skip intervening floating figures/tables so merged paragraphs keep floats deferred after them.
-          if (item.block.kind === "figure" || item.block.kind === "table") {
-            continue;
-          }
-          if (item.block.kind === "paragraph") {
-            if (item.block.stitchWithNextPage === false) break;
-            item.block = mergeParagraphInto(item.block);
-            merged = true;
-          }
-          break;
-        }
-        if (merged) continue;
-        warnings.push({
-          code: "STITCH_ORPHAN_PARAGRAPH",
-          severity: "warning",
-          page: p.page,
-          message: `Page ${p.page} paragraph marked continueFromPrevPage=true had no preceding paragraph to merge into; preserved as standalone paragraph`,
-        });
-      }
-
-      if (block.kind === "table" && block.continueFromPrevPage) {
-        let merged = false;
-        for (let k = current!.items.length - 1; k >= 0; k--) {
-          const item = current!.items[k];
-          if (item.kind === "pagebreak" || item.block.kind === "figure") {
-            continue;
-          }
-          if (item.block.kind === "table") {
-            if (item.block.stitchWithNextPage === false) break;
-            item.block = {
-              ...item.block,
-              body: [...item.block.body, ...block.body],
-              foot: block.foot ?? item.block.foot,
-              stitchWithNextPage: block.stitchWithNextPage,
-            };
-            merged = true;
-          }
-          break;
-        }
-        if (merged) continue;
-        warnings.push({
-          code: "STITCH_ORPHAN_TABLE",
-          severity: "warning",
-          page: p.page,
-          message: `Page ${p.page} table marked continueFromPrevPage=true had no preceding table to merge into; preserved as standalone table`,
-        });
-      }
-
-      current!.items.push({
-        kind: "block",
-        block: structuredClone(block),
-        page: p.page,
-      });
+      appendPageBlock(state, p.blocks[bi], bi, p.page, warnings);
     }
-
-    for (const fn of p.footnotes) {
-      if (fn.continueFromPrevPage) {
-        const target =
-          current!.footnotes.find((existing) => existing.id === fn.id) ??
-          current!.footnotes[current!.footnotes.length - 1];
-        if (target) {
-          const prevText = target.text;
-          const prevInlines = target.inlines;
-          target.text = joinStitchedText(prevText, fn.text);
-          if (prevInlines || fn.inlines) {
-            target.inlines = [
-              ...(prevInlines ?? [{ kind: "text", text: prevText }]),
-              ...(fn.inlines ?? [{ kind: "text", text: fn.text }]),
-            ];
-          }
-          continue;
-        }
-        warnings.push({
-          code: "STITCH_ORPHAN_FOOTNOTE",
-          severity: "warning",
-          page: p.page,
-          message: `Page ${p.page} footnote "${fn.id}" marked continueFromPrevPage=true had no preceding footnote; preserved as standalone footnote`,
-        });
-      }
-      current!.footnotes.push({ ...structuredClone(fn), sourcePage: p.page });
-    }
+    appendPageFootnotes(state.current!, p.footnotes, p.page, warnings);
   }
 
-  if (buckets.length === 0) {
-    buckets.push({
+  if (state.buckets.length === 0) {
+    state.buckets.push({
       id: "ch-001",
       href: "EPUB/text/ch-001.xhtml",
       title: spec.metadata.title,
@@ -394,30 +454,7 @@ export function buildChapterBuckets(spec: PdfSpec): {
       footnotes: [],
     });
   }
-  return { buckets, warnings };
-}
-
-function validateOrCompileMath(
-  compileMath: ReturnType<typeof createMathCompiler>,
-  expr: { tex?: string; mathml?: string; alt: string },
-  display: boolean,
-): string {
-  if (expr.mathml) {
-    let raw = expr.mathml.trim();
-    if (!raw.includes("xmlns=")) {
-      raw = raw.replace(
-        /^<math\b/,
-        `<math xmlns="http://www.w3.org/1998/Math/MathML"`,
-      );
-    }
-    if (!raw.includes("alttext=") && expr.alt) {
-      raw = raw.replace(/^<math\b/, `<math alttext="${e(expr.alt)}"`);
-    }
-    xml(raw, "MathML");
-    return raw;
-  }
-  if (expr.tex) return compileMath(expr.tex, display).mathml;
-  fail("MATH_CONVERSION", "Formula block requires either tex or mathml");
+  return { buckets: state.buckets, warnings };
 }
 
 export async function renderChapterBucket(args: {
@@ -440,302 +477,62 @@ export async function renderChapterBucket(args: {
   hasMath: boolean;
   navItem: NavItem;
 }> {
-  const {
+  const { bucket, lang, notesLabel, chapterStyles } = args;
+  const ctx: ChapterRenderContext = {
     bucket,
-    lang,
-    notesLabel,
-    chapterStyles,
-    compileMath,
-    registerImage,
-    figureProvenance,
-    pageListItems,
-    bookNotes,
-  } = args;
-
-  let hasMath = false;
-  let prevHeadingLevel = 1;
-  const subHeadings: NavItem[] = [];
-  const noteRefsByNoteId = new Map<string, string[]>();
-  const noteRefPageById = new Map<string, number>();
-  let noteRefSeq = 0;
-
-  const renderInlines = (
-    runs: PdfInlineRun[] | undefined,
-    fallbackText = "",
-    pageNum = bucket.startPage,
-  ): string => {
-    if (!runs || runs.length === 0) return e(fallbackText);
-    return runs
-      .map((r) => {
-        if (r.kind === "text") {
-          let out = e(r.text);
-          if (r.code) out = `<code>${out}</code>`;
-          if (r.bold) out = `<strong>${out}</strong>`;
-          if (r.italic) out = `<em>${out}</em>`;
-          if (r.sup) out = `<sup>${out}</sup>`;
-          if (r.sub) out = `<sub>${out}</sub>`;
-          return out;
-        }
-        if (r.kind === "ruby") {
-          return `<ruby>${e(r.base)}<rt>${e(r.rt)}</rt></ruby>`;
-        }
-        if (r.kind === "math-inline") {
-          hasMath = true;
-          return validateOrCompileMath(compileMath, r, false);
-        }
-        noteRefSeq++;
-        const refId = `fnref-${bucket.id}-${r.id}-${noteRefSeq}`;
-        const list = noteRefsByNoteId.get(r.id) ?? [];
-        list.push(refId);
-        noteRefsByNoteId.set(r.id, list);
-        if (!noteRefPageById.has(r.id)) noteRefPageById.set(r.id, pageNum);
-        const globalTarget = bookNotes?.targets.get(r.id);
-        const targetHref =
-          globalTarget && globalTarget.href !== bucket.href
-            ? `${relative(bucket.href, globalTarget.href)}#${globalTarget.elementId}`
-            : `#${globalTarget?.elementId ?? `fn-${bucket.id}-${r.id}`}`;
-        return `<a epub:type="noteref" role="doc-noteref" id="${e(refId)}" href="${e(targetHref)}"><sup>${e(r.label)}</sup></a>`;
-      })
-      .join("");
+    compileMath: args.compileMath,
+    registerImage: args.registerImage,
+    figureProvenance: args.figureProvenance,
+    pageListItems: args.pageListItems,
+    bookNotes: args.bookNotes,
+    htmlParts: [],
+    subHeadings: [],
+    noteRefsByNoteId: new Map(),
+    noteRefPageById: new Map(),
+    hasMath: false,
+    prevHeadingLevel: 1,
+    subHeadingIndex: 0,
+    prevBlockKind: "heading",
+    noteRefSeq: 0,
   };
 
-  const renderCell = (
-    cell: PdfTableCell,
-    defaultHeader: boolean,
-    pageNum: number,
-  ): string => {
-    const isHeader = cell.header ?? defaultHeader;
-    const tag = isHeader ? "th" : "td";
-    const scopeAttr = isHeader ? ` scope="${e(cell.scope ?? "col")}"` : "";
-    const rsAttr =
-      cell.rowspan && cell.rowspan > 1 ? ` rowspan="${cell.rowspan}"` : "";
-    const csAttr =
-      cell.colspan && cell.colspan > 1 ? ` colspan="${cell.colspan}"` : "";
-    const alignClass = cell.align ? ` class="align-${cell.align}"` : "";
-    const inner = renderInlines(cell.inlines, cell.text ?? "", pageNum);
-    return `<${tag}${scopeAttr}${rsAttr}${csAttr}${alignClass}>${inner}</${tag}>`;
-  };
-
-  const htmlParts: string[] = [
-    `<h1 id="${e(bucket.id)}-title">${renderInlines(bucket.inlines, bucket.title, bucket.startPage)}</h1>`,
-  ];
+  ctx.htmlParts.push(
+    `<h1 id="${e(bucket.id)}-title">${renderInlineRuns(bucket.inlines, bucket.title, bucket.startPage, ctx)}</h1>`,
+  );
   if (bucket.subtitle?.trim()) {
-    htmlParts.push(
+    ctx.htmlParts.push(
       `<p class="chapter-subtitle">${e(bucket.subtitle.trim())}</p>`,
     );
   }
   if (bucket.byline?.trim()) {
-    htmlParts.push(`<p class="chapter-byline">${e(bucket.byline.trim())}</p>`);
-  }
-
-  let subHeadingIndex = 0;
-  let prevBlockKind: string | undefined = "heading";
-  for (const entry of bucket.items) {
-    if (entry.kind === "pagebreak") {
-      const pid = `page-${entry.page}`;
-      htmlParts.push(
-        `<span class="pagebreak" id="${pid}" epub:type="pagebreak" role="doc-pagebreak" title="${entry.page}"/>`,
-      );
-      pageListItems.push({
-        title: String(entry.page),
-        href: `${bucket.href}#${pid}`,
-        children: [],
-      });
-      continue;
-    }
-
-    const b = entry.block;
-    switch (b.kind) {
-      case "heading": {
-        subHeadingIndex++;
-        const clampedLevel = Math.min(
-          6,
-          Math.max(2, Math.min(b.level, prevHeadingLevel + 1)),
-        );
-        prevHeadingLevel = clampedLevel;
-        const hid = b.id
-          ? `${bucket.id}-${b.id}`
-          : `${bucket.id}-sec-${subHeadingIndex}`;
-        htmlParts.push(
-          `<h${clampedLevel} id="${e(hid)}">${renderInlines(b.inlines, b.text, entry.page)}</h${clampedLevel}>`,
-        );
-        if (clampedLevel === 2) {
-          subHeadings.push({
-            title:
-              headingPlainTitle(b.inlines, b.text) ||
-              `Section ${subHeadingIndex}`,
-            href: `${bucket.href}#${hid}`,
-            children: [],
-          });
-        }
-        if (b.subtitle?.trim()) {
-          htmlParts.push(
-            `<p class="chapter-subtitle">${e(b.subtitle.trim())}</p>`,
-          );
-        }
-        if (b.byline?.trim()) {
-          htmlParts.push(`<p class="chapter-byline">${e(b.byline.trim())}</p>`);
-        }
-        break;
-      }
-      case "paragraph": {
-        const classes: string[] = [];
-        const isBodyVoice = !b.voice || b.voice === "body";
-        if (!isBodyVoice) classes.push(`voice-${b.voice}`);
-        else if (isOpeningParagraphAfter(prevBlockKind))
-          classes.push("opening");
-        const gapClass = paragraphGapClass(b.gapBefore);
-        if (gapClass) classes.push(gapClass);
-        const alignClass = paragraphAlignClass(b.align);
-        if (alignClass) classes.push(alignClass);
-        const clsAttr = classes.length ? ` class="${classes.join(" ")}"` : "";
-        if (b.voice === "quote") {
-          htmlParts.push(
-            `<blockquote${clsAttr}><p>${renderInlines(b.inlines, b.text, entry.page)}</p></blockquote>`,
-          );
-        } else {
-          htmlParts.push(
-            `<p${clsAttr}>${renderInlines(b.inlines, b.text, entry.page)}</p>`,
-          );
-        }
-        break;
-      }
-      case "math-block": {
-        hasMath = true;
-        const mml = validateOrCompileMath(compileMath, b, true);
-        htmlParts.push(
-          `<div class="math-display" tabindex="0" role="region" aria-label="${e(b.alt || "Mathematical expression")}">${mml}</div>`,
-        );
-        break;
-      }
-      case "table": {
-        const captionText = b.caption.trim() || "Table";
-        let headRows = b.head ?? [];
-        let bodyRows = b.body;
-        const hasAnyHeader =
-          headRows.length > 0 || bodyRows.some((r) => r.some((c) => c.header));
-        if (!hasAnyHeader && bodyRows.length > 0) {
-          headRows = [bodyRows[0]];
-          bodyRows = bodyRows.slice(1);
-        }
-        const thead = headRows.length
-          ? `<thead>${headRows.map((row) => `<tr>${row.map((c) => renderCell(c, true, entry.page)).join("")}</tr>`).join("")}</thead>`
-          : "";
-        const tbody = `<tbody>${(bodyRows.length ? bodyRows : [[]])
-          .map(
-            (row) =>
-              `<tr>${row.map((c) => renderCell(c, false, entry.page)).join("")}</tr>`,
-          )
-          .join("")}</tbody>`;
-        const tfoot = b.foot?.length
-          ? `<tfoot>${b.foot.map((row) => `<tr>${row.map((c) => renderCell(c, false, entry.page)).join("")}</tr>`).join("")}</tfoot>`
-          : "";
-        htmlParts.push(
-          `<div class="table-container" tabindex="0" role="region" aria-label="${e(captionText)}"><table><caption>${e(captionText)}</caption>${thead}${tbody}${tfoot}</table></div>`,
-        );
-        break;
-      }
-      case "figure": {
-        const imgRec = await registerImage(b.src, false);
-        if (b.provenance) figureProvenance.push(b.provenance);
-        const isDecorative = Boolean(b.decorative) || !b.alt.trim();
-        const altText = isDecorative ? "" : b.alt.trim();
-        const roleAttr = isDecorative ? ' role="presentation"' : "";
-        const capHtml = b.caption?.trim()
-          ? `<figcaption>${e(b.caption.trim())}</figcaption>`
-          : "";
-        htmlParts.push(
-          `<figure><img src="${e(relative(bucket.href, imgRec.href))}" alt="${e(altText)}"${roleAttr}/>${capHtml}</figure>`,
-        );
-        break;
-      }
-      case "list": {
-        const listTag = b.ordered ? "ol" : "ul";
-        const liHtml = b.items
-          .map((item) =>
-            typeof item === "string"
-              ? `<li>${e(item)}</li>`
-              : `<li>${renderInlines(item.inlines, item.text, entry.page)}</li>`,
-          )
-          .join("");
-        htmlParts.push(`<${listTag}>${liHtml}</${listTag}>`);
-        break;
-      }
-      case "hr":
-        htmlParts.push("<hr/>");
-        break;
-    }
-    prevBlockKind = b.kind;
-  }
-
-  const definedNoteIds = new Set(bucket.footnotes.map((fn) => fn.id));
-  for (const [refNoteId, refPage] of noteRefPageById.entries()) {
-    if (!definedNoteIds.has(refNoteId) && !bookNotes?.targets.has(refNoteId)) {
-      fail(
-        "FOOTNOTE_MISSING",
-        `Chapter "${bucket.title}" (page ${refPage}) references missing footnote "${refNoteId}"`,
-        { chapter: bucket.id, page: refPage, footnoteId: refNoteId },
-      );
-    }
-  }
-
-  if (bucket.footnotes.length > 0) {
-    const notesHeadingLevel = Math.min(prevHeadingLevel + 1, 2);
-    htmlParts.push(
-      `<section class="footnotes" epub:type="footnotes"><h${notesHeadingLevel}>${e(notesLabel)}</h${notesHeadingLevel}>`,
+    ctx.htmlParts.push(
+      `<p class="chapter-byline">${e(bucket.byline.trim())}</p>`,
     );
-    for (const fn of bucket.footnotes) {
-      const globalRefs = bookNotes?.refsByNoteId.get(fn.id);
-      const localRefs = noteRefsByNoteId.get(fn.id);
-      const resolvedRefs: { href: string }[] =
-        globalRefs && globalRefs.length > 0
-          ? globalRefs.map((ref) => ({
-              href:
-                ref.sourceHref === bucket.href
-                  ? `#${ref.refId}`
-                  : `${relative(bucket.href, ref.sourceHref)}#${ref.refId}`,
-            }))
-          : (localRefs ?? []).map((refId) => ({ href: `#${refId}` }));
-      if (resolvedRefs.length === 0) {
-        fail(
-          "FOOTNOTE_UNREFERENCED",
-          `Footnote "${fn.id}" (label "${fn.label}") on page ${fn.sourcePage} has no matching in-text noteref; return page ${fn.sourcePage} to its worker instead of fabricating an anchor`,
-          {
-            chapter: bucket.id,
-            page: fn.sourcePage,
-            footnoteId: fn.id,
-            label: fn.label,
-          },
-        );
-      }
-      const backlinks = resolvedRefs
-        .map(
-          (ref, idx) =>
-            `<a role="doc-backlink" href="${e(ref.href)}">↩${resolvedRefs.length > 1 ? String(idx + 1) : ""}</a>`,
-        )
-        .join(" ");
-      htmlParts.push(
-        `<aside epub:type="footnote" role="doc-footnote" id="${e(`fn-${bucket.id}-${fn.id}`)}"><p>${renderInlines(fn.inlines, fn.text, fn.sourcePage)} ${backlinks}</p></aside>`,
-      );
-    }
-    htmlParts.push("</section>");
   }
+
+  await bucket.items.reduce<Promise<void>>(async (prev, entry) => {
+    await prev;
+    await renderBucketEntry(entry, ctx);
+  }, Promise.resolve());
+
+  assertAllNoteRefsResolved(ctx);
+  renderBucketFootnotes(notesLabel, ctx);
 
   const chapterXhtml = shell(
     bucket.title,
     lang,
-    `<main epub:type="bodymatter">${htmlParts.join("\n")}</main>`,
+    `<main epub:type="bodymatter">${ctx.htmlParts.join("\n")}</main>`,
     chapterStyles,
     ' class="single-column" dir="ltr"',
   );
   xml(chapterXhtml, bucket.href);
   return {
     chapterXhtml,
-    hasMath,
+    hasMath: ctx.hasMath,
     navItem: {
       title: bucket.title,
       href: bucket.href,
-      children: subHeadings,
+      children: ctx.subHeadings,
     },
   };
 }

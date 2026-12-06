@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -55,26 +56,54 @@ function assertSafeWorkDir(resolvedDir: string): void {
   }
 }
 
+async function measureDirEntry(
+  dirPath: string,
+  entry: Dirent,
+): Promise<{ bytes: number; files: number }> {
+  if (entry.isSymbolicLink()) return { bytes: 0, files: 0 };
+  const full = path.join(dirPath, entry.name);
+  if (entry.isDirectory()) return measureDirTree(full);
+  if (entry.isFile()) {
+    const st = await fs.stat(full);
+    return { bytes: st.size, files: 1 };
+  }
+  return { bytes: 0, files: 0 };
+}
+
 async function measureDirTree(
   dirPath: string,
 ): Promise<{ bytes: number; files: number }> {
+  const entries = await fs.readdir(dirPath, { withFileTypes: true });
+  const results = await Promise.all(
+    entries.map((entry) => measureDirEntry(dirPath, entry)),
+  );
   let bytes = 0;
   let files = 0;
-  const entries = await fs.readdir(dirPath, { withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    const full = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      const sub = await measureDirTree(full);
-      bytes += sub.bytes;
-      files += sub.files;
-    } else if (entry.isFile()) {
-      const st = await fs.stat(full);
-      bytes += st.size;
-      files += 1;
-    }
+  for (const sub of results) {
+    bytes += sub.bytes;
+    files += sub.files;
   }
   return { bytes, files };
+}
+
+function classifyWorkDirEntry(
+  entry: Dirent,
+  dirPath: string,
+  rootWorkDir: string,
+  removedTargets: string[],
+  retainedPaths: string[],
+): string | undefined {
+  const full = path.join(dirPath, entry.name);
+  if (entry.isSymbolicLink() || entry.isFile()) {
+    retainedPaths.push(path.relative(rootWorkDir, full));
+    return undefined;
+  }
+  if (!entry.isDirectory()) return undefined;
+  if (BULKY_SCRATCH_DIRS.has(entry.name)) {
+    removedTargets.push(full);
+    return undefined;
+  }
+  return full;
 }
 
 async function collectScratchTargets(
@@ -84,29 +113,72 @@ async function collectScratchTargets(
   retainedPaths: string[],
 ): Promise<void> {
   const entries = await fs.readdir(dirPath, { withFileTypes: true });
+  const subDirs: string[] = [];
   for (const entry of entries) {
-    if (entry.isSymbolicLink()) {
-      retainedPaths.push(
-        path.relative(rootWorkDir, path.join(dirPath, entry.name)),
-      );
-      continue;
-    }
-    const full = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      if (BULKY_SCRATCH_DIRS.has(entry.name)) {
-        removedTargets.push(full);
-      } else {
-        await collectScratchTargets(
-          full,
-          rootWorkDir,
-          removedTargets,
-          retainedPaths,
-        );
-      }
-    } else if (entry.isFile()) {
-      retainedPaths.push(path.relative(rootWorkDir, full));
-    }
+    const subDir = classifyWorkDirEntry(
+      entry,
+      dirPath,
+      rootWorkDir,
+      removedTargets,
+      retainedPaths,
+    );
+    if (subDir) subDirs.push(subDir);
   }
+  await Promise.all(
+    subDirs.map((sub) =>
+      collectScratchTargets(sub, rootWorkDir, removedTargets, retainedPaths),
+    ),
+  );
+}
+
+async function verifyDeliveryAudit(
+  auditOption: string | undefined,
+): Promise<{ auditPath: string; auditSha256: string }> {
+  if (!auditOption) {
+    fail(
+      "WORK_CLEAN_UNVERIFIED",
+      "Pass --audit <delivery-audit.json> (with ok: true and status: completed) or explicit --force",
+    );
+  }
+  const auditPath = path.resolve(auditOption);
+  if (!(await exists(auditPath))) {
+    fail(
+      "WORK_CLEAN_UNVERIFIED",
+      `Delivery audit file does not exist: ${auditPath}`,
+    );
+  }
+  const auditSha256 = sha256(await readSourceFile(auditPath));
+  const rawAudit = await readJson<unknown>(auditPath);
+  const rec =
+    rawAudit && typeof rawAudit === "object"
+      ? (rawAudit as Record<string, unknown>)
+      : null;
+  if (
+    rec?.operation !== "delivery-audit" ||
+    rec.ok !== true ||
+    rec.status !== "completed"
+  ) {
+    fail(
+      "WORK_CLEAN_UNVERIFIED",
+      `Delivery audit ${auditPath} must record operation="delivery-audit", ok=true, and status="completed"`,
+    );
+  }
+  return { auditPath, auditSha256 };
+}
+
+async function removeScratchTarget(
+  target: string,
+  dryRun: boolean,
+): Promise<RemovedScratchDir> {
+  const measured = await measureDirTree(target);
+  if (!dryRun) {
+    await fs.rm(target, { recursive: true, force: false });
+  }
+  return {
+    path: target,
+    bytes: measured.bytes,
+    files: measured.files,
+  };
 }
 
 /**
@@ -125,7 +197,7 @@ export async function cleanPdfWorkDir(
   const resolvedDir = path.resolve(workDir);
   assertSafeWorkDir(resolvedDir);
   const st = await fs.stat(resolvedDir).catch(() => null);
-  if (!st || !st.isDirectory()) {
+  if (!st?.isDirectory()) {
     fail(
       "WORK_CLEAN_MISSING",
       `PDF work directory does not exist: ${resolvedDir}`,
@@ -134,41 +206,9 @@ export async function cleanPdfWorkDir(
 
   const forced = Boolean(options.force);
   const dryRun = Boolean(options.dryRun);
-  let auditPath: string | undefined;
-  let auditSha256: string | undefined;
-
-  if (!forced) {
-    if (!options.audit) {
-      fail(
-        "WORK_CLEAN_UNVERIFIED",
-        "Pass --audit <delivery-audit.json> (with ok: true and status: completed) or explicit --force",
-      );
-    }
-    auditPath = path.resolve(options.audit);
-    if (!(await exists(auditPath))) {
-      fail(
-        "WORK_CLEAN_UNVERIFIED",
-        `Delivery audit file does not exist: ${auditPath}`,
-      );
-    }
-    auditSha256 = sha256(await readSourceFile(auditPath));
-    const rawAudit = await readJson<unknown>(auditPath);
-    const rec =
-      rawAudit && typeof rawAudit === "object"
-        ? (rawAudit as Record<string, unknown>)
-        : null;
-    if (
-      !rec ||
-      rec.operation !== "delivery-audit" ||
-      rec.ok !== true ||
-      rec.status !== "completed"
-    ) {
-      fail(
-        "WORK_CLEAN_UNVERIFIED",
-        `Delivery audit ${auditPath} must record operation="delivery-audit", ok=true, and status="completed"`,
-      );
-    }
-  }
+  const auditMeta = forced
+    ? undefined
+    : await verifyDeliveryAudit(options.audit);
 
   const targetDirs: string[] = [];
   const retainedPaths: string[] = [];
@@ -178,23 +218,18 @@ export async function cleanPdfWorkDir(
     targetDirs,
     retainedPaths,
   );
-  targetDirs.sort();
-  retainedPaths.sort();
+  targetDirs.sort((a, b) => a.localeCompare(b, "en"));
+  retainedPaths.sort((a, b) => a.localeCompare(b, "en"));
 
   const removed: RemovedScratchDir[] = [];
-  let reclaimedBytes = 0;
-  for (const target of targetDirs) {
-    const measured = await measureDirTree(target);
-    if (!dryRun) {
-      await fs.rm(target, { recursive: true, force: false });
-    }
-    removed.push({
-      path: target,
-      bytes: measured.bytes,
-      files: measured.files,
-    });
-    reclaimedBytes += measured.bytes;
-  }
+  await targetDirs.reduce<Promise<void>>(
+    (chain, target) =>
+      chain.then(async () => {
+        removed.push(await removeScratchTarget(target, dryRun));
+      }),
+    Promise.resolve(),
+  );
+  const reclaimedBytes = removed.reduce((sum, item) => sum + item.bytes, 0);
 
   return {
     status: "pass",
@@ -202,7 +237,7 @@ export async function cleanPdfWorkDir(
     workDir: resolvedDir,
     dryRun,
     forced,
-    ...(auditPath ? { auditPath, auditSha256 } : {}),
+    ...auditMeta,
     removed,
     reclaimedBytes,
     retainedCount: retainedPaths.length,

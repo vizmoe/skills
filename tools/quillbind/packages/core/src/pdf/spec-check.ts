@@ -4,7 +4,6 @@ import { readJson } from "../json.js";
 import {
   PDF_SPEC_SCHEMA_VERSION,
   pageRequiresOcrVerification,
-  pdfRenderManifestSchema,
   pdfSpecSchema,
   pdfVerificationFileSchema,
   type PdfCheckReport,
@@ -14,6 +13,7 @@ import {
   type PdfPriorityFinding,
   type PdfRenderManifest,
   type PdfSpec,
+  type PdfSpecPage,
   type PdfVerificationFile,
 } from "../pdf-model.js";
 import { parsePdfPageSelection } from "./render-complexity.js";
@@ -22,6 +22,7 @@ import { checkStitchSymmetry, detectCharsetAnomalies } from "./shard-lint.js";
 import { detectUnlinkedNoteCalloutsInSpec } from "../unlinked-notes.js";
 import {
   collectPageTranscribedLines,
+  resolveOptionalRenderManifest,
   validateSpecFootnotes,
   validateTableGrid,
   verifyPdfSpecPages,
@@ -85,11 +86,13 @@ function detectNumericSignAnomalies(
     );
     const missingSign: string[] = [];
     for (const num of draftNegatives) {
-      const escaped = num.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const hasNegative = new RegExp(`[-−]\\s*${escaped}\\b`, "u").test(
+      const escaped = num.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+      const hasNegative = new RegExp(String.raw`[-−]\s*${escaped}\b`, "u").test(
         fullText,
       );
-      const hasPositive = new RegExp(`\\b${escaped}\\b`, "u").test(fullText);
+      const hasPositive = new RegExp(String.raw`\b${escaped}\b`, "u").test(
+        fullText,
+      );
       if (!hasNegative && hasPositive) missingSign.push(`-${num}`);
     }
     if (missingSign.length > 0) {
@@ -154,6 +157,256 @@ function buildPriorityFindings(
   });
 }
 
+async function loadOptionalVerification(
+  input: string | PdfVerificationFile | undefined,
+): Promise<PdfVerificationFile | undefined> {
+  if (!input) return undefined;
+  const raw =
+    typeof input === "string"
+      ? await readJson<unknown>(path.resolve(input))
+      : input;
+  return pdfVerificationFileSchema.parse(raw);
+}
+
+function collectPageDiagnostics(
+  allDiagnostics: readonly PdfDiagnostic[],
+  pageNumber: number,
+): { errors: PdfDiagnostic[]; warnings: PdfDiagnostic[] } {
+  const errors: PdfDiagnostic[] = [];
+  const warnings: PdfDiagnostic[] = [];
+  for (const d of allDiagnostics) {
+    if (d.page !== pageNumber) continue;
+    if (d.severity === "error") errors.push(d);
+    else warnings.push(d);
+  }
+  return { errors, warnings };
+}
+
+async function resolvePageInkStats(
+  page: PdfSpecPage,
+  manifestPage: PdfRenderManifest["pages"][number] | undefined,
+): Promise<{ projectionLineCount?: number; estimatedCharsFromInk?: number }> {
+  const renderPath = manifestPage?.path ?? page.render?.path;
+  const expectedRenderSha = manifestPage?.sha256 ?? page.render?.sha256;
+  const cachedInkValid =
+    page.inkStats !== undefined &&
+    (!expectedRenderSha ||
+      !page.inkStats.renderSha256 ||
+      page.inkStats.renderSha256 === expectedRenderSha);
+
+  if (cachedInkValid && page.inkStats) {
+    return {
+      projectionLineCount: page.inkStats.projectionLineCount,
+      estimatedCharsFromInk: page.inkStats.estimatedChars,
+    };
+  }
+  if (renderPath && (await exists(renderPath))) {
+    const proj = await detectLineGeometryFromImage(
+      renderPath,
+      page.widthPt,
+      page.heightPt,
+    );
+    return {
+      projectionLineCount: proj.geometry.length,
+      estimatedCharsFromInk: proj.estimatedChars,
+    };
+  }
+  return {};
+}
+
+function evaluateInkDriftWarnings(
+  pageNumber: number,
+  transcribedLines: readonly string[],
+  transcribedCharCount: number,
+  projectionLineCount: number | undefined,
+  estimatedCharsFromInk: number | undefined,
+): { estimatedWrappedLines?: number; warnings: PdfDiagnostic[] } {
+  if (
+    projectionLineCount === undefined ||
+    estimatedCharsFromInk === undefined
+  ) {
+    return { warnings: [] };
+  }
+  const warnings: PdfDiagnostic[] = [];
+  const estimatedWrappedLines = estimateWrappedLineCount(
+    transcribedLines,
+    projectionLineCount,
+    estimatedCharsFromInk,
+  );
+  if (
+    projectionLineCount >= 4 &&
+    estimatedWrappedLines > 0 &&
+    Math.abs(projectionLineCount - estimatedWrappedLines) /
+      projectionLineCount >
+      0.45
+  ) {
+    warnings.push({
+      code: "PDF_QA_LINE_COUNT_DRIFT",
+      severity: "warning",
+      page: pageNumber,
+      message: `Page ${pageNumber} projection detected ${projectionLineCount} visual lines vs ~${estimatedWrappedLines} estimated wrapped lines (${transcribedLines.length} blocks)`,
+    });
+  }
+  if (
+    estimatedCharsFromInk >= 30 &&
+    (transcribedCharCount < estimatedCharsFromInk * 0.35 ||
+      transcribedCharCount > estimatedCharsFromInk * 2.5)
+  ) {
+    warnings.push({
+      code: "PDF_QA_CHAR_COUNT_DRIFT",
+      severity: "warning",
+      page: pageNumber,
+      message: `Page ${pageNumber} ink estimate ~${estimatedCharsFromInk} chars vs ${transcribedCharCount} transcribed chars`,
+    });
+  }
+  return { estimatedWrappedLines, warnings };
+}
+
+async function evaluatePageQaSignal(
+  page: PdfSpecPage,
+  manifestPage: PdfRenderManifest["pages"][number] | undefined,
+  allPageDiagnostics: readonly PdfDiagnostic[],
+): Promise<{
+  signal: PdfPageQaSignal;
+  ocrDiffEntry?: { page: number; ratio: number };
+}> {
+  const { errors, warnings } = collectPageDiagnostics(
+    allPageDiagnostics,
+    page.page,
+  );
+  for (const b of page.blocks) {
+    if (b.kind === "table") {
+      errors.push(...validateTableGrid(b, { page: page.page }));
+    }
+  }
+
+  const transcribedLines = collectPageTranscribedLines(page);
+  const fullText = transcribedLines.join("\n");
+  const transcribedCharCount = fullText.replaceAll(/\s+/gu, "").length;
+  const charsetAnomalies = detectCharsetAnomalies(fullText);
+  warnings.push(
+    ...charsetAnomalies.map((anomaly): PdfDiagnostic => ({
+      code: "PDF_QA_CHARSET_ANOMALY",
+      severity: "warning",
+      page: page.page,
+      message: anomaly,
+    })),
+  );
+
+  const { projectionLineCount, estimatedCharsFromInk } =
+    await resolvePageInkStats(page, manifestPage);
+  const inkDrift = evaluateInkDriftWarnings(
+    page.page,
+    transcribedLines,
+    transcribedCharCount,
+    projectionLineCount,
+    estimatedCharsFromInk,
+  );
+  warnings.push(...inkDrift.warnings);
+
+  let rawOcrEditDistanceRatio: number | undefined;
+  let ocrDiffEntry: { page: number; ratio: number } | undefined;
+  if (page.rawOcrDraft?.trim()) {
+    rawOcrEditDistanceRatio = normalizedEditDistanceRatio(
+      page.rawOcrDraft,
+      fullText,
+    );
+    ocrDiffEntry = { page: page.page, ratio: rawOcrEditDistanceRatio };
+    if (rawOcrEditDistanceRatio > 0.45) {
+      warnings.push({
+        code: "PDF_QA_OCR_DIFF_HIGH",
+        severity: "warning",
+        page: page.page,
+        message: `Page ${page.page} edit distance vs embedded OCR draft is ${(rawOcrEditDistanceRatio * 100).toFixed(1)}% (summarized in ocrDiffSummary)`,
+      });
+    }
+  }
+
+  warnings.push(
+    ...detectNumericSignAnomalies(
+      fullText,
+      page.rawOcrDraft,
+      rawOcrEditDistanceRatio,
+    ).map((numIssue): PdfDiagnostic => ({
+      code: "PDF_QA_NUMERIC_SIGN_ANOMALY",
+      severity: "warning",
+      page: page.page,
+      message: `Page ${page.page}: ${numIssue}`,
+    })),
+  );
+
+  const unresolvedCount = page.transcription?.unresolved.length ?? 0;
+  if (unresolvedCount > 0) {
+    errors.push({
+      code: "PDF_UNRESOLVED_ITEMS",
+      severity: "error",
+      page: page.page,
+      message: `Page ${page.page} has ${unresolvedCount} unresolved transcription item(s)`,
+    });
+  }
+
+  return {
+    ocrDiffEntry,
+    signal: {
+      page: page.page,
+      classification: page.classification,
+      ocrTrust: page.ocrTrust,
+      requiresVerification: pageRequiresOcrVerification(page),
+      transcribedLineCount: transcribedLines.length,
+      ...(inkDrift.estimatedWrappedLines !== undefined
+        ? { estimatedWrappedLines: inkDrift.estimatedWrappedLines }
+        : {}),
+      transcribedCharCount,
+      ...(projectionLineCount !== undefined ? { projectionLineCount } : {}),
+      ...(estimatedCharsFromInk !== undefined ? { estimatedCharsFromInk } : {}),
+      ...(rawOcrEditDistanceRatio !== undefined
+        ? { rawOcrEditDistanceRatio }
+        : {}),
+      unresolvedCount,
+      charsetAnomalies,
+      warnings,
+      errors,
+    },
+  };
+}
+
+function appendGlobalPageLessDiagnostics(
+  diagnostics: readonly PdfDiagnostic[],
+  globalErrors: PdfDiagnostic[],
+  globalWarnings: PdfDiagnostic[],
+): void {
+  for (const d of diagnostics) {
+    if (d.page !== undefined) continue;
+    if (d.severity === "error") globalErrors.push(d);
+    else globalWarnings.push(d);
+  }
+}
+
+function buildOcrDiffSummary(
+  ocrDiffEntries: readonly { page: number; ratio: number }[],
+): PdfOcrDiffSummary {
+  const highDiffEntries = ocrDiffEntries
+    .filter((entry) => entry.ratio > 0.45)
+    .sort((a, b) => b.ratio - a.ratio || a.page - b.page);
+  return {
+    pagesCompared: ocrDiffEntries.length,
+    highDiffPageCount: highDiffEntries.length,
+    meanRatio:
+      ocrDiffEntries.length > 0
+        ? Math.round(
+            (ocrDiffEntries.reduce((acc, e) => acc + e.ratio, 0) /
+              ocrDiffEntries.length) *
+              10000,
+          ) / 10000
+        : 0,
+    maxRatio:
+      ocrDiffEntries.length > 0
+        ? Math.max(...ocrDiffEntries.map((e) => e.ratio))
+        : 0,
+    samplePages: highDiffEntries.slice(0, 10).map((e) => e.page),
+  };
+}
+
 /**
  * Compute cheap deterministic per-page QA signals (reusing cached ink stats when valid,
  * wrapped-line drift, numeric/sign checks, charset/script anomalies, stitch symmetry,
@@ -184,32 +437,15 @@ export async function checkPdfSpec(
     ? spec.pages.filter((p) => selectedPages.has(p.page))
     : spec.pages;
 
-  const manifest: PdfRenderManifest | undefined = options.renderManifest
-    ? typeof options.renderManifest === "string"
-      ? pdfRenderManifestSchema.parse(
-          await readJson<unknown>(path.resolve(options.renderManifest)),
-        )
-      : pdfRenderManifestSchema.parse(options.renderManifest)
-    : spec.renderManifestPath && (await exists(spec.renderManifestPath))
-      ? pdfRenderManifestSchema.parse(
-          await readJson<unknown>(spec.renderManifestPath),
-        )
-      : undefined;
-
-  const verification: PdfVerificationFile | undefined = options.verification
-    ? typeof options.verification === "string"
-      ? pdfVerificationFileSchema.parse(
-          await readJson<unknown>(path.resolve(options.verification)),
-        )
-      : pdfVerificationFileSchema.parse(options.verification)
-    : undefined;
+  const manifest = await resolveOptionalRenderManifest(
+    options.renderManifest,
+    spec.renderManifestPath,
+  );
+  const verification = await loadOptionalVerification(options.verification);
 
   const manifestByPage = new Map(
     (manifest?.pages ?? []).map((p) => [p.page, p]),
   );
-  const globalErrors: PdfDiagnostic[] = [];
-  const globalWarnings: PdfDiagnostic[] = [];
-
   const fnDiagnostics = validateSpecFootnotes(spec.pages, {
     checkPairing: true,
   });
@@ -221,195 +457,39 @@ export async function checkPdfSpec(
   const verDiagnostics = verification
     ? verifyPdfSpecPages(verSpec, { verification, renderManifest: manifest })
     : [];
+  const allPageDiagnostics = [
+    ...fnDiagnostics,
+    ...unlinkedNoteDiagnostics,
+    ...stitchDiagnostics,
+    ...verDiagnostics,
+  ];
+
+  const pageResults = await Promise.all(
+    targetPages.map((page) =>
+      evaluatePageQaSignal(
+        page,
+        manifestByPage.get(page.page),
+        allPageDiagnostics,
+      ),
+    ),
+  );
 
   const pageSignals: PdfPageQaSignal[] = [];
   const ocrDiffEntries: { page: number; ratio: number }[] = [];
-
-  for (const page of targetPages) {
-    const errors: PdfDiagnostic[] = [];
-    const warnings: PdfDiagnostic[] = [];
-
-    for (const d of [
-      ...fnDiagnostics,
-      ...unlinkedNoteDiagnostics,
-      ...stitchDiagnostics,
-      ...verDiagnostics,
-    ]) {
-      if (d.page !== page.page) continue;
-      if (d.severity === "error") errors.push(d);
-      else warnings.push(d);
-    }
-
-    for (const b of page.blocks) {
-      if (b.kind === "table") {
-        errors.push(...validateTableGrid(b, { page: page.page }));
-      }
-    }
-
-    const transcribedLines = collectPageTranscribedLines(page);
-    const fullText = transcribedLines.join("\n");
-    const transcribedCharCount = fullText.replace(/\s+/gu, "").length;
-    const charsetAnomalies = detectCharsetAnomalies(fullText);
-    for (const anomaly of charsetAnomalies) {
-      warnings.push({
-        code: "PDF_QA_CHARSET_ANOMALY",
-        severity: "warning",
-        page: page.page,
-        message: anomaly,
-      });
-    }
-
-    const manifestPage = manifestByPage.get(page.page);
-    const renderPath = manifestPage?.path ?? page.render?.path;
-    const expectedRenderSha = manifestPage?.sha256 ?? page.render?.sha256;
-    let projectionLineCount: number | undefined;
-    let estimatedCharsFromInk: number | undefined;
-    let estimatedWrappedLines: number | undefined;
-
-    const cachedInkValid =
-      page.inkStats !== undefined &&
-      (!expectedRenderSha ||
-        !page.inkStats.renderSha256 ||
-        page.inkStats.renderSha256 === expectedRenderSha);
-
-    if (cachedInkValid && page.inkStats) {
-      projectionLineCount = page.inkStats.projectionLineCount;
-      estimatedCharsFromInk = page.inkStats.estimatedChars;
-    } else if (renderPath && (await exists(renderPath))) {
-      const proj = await detectLineGeometryFromImage(
-        renderPath,
-        page.widthPt,
-        page.heightPt,
-      );
-      projectionLineCount = proj.geometry.length;
-      estimatedCharsFromInk = proj.estimatedChars;
-    }
-
-    if (
-      projectionLineCount !== undefined &&
-      estimatedCharsFromInk !== undefined
-    ) {
-      estimatedWrappedLines = estimateWrappedLineCount(
-        transcribedLines,
-        projectionLineCount,
-        estimatedCharsFromInk,
-      );
-      if (
-        projectionLineCount >= 4 &&
-        estimatedWrappedLines > 0 &&
-        Math.abs(projectionLineCount - estimatedWrappedLines) /
-          projectionLineCount >
-          0.45
-      ) {
-        warnings.push({
-          code: "PDF_QA_LINE_COUNT_DRIFT",
-          severity: "warning",
-          page: page.page,
-          message: `Page ${page.page} projection detected ${projectionLineCount} visual lines vs ~${estimatedWrappedLines} estimated wrapped lines (${transcribedLines.length} blocks)`,
-        });
-      }
-      if (
-        estimatedCharsFromInk >= 30 &&
-        (transcribedCharCount < estimatedCharsFromInk * 0.35 ||
-          transcribedCharCount > estimatedCharsFromInk * 2.5)
-      ) {
-        warnings.push({
-          code: "PDF_QA_CHAR_COUNT_DRIFT",
-          severity: "warning",
-          page: page.page,
-          message: `Page ${page.page} ink estimate ~${estimatedCharsFromInk} chars vs ${transcribedCharCount} transcribed chars`,
-        });
-      }
-    }
-
-    let rawOcrEditDistanceRatio: number | undefined;
-    if (page.rawOcrDraft && page.rawOcrDraft.trim()) {
-      rawOcrEditDistanceRatio = normalizedEditDistanceRatio(
-        page.rawOcrDraft,
-        fullText,
-      );
-      ocrDiffEntries.push({ page: page.page, ratio: rawOcrEditDistanceRatio });
-      if (rawOcrEditDistanceRatio > 0.45) {
-        warnings.push({
-          code: "PDF_QA_OCR_DIFF_HIGH",
-          severity: "warning",
-          page: page.page,
-          message: `Page ${page.page} edit distance vs embedded OCR draft is ${(rawOcrEditDistanceRatio * 100).toFixed(1)}% (summarized in ocrDiffSummary)`,
-        });
-      }
-    }
-
-    for (const numIssue of detectNumericSignAnomalies(
-      fullText,
-      page.rawOcrDraft,
-      rawOcrEditDistanceRatio,
-    )) {
-      warnings.push({
-        code: "PDF_QA_NUMERIC_SIGN_ANOMALY",
-        severity: "warning",
-        page: page.page,
-        message: `Page ${page.page}: ${numIssue}`,
-      });
-    }
-
-    const unresolvedCount = page.transcription?.unresolved.length ?? 0;
-    if (unresolvedCount > 0) {
-      errors.push({
-        code: "PDF_UNRESOLVED_ITEMS",
-        severity: "error",
-        page: page.page,
-        message: `Page ${page.page} has ${unresolvedCount} unresolved transcription item(s)`,
-      });
-    }
-
-    pageSignals.push({
-      page: page.page,
-      classification: page.classification,
-      ocrTrust: page.ocrTrust,
-      requiresVerification: pageRequiresOcrVerification(page),
-      transcribedLineCount: transcribedLines.length,
-      ...(estimatedWrappedLines !== undefined ? { estimatedWrappedLines } : {}),
-      transcribedCharCount,
-      ...(projectionLineCount !== undefined ? { projectionLineCount } : {}),
-      ...(estimatedCharsFromInk !== undefined ? { estimatedCharsFromInk } : {}),
-      ...(rawOcrEditDistanceRatio !== undefined
-        ? { rawOcrEditDistanceRatio }
-        : {}),
-      unresolvedCount,
-      charsetAnomalies,
-      warnings,
-      errors,
-    });
-    globalErrors.push(...errors);
-    globalWarnings.push(...warnings);
+  const globalErrors: PdfDiagnostic[] = [];
+  const globalWarnings: PdfDiagnostic[] = [];
+  for (const result of pageResults) {
+    pageSignals.push(result.signal);
+    if (result.ocrDiffEntry) ocrDiffEntries.push(result.ocrDiffEntry);
+    globalErrors.push(...result.signal.errors);
+    globalWarnings.push(...result.signal.warnings);
   }
 
-  for (const d of [...fnDiagnostics, ...stitchDiagnostics, ...verDiagnostics]) {
-    if (d.page !== undefined) continue;
-    if (d.severity === "error") globalErrors.push(d);
-    else globalWarnings.push(d);
-  }
-
-  const highDiffEntries = ocrDiffEntries
-    .filter((entry) => entry.ratio > 0.45)
-    .sort((a, b) => b.ratio - a.ratio || a.page - b.page);
-  const ocrDiffSummary: PdfOcrDiffSummary = {
-    pagesCompared: ocrDiffEntries.length,
-    highDiffPageCount: highDiffEntries.length,
-    meanRatio:
-      ocrDiffEntries.length > 0
-        ? Math.round(
-            (ocrDiffEntries.reduce((acc, e) => acc + e.ratio, 0) /
-              ocrDiffEntries.length) *
-              10000,
-          ) / 10000
-        : 0,
-    maxRatio:
-      ocrDiffEntries.length > 0
-        ? Math.max(...ocrDiffEntries.map((e) => e.ratio))
-        : 0,
-    samplePages: highDiffEntries.slice(0, 10).map((e) => e.page),
-  };
+  appendGlobalPageLessDiagnostics(
+    [...fnDiagnostics, ...stitchDiagnostics, ...verDiagnostics],
+    globalErrors,
+    globalWarnings,
+  );
 
   return {
     schemaVersion: PDF_SPEC_SCHEMA_VERSION,
@@ -417,7 +497,7 @@ export async function checkPdfSpec(
     status: globalErrors.length === 0 ? "pass" : "fail",
     pageCount: targetPages.length,
     pages: pageSignals,
-    ocrDiffSummary,
+    ocrDiffSummary: buildOcrDiffSummary(ocrDiffEntries),
     priorityFindings: buildPriorityFindings(globalErrors, globalWarnings),
     errors: globalErrors,
     warnings: globalWarnings,

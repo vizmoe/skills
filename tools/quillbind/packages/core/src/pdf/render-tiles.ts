@@ -5,11 +5,10 @@ import sharp from "sharp";
 import { checkAbort, fail } from "../errors.js";
 import { exists } from "../files.js";
 import { sha256 } from "../hash.js";
-import { json, readJson } from "../json.js";
+import { json } from "../json.js";
 import {
   PDF_SPEC_SCHEMA_VERSION,
   pageRequiresOcrVerification,
-  pdfRenderManifestSchema,
   type OcrTrust,
   type PdfClassification,
   type PdfImageInventoryItem,
@@ -21,7 +20,6 @@ import {
   type PdfTileMode,
   type PdfVisualComplexity,
 } from "../pdf-model.js";
-import { run } from "../process.js";
 import type { PdfDocumentParser } from "./parser.js";
 import {
   boundRenderJobs,
@@ -32,6 +30,10 @@ import {
   splitContiguousPageBatches,
   type PageProjectionStats,
 } from "./render-complexity.js";
+import {
+  renderPopplerBatch,
+  tryReuseRenderManifest,
+} from "./render-manifest.js";
 import type { PdfStream } from "./tokenizer.js";
 
 export {
@@ -90,6 +92,22 @@ function estimateActualRenderedTokens(
   return base + tileTokens;
 }
 
+function inferDefaultTileCount(
+  effectiveTileMode: PdfTileMode,
+  complexityTier: PdfVisualComplexity | undefined,
+): number {
+  if (effectiveTileMode === "none") return 0;
+  return effectiveTileMode === "full" || complexityTier === "dense" ? 5 : 2;
+}
+
+function resolveShardMaxPages(
+  hasUnverified: boolean,
+  hasDense: boolean,
+): number {
+  if (!hasUnverified) return 25;
+  return hasDense ? 6 : 12;
+}
+
 export function planPdfShards(
   pages: {
     page: number;
@@ -123,12 +141,7 @@ export function planPdfShards(
     const widthPx = Math.max(1, Math.round((p.widthPt / 72) * dpi));
     const heightPx = Math.max(1, Math.round((p.heightPt / 72) * dpi));
     const inferredTiles =
-      p.tileCount ??
-      (effectiveTileMode === "none"
-        ? 0
-        : effectiveTileMode === "full" || p.complexityTier === "dense"
-          ? 5
-          : 2);
+      p.tileCount ?? inferDefaultTileCount(effectiveTileMode, p.complexityTier);
     return estimatePageImageTokens(
       widthPx,
       heightPx,
@@ -145,7 +158,7 @@ export function planPdfShards(
       shards.push({
         id: `shard-${String(shards.length + 1).padStart(2, "0")}`,
         pageStart: slice[0].page,
-        pageEnd: slice[slice.length - 1].page,
+        pageEnd: slice.at(-1)!.page,
         estimatedImageTokens: slice.reduce((acc, p) => acc + pageTokens(p), 0),
       });
     }
@@ -162,7 +175,7 @@ export function planPdfShards(
     shards.push({
       id: `shard-${String(shards.length + 1).padStart(2, "0")}`,
       pageStart: bucket[0].page,
-      pageEnd: bucket[bucket.length - 1].page,
+      pageEnd: bucket.at(-1)!.page,
       estimatedImageTokens: bucketTokens,
     });
     bucket = [];
@@ -177,7 +190,7 @@ export function planPdfShards(
     const hasDense =
       bucket.some((x) => x.complexityTier === "dense") ||
       p.complexityTier === "dense";
-    const maxPages = !hasUnverified ? 25 : hasDense ? 6 : 12;
+    const maxPages = resolveShardMaxPages(hasUnverified, hasDense);
     if (
       bucket.length > 0 &&
       (bucketTokens + cost > budget || bucket.length >= maxPages)
@@ -189,6 +202,12 @@ export function planPdfShards(
   }
   flush();
   return shards;
+}
+
+function resolveColorSpaceChannels(colorSpace: string): 1 | 3 | 4 {
+  if (colorSpace === "DeviceGray") return 1;
+  if (colorSpace === "DeviceCMYK") return 4;
+  return 3;
 }
 
 export async function extractEmbeddedFigureToFile(
@@ -216,12 +235,7 @@ export async function extractEmbeddedFigureToFile(
     (filter === "FlateDecode" || filter === "Raw") &&
     img.inventory.bitsPerComponent === 8
   ) {
-    const channels =
-      img.inventory.colorSpace === "DeviceGray"
-        ? 1
-        : img.inventory.colorSpace === "DeviceCMYK"
-          ? 4
-          : 3;
+    const channels = resolveColorSpaceChannels(img.inventory.colorSpace);
     const raw =
       filter === "FlateDecode"
         ? doc.decodeStream(img.stream)
@@ -332,11 +346,9 @@ export async function sliceRenderedPageTiles(
     height: number;
   }[] = [];
 
+  const maxBands = tileMode === "full" ? 6 : 5;
   const bandCount = isDenseOrFull
-    ? Math.min(
-        tileMode === "full" ? 6 : 5,
-        Math.max(3, Math.ceil(heightPx / 1100)),
-      )
+    ? Math.min(maxBands, Math.max(3, Math.ceil(heightPx / 1100)))
     : 2;
   const overlapRatio = isDenseOrFull ? 0.15 : 0.1;
   const baseStep = Math.ceil(heightPx / bandCount);
@@ -403,65 +415,99 @@ export async function sliceRenderedPageTiles(
   return { widthPx, heightPx, tiles };
 }
 
-async function tryReuseRenderManifest(
-  manifestPath: string,
-  sourceSha256: string,
-  pages: readonly number[],
-  dpi: number,
-  effectiveTileMode: PdfTileMode,
-  options: {
-    tileMode?: PdfTileMode;
-    previewFormat?: PdfPreviewFormat;
+export interface RenderPdfPopplerOptions {
+  dpi: number;
+  tiles: boolean;
+  signal?: AbortSignal;
+  forceRender?: boolean;
+  tileMode?: PdfTileMode;
+  previewFormat?: PdfPreviewFormat;
+  jobs?: number;
+  pageDimensionsByPage?: ReadonlyMap<
+    number,
+    { widthPt: number; heightPt: number }
+  >;
+}
+
+async function processRenderedPage(
+  page: number,
+  ctx: {
+    renderDir: string;
+    tilesDir: string;
+    previewsDir: string;
+    dpi: number;
+    isTiled: boolean;
+    effectiveTileMode: PdfTileMode;
+    resolvedPreviewFormat: PdfPreviewFormat;
+    pageDimensionsByPage?: ReadonlyMap<
+      number,
+      { widthPt: number; heightPt: number }
+    >;
+    projectionByPage: Map<number, PageProjectionStats>;
+    signal?: AbortSignal;
   },
-): Promise<{
-  renderedPages: PdfRenderedPage[];
-  manifestPath: string;
-  manifestSha256: string;
-  projectionByPage: Map<number, PageProjectionStats>;
-} | null> {
-  let existing: PdfRenderManifest | undefined;
-  try {
-    existing = pdfRenderManifestSchema.parse(
-      await readJson<unknown>(manifestPath),
-    );
-  } catch {
-    existing = undefined;
-  }
-  const isTiled = effectiveTileMode !== "none";
-  const requestedSet = new Set(pages);
-  const existingTileMode =
-    existing?.tileMode ?? (existing?.tiled ? "full" : "none");
-  const tileModeMatches =
-    options.tileMode !== undefined
-      ? existingTileMode === effectiveTileMode
-      : existing?.tiled === isTiled;
-  const previewMatches =
-    options.previewFormat === undefined ||
-    (existing?.previewFormat ?? "png") === options.previewFormat;
-  const matchesSameSet =
-    existing !== undefined &&
-    existing.sourceSha256 === sourceSha256 &&
-    existing.dpi === dpi &&
-    tileModeMatches &&
-    previewMatches &&
-    existing.pages.length === requestedSet.size &&
-    existing.pages.every((p) => requestedSet.has(p.page));
-
-  if (!matchesSameSet || !existing) return null;
-
-  for (const p of existing.pages) {
-    if (!(await exists(p.path))) return null;
-    if (p.previewPath && !(await exists(p.previewPath))) return null;
-    for (const t of p.tiles ?? []) {
-      if (!(await exists(t.path))) return null;
-    }
-  }
-  const manifestSha256 = sha256(await fs.readFile(manifestPath));
+): Promise<PdfRenderedPage> {
+  checkAbort(ctx.signal);
+  const outFile = path.join(
+    ctx.renderDir,
+    `p${String(page).padStart(4, "0")}.png`,
+  );
+  const pngBytes = await fs.readFile(outFile);
+  const meta = await sharp(pngBytes).metadata();
+  const widthPx = meta.width ?? 1;
+  const heightPx = meta.height ?? 1;
+  const dims = ctx.pageDimensionsByPage?.get(page) ?? {
+    widthPt: (widthPx / ctx.dpi) * 72,
+    heightPt: (heightPx / ctx.dpi) * 72,
+  };
+  const proj = await detectLineGeometryFromImage(
+    pngBytes,
+    dims.widthPt,
+    dims.heightPt,
+  );
+  ctx.projectionByPage.set(page, proj);
+  const complexity = classifyPageVisualComplexity({
+    geometry: proj.geometry,
+    inkRatio: proj.inkRatio,
+    pageWidthPt: dims.widthPt,
+    pageHeightPt: dims.heightPt,
+    hasMultiColumnGutter: proj.hasMultiColumnGutter,
+  });
+  const preview = await generateReadingPreview(
+    pngBytes,
+    page,
+    ctx.previewsDir,
+    ctx.resolvedPreviewFormat,
+  );
+  const tileInfo = ctx.isTiled
+    ? await sliceRenderedPageTiles(page, outFile, ctx.tilesDir, {
+        tileMode: ctx.effectiveTileMode,
+        complexityTier: complexity.tier,
+        pngBytes,
+      })
+    : undefined;
   return {
-    renderedPages: existing.pages,
-    manifestPath,
-    manifestSha256,
-    projectionByPage: new Map(),
+    page,
+    path: outFile,
+    sha256: sha256(pngBytes),
+    dpi: ctx.dpi,
+    widthPx,
+    heightPx,
+    estimatedImageTokens: estimateActualRenderedTokens(
+      widthPx,
+      heightPx,
+      tileInfo?.tiles,
+      complexity.tier,
+    ),
+    ...(preview
+      ? {
+          previewPath: preview.previewPath,
+          previewSha256: preview.previewSha256,
+          previewFormat: preview.previewFormat,
+        }
+      : {}),
+    complexityTier: complexity.tier,
+    ...(tileInfo ? { tiles: tileInfo.tiles } : {}),
   };
 }
 
@@ -470,25 +516,14 @@ export async function renderPdfPagesWithPoppler(
   sourceSha256: string,
   pages: number[],
   renderDir: string,
-  dpi: number,
-  tiles: boolean,
-  signal?: AbortSignal,
-  options: {
-    forceRender?: boolean;
-    tileMode?: PdfTileMode;
-    previewFormat?: PdfPreviewFormat;
-    jobs?: number;
-    pageDimensionsByPage?: ReadonlyMap<
-      number,
-      { widthPt: number; heightPt: number }
-    >;
-  } = {},
+  options: RenderPdfPopplerOptions,
 ): Promise<{
   renderedPages: PdfRenderedPage[];
   manifestPath: string;
   manifestSha256: string;
   projectionByPage: Map<number, PageProjectionStats>;
 }> {
+  const { dpi, tiles, signal } = options;
   const effectiveTileMode = resolveEffectiveTileMode({
     tiles,
     tileMode: options.tileMode,
@@ -499,14 +534,14 @@ export async function renderPdfPagesWithPoppler(
   const manifestPath = path.join(renderDir, "render-manifest.json");
 
   if (!options.forceRender && (await exists(manifestPath))) {
-    const reused = await tryReuseRenderManifest(
-      manifestPath,
+    const reused = await tryReuseRenderManifest(manifestPath, {
       sourceSha256,
       pages,
       dpi,
       effectiveTileMode,
-      options,
-    );
+      tileMode: options.tileMode,
+      previewFormat: options.previewFormat,
+    });
     if (reused) return reused;
     fail(
       "OUTPUT_EXISTS",
@@ -521,173 +556,26 @@ export async function renderPdfPagesWithPoppler(
   const batches = splitContiguousPageBatches(pages, jobs);
   const resolvedPdf = path.resolve(file);
 
-  await runWithConcurrency(batches, jobs, async (batch, batchIdx) => {
-    checkAbort(signal);
-    if (batch.start === batch.end) {
-      const page = batch.start;
-      const prefix = path.join(renderDir, `p${String(page).padStart(4, "0")}`);
-      const outFile = `${prefix}.png`;
-      let execRes;
-      try {
-        execRes = await run(
-          "pdftoppm",
-          [
-            "-png",
-            "-r",
-            String(dpi),
-            "-f",
-            String(page),
-            "-l",
-            String(page),
-            "-singlefile",
-            resolvedPdf,
-            prefix,
-          ],
-          { signal, timeout: 120000 },
-        );
-      } catch (error) {
-        fail(
-          "ENVIRONMENT_ERROR",
-          `pdftoppm is required for --render-dir page rendering: ${String(error)}`,
-        );
-      }
-      if (execRes.exitCode !== 0 || !(await exists(outFile))) {
-        fail(
-          "ENVIRONMENT_ERROR",
-          `pdftoppm failed on page ${page}: ${execRes.stderr || execRes.stdout}`,
-        );
-      }
-      return;
-    }
-
-    const batchDir = path.join(renderDir, `.batch-${batchIdx}`);
-    await fs.mkdir(batchDir, { recursive: true });
-    try {
-      const batchPrefix = path.join(batchDir, "page");
-      let execRes;
-      try {
-        execRes = await run(
-          "pdftoppm",
-          [
-            "-png",
-            "-r",
-            String(dpi),
-            "-f",
-            String(batch.start),
-            "-l",
-            String(batch.end),
-            resolvedPdf,
-            batchPrefix,
-          ],
-          { signal, timeout: Math.max(120000, batch.pages.length * 30000) },
-        );
-      } catch (error) {
-        fail(
-          "ENVIRONMENT_ERROR",
-          `pdftoppm is required for --render-dir page rendering: ${String(error)}`,
-        );
-      }
-      if (execRes.exitCode !== 0) {
-        fail(
-          "ENVIRONMENT_ERROR",
-          `pdftoppm failed on pages ${batch.start}-${batch.end}: ${execRes.stderr || execRes.stdout}`,
-        );
-      }
-      const produced = await fs.readdir(batchDir);
-      const byPage = new Map<number, string>();
-      for (const name of produced) {
-        const match = /^page-(\d+)\.png$/u.exec(name);
-        if (match) byPage.set(Number(match[1]), path.join(batchDir, name));
-      }
-      for (const page of batch.pages) {
-        const srcFile = byPage.get(page);
-        if (!srcFile) {
-          fail(
-            "ENVIRONMENT_ERROR",
-            `pdftoppm did not emit rendered PNG for page ${page}`,
-          );
-        }
-        const dstFile = path.join(
-          renderDir,
-          `p${String(page).padStart(4, "0")}.png`,
-        );
-        await fs.rename(srcFile, dstFile);
-      }
-    } finally {
-      await fs.rm(batchDir, { recursive: true, force: true });
-    }
-  });
+  await runWithConcurrency(batches, jobs, (batch, batchIdx) =>
+    renderPopplerBatch(resolvedPdf, renderDir, batch, batchIdx, dpi, signal),
+  );
 
   const sortedPages = [...new Set(pages)].sort((a, b) => a - b);
   const projectionByPage = new Map<number, PageProjectionStats>();
-
-  const renderedPages = await runWithConcurrency(
-    sortedPages,
-    jobs,
-    async (page): Promise<PdfRenderedPage> => {
-      checkAbort(signal);
-      const outFile = path.join(
-        renderDir,
-        `p${String(page).padStart(4, "0")}.png`,
-      );
-      const pngBytes = await fs.readFile(outFile);
-      const meta = await sharp(pngBytes).metadata();
-      const widthPx = meta.width ?? 1;
-      const heightPx = meta.height ?? 1;
-      const dims = options.pageDimensionsByPage?.get(page) ?? {
-        widthPt: (widthPx / dpi) * 72,
-        heightPt: (heightPx / dpi) * 72,
-      };
-      const proj = await detectLineGeometryFromImage(
-        pngBytes,
-        dims.widthPt,
-        dims.heightPt,
-      );
-      projectionByPage.set(page, proj);
-      const complexity = classifyPageVisualComplexity({
-        geometry: proj.geometry,
-        inkRatio: proj.inkRatio,
-        pageWidthPt: dims.widthPt,
-        pageHeightPt: dims.heightPt,
-        hasMultiColumnGutter: proj.hasMultiColumnGutter,
-      });
-      const preview = await generateReadingPreview(
-        pngBytes,
-        page,
-        previewsDir,
-        resolvedPreviewFormat,
-      );
-      const tileInfo = isTiled
-        ? await sliceRenderedPageTiles(page, outFile, tilesDir, {
-            tileMode: effectiveTileMode,
-            complexityTier: complexity.tier,
-            pngBytes,
-          })
-        : undefined;
-      return {
-        page,
-        path: outFile,
-        sha256: sha256(pngBytes),
-        dpi,
-        widthPx,
-        heightPx,
-        estimatedImageTokens: estimateActualRenderedTokens(
-          widthPx,
-          heightPx,
-          tileInfo?.tiles,
-          complexity.tier,
-        ),
-        ...(preview
-          ? {
-              previewPath: preview.previewPath,
-              previewSha256: preview.previewSha256,
-              previewFormat: preview.previewFormat,
-            }
-          : {}),
-        complexityTier: complexity.tier,
-        ...(tileInfo ? { tiles: tileInfo.tiles } : {}),
-      };
-    },
+  const pageCtx = {
+    renderDir,
+    tilesDir,
+    previewsDir,
+    dpi,
+    isTiled,
+    effectiveTileMode,
+    resolvedPreviewFormat,
+    pageDimensionsByPage: options.pageDimensionsByPage,
+    projectionByPage,
+    signal,
+  };
+  const renderedPages = await runWithConcurrency(sortedPages, jobs, (page) =>
+    processRenderedPage(page, pageCtx),
   );
 
   const manifest: PdfRenderManifest = {

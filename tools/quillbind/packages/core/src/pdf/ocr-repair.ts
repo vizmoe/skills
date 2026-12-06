@@ -2,14 +2,11 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { checkAbort, fail } from "../errors.js";
-import { exists, readSourceFile } from "../files.js";
-import { sha256, sha256File } from "../hash.js";
-import { json, readJson } from "../json.js";
+import { readSourceFile } from "../files.js";
+import { sha256File } from "../hash.js";
+import { json } from "../json.js";
 import {
-  PDF_SPEC_SCHEMA_VERSION,
   pageRequiresOcrVerification,
-  pdfSpecSchema,
-  type PdfLineGeometry,
   type PdfRenderManifest,
   type PdfRepairPageAlignment,
   type PdfRepairReport,
@@ -18,50 +15,180 @@ import {
   type PdfVerificationFile,
 } from "../pdf-model.js";
 import { run } from "../process.js";
+import { appendIncrementalPdfUpdate } from "./incremental-writer.js";
 import {
-  appendIncrementalPdfUpdate,
-  buildInvisibleOcrStream,
-  buildOutlineObjects,
-  planPageOcrPlacements,
-  type PlacedOcrLine,
-} from "./incremental-writer.js";
-import {
-  collectPageImageStreams,
   collectPages,
   decodePageContentBuffer,
   type PageRecord,
 } from "./inspect.js";
 import {
-  PdfDocumentParser,
-  isPdfBytes,
-  isPdfPath,
-  normalizeExtractedPdfText,
-} from "./parser.js";
-import { detectLineGeometryFromImage } from "./render-tiles.js";
-import {
-  assertPdfSpecVerified,
-  collectPageTranscribedLines,
-  resolveOptionalRenderManifest,
-  resolveOptionalVerification,
-} from "./spec-verify.js";
-import { stripInvisibleOcrFromContentStream } from "./text-extract.js";
-import {
-  asArr,
-  asDict,
-  asRef,
-  dictGet,
-  type PdfDict,
-  type PdfVal,
-} from "./tokenizer.js";
-import {
-  buildFlateStreamObject,
-  buildGlyphLessTrueTypeFont,
-  buildToUnicodeCMap,
-  serializePdfVal,
-} from "./ttf-glyphless.js";
+  applyOcrToPlannedPage,
+  applyOutlineToCatalog,
+  buildPdfRepairReport,
+  collectImageStreamHashes,
+  embedGlyphLessFontForPages,
+  loadRepairInputs,
+  planTargetPagesOcr,
+  verifyIncrementalPreservation,
+  writeOptionalBackup,
+} from "./ocr-repair-helpers.js";
+import { PdfDocumentParser, normalizeExtractedPdfText } from "./parser.js";
+import { collectPageTranscribedLines } from "./spec-verify.js";
+import { asDict, dictGet } from "./tokenizer.js";
+
+const TF_OP_RE = /\/([^\s/<>()[\]]+)\s+[0-9.]+\s+Tf/y;
+const HEX_TJ_OP_RE = /<([0-9a-fA-F]+)>\s*Tj/y;
+const TJ_SUFFIX_RE = /\s*Tj/y;
 
 function normalizeForReadback(text: string): string {
   return normalizeExtractedPdfText(text).replace(/\s+/g, "");
+}
+
+function decodeUtf16BeHex(hex: string): string {
+  const raw = Buffer.from(hex.length % 2 ? `0${hex}` : hex, "hex");
+  let decoded = "";
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    decoded += String.fromCodePoint((raw[i] << 8) | raw[i + 1]);
+  }
+  return decoded;
+}
+
+function parseToUnicodeCMap(cmap: string): Map<number, string> {
+  const map = new Map<number, string>();
+  for (const blk of cmap.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
+    for (const pair of blk[1].matchAll(
+      /<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g,
+    )) {
+      map.set(Number.parseInt(pair[1], 16), decodeUtf16BeHex(pair[2]));
+    }
+  }
+  return map;
+}
+
+function extractFontToUnicodeMaps(
+  parser: PdfDocumentParser,
+  rec: PageRecord,
+): Map<string, Map<number, string>> {
+  const fontsDict = asDict(parser.resolve(dictGet(rec.resources, "Font")));
+  const maps = new Map<string, Map<number, string>>();
+  if (!fontsDict) return maps;
+  for (const [fname, fval] of fontsDict.entries) {
+    const fdict = asDict(parser.resolve(fval));
+    const toUni = fdict ? parser.resolve(dictGet(fdict, "ToUnicode")) : null;
+    if (
+      toUni &&
+      typeof toUni === "object" &&
+      !Array.isArray(toUni) &&
+      toUni.kind === "stream"
+    ) {
+      const cmap = parser.decodeStream(toUni).toString("latin1");
+      maps.set(fname, parseToUnicodeCMap(cmap));
+    }
+  }
+  return maps;
+}
+
+function decodeHexTextWithMap(
+  hex: string,
+  map: Map<number, string> | undefined,
+): string {
+  const raw = Buffer.from(hex, "hex");
+  let out = "";
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    const code = (raw[i] << 8) | raw[i + 1];
+    out += map?.get(code) ?? "";
+  }
+  return out;
+}
+
+function tryMatchFontOp(
+  content: string,
+  pos: number,
+): { kind: "font"; font: string; nextPos: number } | null {
+  TF_OP_RE.lastIndex = pos;
+  const m = TF_OP_RE.exec(content);
+  return m ? { kind: "font", font: m[1], nextPos: TF_OP_RE.lastIndex } : null;
+}
+
+function tryMatchHexTjOp(
+  content: string,
+  pos: number,
+): { kind: "hex"; hex: string; nextPos: number } | null {
+  HEX_TJ_OP_RE.lastIndex = pos;
+  const m = HEX_TJ_OP_RE.exec(content);
+  return m ? { kind: "hex", hex: m[1], nextPos: HEX_TJ_OP_RE.lastIndex } : null;
+}
+
+function tryMatchParenTjOp(
+  content: string,
+  pos: number,
+  state: { failedCloseParenIdx: number },
+): { kind: "literal"; text: string; nextPos: number } | null {
+  const closeIdx = content.indexOf(")", pos + 1);
+  if (closeIdx < 0) {
+    state.failedCloseParenIdx = content.length;
+    return null;
+  }
+  TJ_SUFFIX_RE.lastIndex = closeIdx + 1;
+  if (!TJ_SUFFIX_RE.exec(content)) {
+    state.failedCloseParenIdx = closeIdx;
+    return null;
+  }
+  return {
+    kind: "literal",
+    text: content.slice(pos + 1, closeIdx),
+    nextPos: TJ_SUFFIX_RE.lastIndex,
+  };
+}
+
+function matchContentOpAt(
+  content: string,
+  pos: number,
+  state: { failedCloseParenIdx: number },
+) {
+  const ch = content[pos];
+  if (ch === "/") return tryMatchFontOp(content, pos);
+  if (ch === "<") return tryMatchHexTjOp(content, pos);
+  if (ch === "(" && pos >= state.failedCloseParenIdx) {
+    return tryMatchParenTjOp(content, pos, state);
+  }
+  return null;
+}
+
+function extractTextFromContentOps(
+  content: string,
+  maps: Map<string, Map<number, string>>,
+): string {
+  let activeFont = "";
+  let out = "";
+  const state = { failedCloseParenIdx: -1 };
+  let pos = 0;
+  while (pos < content.length) {
+    const hit = matchContentOpAt(content, pos, state);
+    if (!hit) {
+      pos++;
+      continue;
+    }
+    if (hit.kind === "font") {
+      activeFont = hit.font;
+    } else if (hit.kind === "hex") {
+      out += decodeHexTextWithMap(hit.hex, maps.get(activeFont));
+    } else {
+      out += hit.text;
+    }
+    pos = hit.nextPos;
+  }
+  return out;
+}
+
+function extractPageTextFromParsed(
+  parser: PdfDocumentParser,
+  rec: PageRecord | undefined,
+): string {
+  if (!rec) return "";
+  const buf = decodePageContentBuffer(parser, rec.dict);
+  const maps = extractFontToUnicodeMaps(parser, rec);
+  return extractTextFromContentOps(buf.toString("latin1"), maps);
 }
 
 async function extractPageTextViaPdftotext(
@@ -110,63 +237,103 @@ async function extractPageRangeViaPdftotext(
   }
 }
 
-function extractPageTextFromParsed(
-  parser: PdfDocumentParser,
-  rec: PageRecord | undefined,
-): string {
-  if (!rec) return "";
-  const buf = decodePageContentBuffer(parser, rec.dict);
-  const fontsDict = asDict(parser.resolve(dictGet(rec.resources, "Font")));
-  const maps = new Map<string, Map<number, string>>();
-  if (fontsDict) {
-    for (const [fname, fval] of fontsDict.entries) {
-      const fdict = asDict(parser.resolve(fval));
-      const toUni = fdict ? parser.resolve(dictGet(fdict, "ToUnicode")) : null;
-      if (
-        toUni &&
-        typeof toUni === "object" &&
-        !Array.isArray(toUni) &&
-        toUni.kind === "stream"
-      ) {
-        const cmap = parser.decodeStream(toUni).toString("latin1");
-        const m = new Map<number, string>();
-        for (const blk of cmap.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-          for (const pair of blk[1].matchAll(
-            /<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g,
-          )) {
-            const hex = pair[2];
-            const raw = Buffer.from(hex.length % 2 ? "0" + hex : hex, "hex");
-            let decoded = "";
-            for (let i = 0; i + 1 < raw.length; i += 2) {
-              decoded += String.fromCharCode((raw[i] << 8) | raw[i + 1]);
-            }
-            m.set(Number.parseInt(pair[1], 16), decoded);
-          }
-        }
-        maps.set(fname, m);
-      }
-    }
+interface ReadbackContext {
+  resolved: string;
+  firstPage: number;
+  batchPoppler: Map<number, string> | null;
+  probe: string | null;
+  usePoppler: boolean;
+  fallbackParser?: PdfDocumentParser;
+  fallbackPagesByNum?: Map<number, PageRecord>;
+}
+
+async function prepareReadbackContext(
+  resolved: string,
+  repairedPages: number[],
+  signal?: AbortSignal,
+): Promise<ReadbackContext> {
+  const firstPage = repairedPages[0] ?? 1;
+  let batchPoppler: Map<number, string> | null = null;
+  if (repairedPages.length > 0) {
+    batchPoppler = await extractPageRangeViaPdftotext(
+      resolved,
+      Math.min(...repairedPages),
+      Math.max(...repairedPages),
+      signal,
+    );
   }
-  const content = buf.toString("latin1");
-  let activeFont = "";
-  let out = "";
-  for (const match of content.matchAll(
-    /\/([^\s/<>()[\]]+)\s+[0-9.]+\s+Tf|<([0-9a-fA-F]+)>\s*Tj|\(([^)]*)\)\s*Tj/g,
-  )) {
-    if (match[1]) {
-      activeFont = match[1];
-    } else if (match[2]) {
-      const map = maps.get(activeFont);
-      const raw = Buffer.from(match[2], "hex");
-      for (let i = 0; i + 1 < raw.length; i += 2) {
-        const code = (raw[i] << 8) | raw[i + 1];
-        out += map?.get(code) ?? "";
-      }
-    } else if (match[3]) {
-      out += match[3];
-    }
+  const probe =
+    batchPoppler !== null
+      ? (batchPoppler.get(firstPage) ?? "")
+      : await extractPageTextViaPdftotext(resolved, firstPage, signal);
+  const usePoppler = probe !== null;
+  if (usePoppler || repairedPages.length === 0) {
+    return { resolved, firstPage, batchPoppler, probe, usePoppler };
   }
-  return out;
+  const bytes = await readSourceFile(resolved);
+  const fallbackParser = new PdfDocumentParser(bytes);
+  const fallbackPagesByNum = new Map(
+    collectPages(fallbackParser).map((p) => [p.page, p]),
+  );
+  return {
+    resolved,
+    firstPage,
+    batchPoppler,
+    probe,
+    usePoppler,
+    fallbackParser,
+    fallbackPagesByNum,
+  };
+}
+
+async function readActualPageText(
+  ctx: ReadbackContext,
+  pageNum: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (!ctx.usePoppler) {
+    return extractPageTextFromParsed(
+      ctx.fallbackParser!,
+      ctx.fallbackPagesByNum?.get(pageNum),
+    );
+  }
+  if (ctx.batchPoppler !== null) {
+    return ctx.batchPoppler.get(pageNum) ?? "";
+  }
+  if (pageNum === ctx.firstPage) {
+    return ctx.probe ?? "";
+  }
+  return (
+    (await extractPageTextViaPdftotext(ctx.resolved, pageNum, signal)) ?? ""
+  );
+}
+
+async function verifySinglePageReadback(
+  pageNum: number,
+  specByPage: Map<number, PdfSpecPage>,
+  ctx: ReadbackContext,
+  signal?: AbortSignal,
+): Promise<void> {
+  checkAbort(signal);
+  const sp = specByPage.get(pageNum);
+  if (!sp) return;
+  const expected = normalizeForReadback(
+    collectPageTranscribedLines(sp).join(""),
+  );
+  const actual = normalizeForReadback(
+    await readActualPageText(ctx, pageNum, signal),
+  );
+  const mismatch =
+    sp.classification === "hybrid"
+      ? expected.length > 0 && !actual.includes(expected)
+      : actual !== expected;
+  if (mismatch) {
+    fail(
+      "PDF_OCR_LAYER_STALE",
+      `Repaired PDF text layer on page ${pageNum} diverged from proofread blocks (expected "${expected.slice(0, 80)}", read back "${actual.slice(0, 80)}")`,
+      { page: pageNum, expected, actual },
+    );
+  }
 }
 
 /**
@@ -181,71 +348,18 @@ export async function verifyPdfOcrLayerReadback(
 ): Promise<{ readbackTool: "pdftotext" | "internal-parser" }> {
   const resolved = path.resolve(pdfPath);
   const specByPage = new Map(spec.pages.map((p) => [p.page, p]));
-  const minPage = repairedPages.length ? Math.min(...repairedPages) : 1;
-  const maxPage = repairedPages.length ? Math.max(...repairedPages) : 1;
-  const batchPoppler = repairedPages.length
-    ? await extractPageRangeViaPdftotext(
-        resolved,
-        minPage,
-        maxPage,
-        options.signal,
-      )
-    : null;
-  const probe =
-    batchPoppler !== null
-      ? (batchPoppler.get(repairedPages[0] ?? 1) ?? "")
-      : await extractPageTextViaPdftotext(
-          resolved,
-          repairedPages[0] ?? 1,
-          options.signal,
-        );
-  const usePoppler = probe !== null;
-  let fallbackParser: PdfDocumentParser | undefined;
-  let fallbackPagesByNum: Map<number, PageRecord> | undefined;
-  if (!usePoppler && repairedPages.length) {
-    const bytes = await readSourceFile(resolved);
-    fallbackParser = new PdfDocumentParser(bytes);
-    fallbackPagesByNum = new Map(
-      collectPages(fallbackParser).map((p) => [p.page, p]),
-    );
-  }
+  const ctx = await prepareReadbackContext(
+    resolved,
+    repairedPages,
+    options.signal,
+  );
 
-  for (const pageNum of repairedPages) {
-    checkAbort(options.signal);
-    const sp = specByPage.get(pageNum);
-    if (!sp) continue;
-    const expected = normalizeForReadback(
-      collectPageTranscribedLines(sp).join(""),
-    );
-    const actualRaw = usePoppler
-      ? batchPoppler !== null
-        ? (batchPoppler.get(pageNum) ?? "")
-        : ((pageNum === (repairedPages[0] ?? 1)
-            ? probe
-            : await extractPageTextViaPdftotext(
-                resolved,
-                pageNum,
-                options.signal,
-              )) ?? "")
-      : extractPageTextFromParsed(
-          fallbackParser!,
-          fallbackPagesByNum?.get(pageNum),
-        );
-    const actual = normalizeForReadback(actualRaw);
+  await repairedPages.reduce<Promise<void>>(async (prev, pageNum) => {
+    await prev;
+    await verifySinglePageReadback(pageNum, specByPage, ctx, options.signal);
+  }, Promise.resolve());
 
-    const mismatch =
-      sp.classification === "hybrid"
-        ? expected.length > 0 && !actual.includes(expected)
-        : actual !== expected;
-    if (mismatch) {
-      fail(
-        "PDF_OCR_LAYER_STALE",
-        `Repaired PDF text layer on page ${pageNum} diverged from proofread blocks (expected "${expected.slice(0, 80)}", read back "${actual.slice(0, 80)}")`,
-        { page: pageNum, expected, actual },
-      );
-    }
-  }
-  return { readbackTool: usePoppler ? "pdftotext" : "internal-parser" };
+  return { readbackTool: ctx.usePoppler ? "pdftotext" : "internal-parser" };
 }
 
 /**
@@ -266,65 +380,28 @@ export async function repairScannedPdf(
   } = {},
 ): Promise<PdfRepairReport> {
   checkAbort(options.signal);
-  if (!isPdfPath(pdfFile)) fail("UNSUPPORTED_FORMAT", "Choose a .pdf source");
-  const resolvedSource = path.resolve(pdfFile);
-  const resolvedOutput = path.resolve(outputPdfFile);
-  if (!isPdfPath(resolvedOutput)) {
-    fail("UNSUPPORTED_FORMAT", "Output path must use the .pdf extension");
-  }
-  if (await exists(resolvedOutput)) {
-    fail(
-      "OUTPUT_EXISTS",
-      `Refusing to overwrite existing output: ${resolvedOutput}`,
-    );
-  }
-
-  const sourceBytes = Buffer.from(await readSourceFile(resolvedSource));
-  if (!isPdfBytes(sourceBytes)) {
-    fail("PDF_INVALID", "Input file does not start with a valid %PDF- header");
-  }
-  const sourceSha256 = sha256(sourceBytes);
-
-  const rawSpec =
-    typeof specFileOrObject === "string"
-      ? await readJson<unknown>(path.resolve(specFileOrObject))
-      : specFileOrObject;
-  const parsedSpec = pdfSpecSchema.safeParse(rawSpec);
-  if (!parsedSpec.success) fail("PDF_SPEC_INVALID", parsedSpec.error.message);
-  const spec = parsedSpec.data;
-
-  if (spec.source.sha256 !== sourceSha256) {
-    fail(
-      "SOURCE_HASH_MISMATCH",
-      `Source PDF SHA-256 (${sourceSha256}) does not match spec (${spec.source.sha256})`,
-    );
-  }
-
-  const [{ verification, verificationFileSha256 }, renderManifest] =
-    await Promise.all([
-      resolveOptionalVerification(options.verification),
-      resolveOptionalRenderManifest(
-        options.renderManifest,
-        spec.renderManifestPath,
-      ),
-    ]);
-
-  assertPdfSpecVerified(spec, { verification, renderManifest });
+  const {
+    resolvedSource,
+    resolvedOutput,
+    sourceBytes,
+    sourceSha256,
+    spec,
+    verification,
+    verificationFileSha256,
+  } = await loadRepairInputs({
+    pdfFile,
+    specFileOrObject,
+    outputPdfFile,
+    verification: options.verification,
+    renderManifest: options.renderManifest,
+  });
 
   const parser = new PdfDocumentParser(sourceBytes);
   const pageRecords = collectPages(parser);
   const pageRecByNum = new Map(pageRecords.map((r) => [r.page, r]));
 
   // Snapshot all source image XObject digests to prove bit-identical preservation.
-  const sourceImageHashes = new Map<string, string>();
-  for (const rec of pageRecords) {
-    for (const img of collectPageImageStreams(parser, rec)) {
-      sourceImageHashes.set(
-        `${rec.page}:${img.inventory.name}`,
-        img.inventory.streamSha256,
-      );
-    }
-  }
+  const sourceImageHashes = collectImageStreamHashes(parser, pageRecords);
 
   let nextObjNum = parser.maxObjNum + 1;
   const allocObj = () => nextObjNum++;
@@ -338,274 +415,43 @@ export async function repairScannedPdf(
   );
 
   // Plan geometry + placements using ONLY verified proofread blocks + deterministic geometry.
-  const plannedPages: {
-    sp: PdfSpecPage;
-    rec: PageRecord;
-    placements: PlacedOcrLine[];
-    alignment: PdfRepairPageAlignment;
-  }[] = [];
+  const plannedPages = await planTargetPagesOcr(
+    targetSpecPages,
+    pageRecByNum,
+    options.signal,
+  );
 
-  for (const sp of targetSpecPages) {
-    checkAbort(options.signal);
-    const rec = pageRecByNum.get(sp.page);
-    if (!rec || rec.objNum <= 0) continue;
-    let geometry: PdfLineGeometry[] = sp.geometry ?? [];
-    if (
-      geometry.length === 0 &&
-      sp.render?.path &&
-      (await exists(sp.render.path))
-    ) {
-      const projected = await detectLineGeometryFromImage(
-        sp.render.path,
-        rec.widthPt,
-        rec.heightPt,
-      );
-      geometry = projected.geometry;
-    }
-    const { placements, alignment } = planPageOcrPlacements(sp, rec, geometry);
-    plannedPages.push({ sp, rec, placements, alignment });
-  }
-
-  // Assign sequential 16-bit CIDs across every unique Unicode character in repaired pages.
-  const charToCid = new Map<string, number>();
-  let nextCid = 1;
-  for (const { placements } of plannedPages) {
-    for (const item of placements) {
-      const clean = item.text.replace(/\s+/g, " ").trim();
-      for (const ch of Array.from(clean)) {
-        if (!charToCid.has(ch)) charToCid.set(ch, nextCid++);
-      }
-    }
-  }
-  const encodeTextHex = (text: string): string => {
-    let hex = "";
-    for (const ch of Array.from(text)) {
-      const cid = charToCid.get(ch) ?? 1;
-      hex += cid.toString(16).toUpperCase().padStart(4, "0");
-    }
-    return `<${hex}>`;
-  };
-
-  // Embed GlyphLess TrueType font + CIDToGIDMap + ToUnicode Type0 font objects.
-  const ttfBytes = buildGlyphLessTrueTypeFont();
-  const fontFileObjNum = allocObj();
-  updatedObjects.set(fontFileObjNum, {
-    gen: 0,
-    body: buildFlateStreamObject(`/Length1 ${ttfBytes.length}`, ttfBytes),
-  });
-
-  const fontDescObjNum = allocObj();
-  updatedObjects.set(fontDescObjNum, {
-    gen: 0,
-    body: Buffer.from(
-      `<< /Type /FontDescriptor /FontName /QuillbindGlyphLess /Flags 4 /FontBBox [0 -200 1000 800] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 800 /StemV 80 /FontFile2 ${fontFileObjNum} 0 R >>`,
-      "latin1",
-    ),
-  });
-
-  // Explicit zero-filled CIDToGIDMap maps every CID cleanly to existing GID 0 (.notdef).
-  const cidToGidObjNum = allocObj();
-  updatedObjects.set(cidToGidObjNum, {
-    gen: 0,
-    body: buildFlateStreamObject("", Buffer.alloc(Math.max(2, nextCid * 2), 0)),
-  });
-
-  const cidFontObjNum = allocObj();
-  updatedObjects.set(cidFontObjNum, {
-    gen: 0,
-    body: Buffer.from(
-      `<< /Type /Font /Subtype /CIDFontType2 /BaseFont /QuillbindGlyphLess /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ${fontDescObjNum} 0 R /DW 1000 /CIDToGIDMap ${cidToGidObjNum} 0 R >>`,
-      "latin1",
-    ),
-  });
-
-  const toUnicodeObjNum = allocObj();
-  updatedObjects.set(toUnicodeObjNum, {
-    gen: 0,
-    body: buildFlateStreamObject("", buildToUnicodeCMap(charToCid)),
-  });
-
-  const type0FontObjNum = allocObj();
-  updatedObjects.set(type0FontObjNum, {
-    gen: 0,
-    body: Buffer.from(
-      `<< /Type /Font /Subtype /Type0 /BaseFont /QuillbindGlyphLess /Encoding /Identity-H /DescendantFonts [${cidFontObjNum} 0 R] /ToUnicode ${toUnicodeObjNum} 0 R >>`,
-      "latin1",
-    ),
-  });
+  const { encodeTextHex, type0FontObjNum } = embedGlyphLessFontForPages(
+    plannedPages,
+    allocObj,
+    updatedObjects,
+  );
 
   let strippedOcrArtifacts = 0;
   const pagesRepaired: number[] = [];
   const pageAlignments: PdfRepairPageAlignment[] = [];
 
-  for (const { sp, rec, placements, alignment } of plannedPages) {
-    pagesRepaired.push(sp.page);
-    pageAlignments.push(alignment);
-
-    const origContentBuf = decodePageContentBuffer(parser, rec.dict);
-    const { cleaned, strippedBlocks } =
-      stripInvisibleOcrFromContentStream(origContentBuf);
-    strippedOcrArtifacts += strippedBlocks;
-
-    const existingFonts = asDict(
-      parser.resolve(dictGet(rec.resources, "Font")),
-    );
-    let fontResName = "QBF0";
-    let suffix = 0;
-    while (existingFonts?.entries.has(fontResName)) {
-      suffix++;
-      fontResName = `QBF${suffix}`;
-    }
-
-    const ocrStreamBuf = buildInvisibleOcrStream(
-      placements,
-      rec,
-      fontResName,
+  for (const planned of plannedPages) {
+    pagesRepaired.push(planned.sp.page);
+    pageAlignments.push(planned.alignment);
+    strippedOcrArtifacts += applyOcrToPlannedPage({
+      planned,
+      parser,
       encodeTextHex,
-    );
-    const ocrStreamObjNum = allocObj();
-    updatedObjects.set(ocrStreamObjNum, {
-      gen: 0,
-      body: buildFlateStreamObject("", ocrStreamBuf),
-    });
-
-    // Preserve original content stream untouched when no invisible OCR had to be stripped.
-    let contentsVal: PdfVal;
-    const origContentsEntry = dictGet(rec.dict, "Contents");
-    if (strippedBlocks === 0 && origContentsEntry) {
-      const origRef = asRef(origContentsEntry);
-      const origArr = asArr(parser.resolve(origContentsEntry));
-      if (origRef) {
-        contentsVal = [origRef, { kind: "ref", num: ocrStreamObjNum, gen: 0 }];
-      } else if (origArr) {
-        contentsVal = [
-          ...origArr,
-          { kind: "ref", num: ocrStreamObjNum, gen: 0 },
-        ];
-      } else {
-        const preservedObjNum = allocObj();
-        updatedObjects.set(preservedObjNum, {
-          gen: 0,
-          body: buildFlateStreamObject("", origContentBuf),
-        });
-        contentsVal = [
-          { kind: "ref", num: preservedObjNum, gen: 0 },
-          { kind: "ref", num: ocrStreamObjNum, gen: 0 },
-        ];
-      }
-    } else {
-      const cleanStreamObjNum = allocObj();
-      updatedObjects.set(cleanStreamObjNum, {
-        gen: 0,
-        body: buildFlateStreamObject("", cleaned),
-      });
-      contentsVal = [
-        { kind: "ref", num: cleanStreamObjNum, gen: 0 },
-        { kind: "ref", num: ocrStreamObjNum, gen: 0 },
-      ];
-    }
-
-    // Clone page dict preserving all non-OCR keys and stripping /ReaddleObject artifacts.
-    const nextPageEntries = new Map<string, PdfVal>(rec.dict.entries);
-    nextPageEntries.set("Contents", contentsVal);
-
-    const pieceInfo = asDict(parser.resolve(dictGet(rec.dict, "PieceInfo")));
-    if (pieceInfo) {
-      const filteredPiece = new Map<string, PdfVal>();
-      for (const [k, v] of pieceInfo.entries) {
-        if (k.includes("Readdle")) {
-          strippedOcrArtifacts++;
-        } else {
-          filteredPiece.set(k, v);
-        }
-      }
-      if (filteredPiece.size > 0) {
-        nextPageEntries.set("PieceInfo", {
-          kind: "dict",
-          entries: filteredPiece,
-        });
-      } else {
-        nextPageEntries.delete("PieceInfo");
-      }
-    }
-
-    const annots = asArr(parser.resolve(dictGet(rec.dict, "Annots")));
-    if (annots) {
-      const keptAnnots: PdfVal[] = [];
-      let droppedAnnots = 0;
-      for (const aVal of annots) {
-        const aDict = asDict(parser.resolve(aVal));
-        const hasReaddle =
-          aDict && [...aDict.entries.keys()].some((k) => k.includes("Readdle"));
-        if (hasReaddle) {
-          droppedAnnots++;
-          strippedOcrArtifacts++;
-        } else {
-          keptAnnots.push(aVal);
-        }
-      }
-      if (droppedAnnots > 0) {
-        if (keptAnnots.length > 0) nextPageEntries.set("Annots", keptAnnots);
-        else nextPageEntries.delete("Annots");
-      }
-    }
-
-    const mergedResources: PdfDict = {
-      kind: "dict",
-      entries: new Map(rec.resources?.entries ?? []),
-    };
-    const mergedFonts: PdfDict = {
-      kind: "dict",
-      entries: new Map(existingFonts?.entries ?? []),
-    };
-    mergedFonts.entries.set(fontResName, {
-      kind: "ref",
-      num: type0FontObjNum,
-      gen: 0,
-    });
-    mergedResources.entries.set("Font", mergedFonts);
-    nextPageEntries.set("Resources", mergedResources);
-
-    updatedObjects.set(rec.objNum, {
-      gen: rec.gen,
-      body: Buffer.from(
-        serializePdfVal({ kind: "dict", entries: nextPageEntries }),
-        "latin1",
-      ),
+      type0FontObjNum,
+      allocObj,
+      updatedObjects,
     });
   }
 
   // Write /Outlines bookmarks incrementally if spec supplies an outline tree.
-  let outlineEntries = 0;
-  const outlineBuilt = buildOutlineObjects(
-    spec.outline,
+  const outlineEntries = applyOutlineToCatalog({
+    outline: spec.outline,
     pageRecords,
+    parser,
     allocObj,
     updatedObjects,
-  );
-  if (outlineBuilt) {
-    outlineEntries = outlineBuilt.count;
-    const rootRef = asRef(dictGet(parser.trailer, "Root"));
-    const rootDict = asDict(parser.resolve(rootRef));
-    if (rootRef && rootDict) {
-      const nextRootEntries = new Map<string, PdfVal>(rootDict.entries);
-      nextRootEntries.set("Outlines", {
-        kind: "ref",
-        num: outlineBuilt.rootObjNum,
-        gen: 0,
-      });
-      const rootXref = parser.xref.get(rootRef.num);
-      const rootGen =
-        rootXref?.type === "uncompressed" ? rootXref.gen : rootRef.gen;
-      updatedObjects.set(rootRef.num, {
-        gen: rootGen,
-        body: Buffer.from(
-          serializePdfVal({ kind: "dict", entries: nextRootEntries }),
-          "latin1",
-        ),
-      });
-    }
-  }
+  });
 
   const { bytes: repairedBytes, xrefFormat } = appendIncrementalPdfUpdate({
     sourceBytes,
@@ -615,52 +461,17 @@ export async function repairScannedPdf(
     nextObjNum,
   });
 
-  if (!repairedBytes.subarray(0, sourceBytes.length).equals(sourceBytes)) {
-    fail(
-      "PDF_INCREMENTAL_PREFIX_BROKEN",
-      "Incremental update failed to preserve original source PDF prefix bytes",
-    );
-  }
-
-  // Verify every embedded image XObject stream remains bit-identical after update.
-  const verifyParser = new PdfDocumentParser(repairedBytes);
-  const verifyPages = collectPages(verifyParser);
-  const repairedImageHashes = new Map<string, string>();
-  for (const rec of verifyPages) {
-    for (const img of collectPageImageStreams(verifyParser, rec)) {
-      repairedImageHashes.set(
-        `${rec.page}:${img.inventory.name}`,
-        img.inventory.streamSha256,
-      );
-    }
-  }
-  for (const [key, expectedSha] of sourceImageHashes) {
-    if (repairedImageHashes.get(key) !== expectedSha) {
-      fail(
-        "PDF_IMAGE_STREAM_MUTATED",
-        `Image stream ${key} changed or went missing during incremental PDF repair`,
-      );
-    }
-  }
+  verifyIncrementalPreservation(sourceBytes, repairedBytes, sourceImageHashes);
 
   const reports = path.resolve(options.reports ?? `${resolvedOutput}.reports`);
   await fs.mkdir(reports, { recursive: true });
   await fs.mkdir(path.dirname(resolvedOutput), { recursive: true });
   const candidate = `${resolvedOutput}.${randomUUID()}.candidate.pdf`;
-
-  let backupRecord: { path: string; sha256: string } | undefined;
-  if (options.backup) {
-    const resolvedBackup = path.resolve(options.backup);
-    if (await exists(resolvedBackup)) {
-      fail(
-        "OUTPUT_EXISTS",
-        `Refusing to overwrite existing backup: ${resolvedBackup}`,
-      );
-    }
-    await fs.mkdir(path.dirname(resolvedBackup), { recursive: true });
-    await fs.writeFile(resolvedBackup, sourceBytes, { flag: "wx" });
-    backupRecord = { path: resolvedBackup, sha256: sourceSha256 };
-  }
+  const backupRecord = await writeOptionalBackup(
+    options.backup,
+    sourceBytes,
+    sourceSha256,
+  );
 
   try {
     await fs.writeFile(candidate, repairedBytes, { flag: "wx" });
@@ -680,40 +491,24 @@ export async function repairScannedPdf(
       fail("SOURCE_CHANGED", "Source PDF changed during OCR repair");
     }
 
-    const pagesRequiringVerification = spec.pages
-      .filter((p) => pageRequiresOcrVerification(p))
-      .map((p) => p.page);
-    const report: PdfRepairReport = {
-      schemaVersion: PDF_SPEC_SCHEMA_VERSION,
-      operation: "pdf-repair-ocr",
-      status: "pass",
-      source: { path: resolvedSource, sha256: sourceSha256 },
-      output: { path: resolvedOutput, sha256: sha256(repairedBytes) },
-      ...(backupRecord ? { backup: backupRecord } : {}),
-      incrementalUpdate: true,
+    const report = buildPdfRepairReport({
+      resolvedSource,
+      sourceSha256,
+      resolvedOutput,
+      repairedBytes,
+      backupRecord,
       xrefFormat,
       pagesRepaired,
       pageAlignments,
       strippedOcrArtifacts,
       outlineEntries,
-      ocrLayerVerified: true,
       readbackTool,
-      preservedImageStreams: {
-        count: sourceImageHashes.size,
-        verifiedBitIdentical: true,
-      },
-      verification: {
-        pagesRequiringVerification,
-        ...(verification
-          ? {
-              verifierId: verification.verifierId,
-              verifiedAt: verification.verifiedAt,
-            }
-          : {}),
-        ...(verificationFileSha256 ? { verificationFileSha256 } : {}),
-      },
+      preservedImageCount: sourceImageHashes.size,
+      spec,
+      verification,
+      verificationFileSha256,
       reports,
-    };
+    });
     await json(path.join(reports, "pdf-repair.json"), report);
     return report;
   } finally {

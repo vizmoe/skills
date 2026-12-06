@@ -4,8 +4,6 @@ import { readSourceFile } from "../files.js";
 import { sha256 } from "../hash.js";
 import {
   PDF_SPEC_SCHEMA_VERSION,
-  pageRequiresOcrVerification,
-  type PdfClassification,
   type PdfImageInventoryItem,
   type PdfInspectionReport,
   type PdfLineGeometry,
@@ -16,41 +14,37 @@ import {
   type PdfSpecPage,
   type PdfTileMode,
 } from "../pdf-model.js";
-import {
-  runPdftotextBboxLayout,
-  type ExtractedTextLine,
-} from "./bbox-layout.js";
+import { runPdftotextBboxLayout, type ParsedBboxPage } from "./bbox-layout.js";
 import {
   buildBlocksFromLines,
   classifyPage,
   groupRunsIntoLines,
 } from "./blocks.js";
 import {
-  PdfDocumentParser,
-  isPdfBytes,
-  isPdfPath,
-  normalizeExtractedPdfText,
-} from "./parser.js";
+  attachRenderedPageMetadata,
+  buildPageFontMap,
+  detectReaddleInPage,
+  extractPdfInfoDict,
+  populateDigitalNativeFigures,
+  readOutlineSiblings,
+  resolveOverallClassification,
+  resolvePageTextLines,
+  type RawPageExtractionEntry,
+} from "./inspect-helpers.js";
+import { PdfDocumentParser, isPdfBytes, isPdfPath } from "./parser.js";
 import {
-  detectLineGeometryFromImage,
-  extractEmbeddedFigureToFile,
   planPdfShards,
   renderPdfPagesWithPoppler,
   type ExtractedPageImage,
 } from "./render-tiles.js";
 import { parsePdfPageSelection } from "./render-complexity.js";
-import {
-  buildFontDecoder,
-  parseContentStreamRuns,
-  type FontDecoder,
-} from "./text-extract.js";
+import { parseContentStreamRuns } from "./text-extract.js";
 import {
   asArr,
   asDict,
   asName,
   asNum,
   asRef,
-  decodePdfString,
   dictGet,
   type PdfDict,
   type PdfStream,
@@ -128,7 +122,7 @@ export function collectPages(doc: PdfDocumentParser): PageRecord[] {
     });
   };
 
-  walk(pagesRoot, [0, 0, 595, 842], 0, undefined);
+  walk(pagesRoot, [0, 0, 595, 842], 0);
   return out;
 }
 
@@ -139,82 +133,12 @@ export function extractOutline(
   const root = asDict(doc.resolve(dictGet(doc.trailer, "Root")));
   const outlines = asDict(doc.resolve(dictGet(root, "Outlines")));
   if (!outlines) return [];
-
-  const resolveDestPage = (destVal: PdfVal | undefined): number => {
-    const resolved = doc.resolve(destVal);
-    if (Array.isArray(resolved) && resolved.length > 0) {
-      const firstRef = asRef(resolved[0]);
-      if (firstRef && pageByObjNum.has(firstRef.num)) {
-        return pageByObjNum.get(firstRef.num)!;
-      }
-      if (typeof resolved[0] === "number") return Math.max(1, resolved[0] + 1);
-    }
-    const d = asDict(resolved);
-    return d ? resolveDestPage(dictGet(d, "D")) : 1;
-  };
-
-  const readSiblings = (
-    firstVal: PdfVal | undefined,
-    seen: Set<number>,
-  ): PdfOutlineNode[] => {
-    const nodes: PdfOutlineNode[] = [];
-    let cur = firstVal;
-    while (cur) {
-      const ref = asRef(cur);
-      if (ref) {
-        if (seen.has(ref.num)) break;
-        seen.add(ref.num);
-      }
-      const item = asDict(doc.resolve(cur));
-      if (!item) break;
-      const title = (
-        decodePdfString(doc.resolve(dictGet(item, "Title"))) ?? ""
-      ).trim();
-      let page = 1;
-      const dest = dictGet(item, "Dest");
-      if (dest !== undefined) page = resolveDestPage(dest);
-      else {
-        const action = asDict(doc.resolve(dictGet(item, "A")));
-        if (action && asName(doc.resolve(dictGet(action, "S"))) === "GoTo") {
-          page = resolveDestPage(dictGet(action, "D"));
-        }
-      }
-      const children = readSiblings(dictGet(item, "First"), seen);
-      if (title) nodes.push({ title, page, children });
-      cur = dictGet(item, "Next");
-    }
-    return nodes;
-  };
-
-  return readSiblings(dictGet(outlines, "First"), new Set());
-}
-
-function detectReaddleInPage(
-  doc: PdfDocumentParser,
-  pageDict: PdfDict,
-  rawContent: string,
-): boolean {
-  if (
-    rawContent.includes("Readdle") ||
-    dictGet(pageDict, "PieceInfo") !== undefined
-  ) {
-    const piece = asDict(doc.resolve(dictGet(pageDict, "PieceInfo")));
-    if (
-      piece?.entries.has("ReaddleObject") ||
-      rawContent.includes("ReaddleObject")
-    ) {
-      return true;
-    }
-  }
-  const annots = asArr(doc.resolve(dictGet(pageDict, "Annots"))) ?? [];
-  for (const annotVal of annots) {
-    const annot = asDict(doc.resolve(annotVal));
-    if (!annot) continue;
-    for (const k of annot.entries.keys()) {
-      if (k.includes("Readdle")) return true;
-    }
-  }
-  return false;
+  return readOutlineSiblings(
+    doc,
+    dictGet(outlines, "First"),
+    pageByObjNum,
+    new Set(),
+  );
 }
 
 export function collectPageImageStreams(
@@ -309,6 +233,87 @@ export function decodePageContentBuffer(
   );
 }
 
+function buildRawPageEntry(
+  parser: PdfDocumentParser,
+  rec: PageRecord,
+  bboxPages: ReadonlyMap<number, ParsedBboxPage> | null,
+): RawPageExtractionEntry {
+  const fontMap = buildPageFontMap(parser, rec.resources);
+  const contentBuf = decodePageContentBuffer(parser, rec.dict);
+  const rawLatin = contentBuf.toString("latin1");
+  const hasReaddleOcr = detectReaddleInPage(parser, rec.dict, rawLatin);
+  const { runs, hasInvisibleText } = parseContentStreamRuns(
+    contentBuf,
+    fontMap,
+  );
+  const fallbackGrouped = groupRunsIntoLines(runs, rec.widthPt, "ocr-layer");
+  const pageImgStreams = collectPageImageStreams(parser, rec);
+  const pageImages = pageImgStreams.map((entry) => entry.inventory);
+
+  const { chosenLines, effectiveVisibleChars, effectiveInvisibleChars } =
+    resolvePageTextLines(
+      fallbackGrouped,
+      bboxPages?.get(rec.page),
+      hasInvisibleText,
+    );
+
+  const textSample = chosenLines.map((l) => l.text).join("\n");
+  const { classification, ocrTrust, anomalies } = classifyPage({
+    visibleChars: effectiveVisibleChars,
+    invisibleChars: effectiveInvisibleChars,
+    images: pageImages,
+    hasReaddleOcr,
+    textSample,
+  });
+
+  const summary: PdfPageSummary = {
+    page: rec.page,
+    widthPt: rec.widthPt,
+    heightPt: rec.heightPt,
+    rotate: rec.rotate,
+    classification,
+    textCharCount: effectiveVisibleChars + effectiveInvisibleChars,
+    imageCount: pageImages.length,
+    hasReaddleOcr,
+    hasInvisibleTextLayer: hasInvisibleText,
+    ocrTrust,
+    anomalies,
+  };
+
+  const { blocks, footnotes } = buildBlocksFromLines(
+    chosenLines,
+    rec.page,
+    rec.heightPt,
+  );
+  const geometry: PdfLineGeometry[] = chosenLines.map((l) => ({
+    x: l.x,
+    y: l.y,
+    width: l.width,
+    height: l.height,
+    ...(l.vertical ? { vertical: true } : {}),
+    source: l.source,
+  }));
+  const rawOcrDraft =
+    ocrTrust === "unverified-embedded" && textSample.trim()
+      ? textSample.trim()
+      : undefined;
+
+  const specPage: PdfSpecPage = {
+    page: rec.page,
+    widthPt: rec.widthPt,
+    heightPt: rec.heightPt,
+    rotate: rec.rotate,
+    classification,
+    ocrTrust,
+    blocks,
+    footnotes,
+    ...(geometry.length ? { geometry } : {}),
+    ...(rawOcrDraft ? { rawOcrDraft } : {}),
+  };
+
+  return { summary, specPage, pageImgStreams };
+}
+
 export async function extractPdfRawPages(
   file: string,
   options: {
@@ -343,162 +348,25 @@ export async function extractPdfRawPages(
     if (p.objNum > 0) pageByObjNum.set(p.objNum, p.page);
   }
 
-  const infoDict = asDict(parser.resolve(dictGet(parser.trailer, "Info")));
-  const info: Record<string, string> = {};
-  if (infoDict) {
-    for (const [k, v] of infoDict.entries) {
-      const decoded = decodePdfString(parser.resolve(v));
-      if (decoded !== undefined && decoded.trim()) {
-        info[k] = normalizeExtractedPdfText(decoded.trim());
-      }
-    }
-  }
-
+  const info = extractPdfInfoDict(parser);
   const bboxPages = await runPdftotextBboxLayout(resolvedPath, options.signal);
-  const summaries: PdfPageSummary[] = [];
-  const allImages: PdfImageInventoryItem[] = [];
-  const specPages: PdfSpecPage[] = [];
+  const targetRecords = selected
+    ? pageRecords.filter((rec) => selected.has(rec.page))
+    : pageRecords;
 
-  for (const rec of pageRecords) {
-    if (selected && !selected.has(rec.page)) continue;
+  const rawEntries = targetRecords.map((rec) => {
     checkAbort(options.signal);
+    return buildRawPageEntry(parser, rec, bboxPages);
+  });
+  await populateDigitalNativeFigures(parser, rawEntries, options.assetsDir);
 
-    const fontMap = new Map<string, FontDecoder>();
-    const fontsDict = asDict(parser.resolve(dictGet(rec.resources, "Font")));
-    if (fontsDict) {
-      for (const [fname, fval] of fontsDict.entries) {
-        fontMap.set(fname, buildFontDecoder(parser, fval));
-      }
-    }
-    const contentBuf = decodePageContentBuffer(parser, rec.dict);
-    const rawLatin = contentBuf.toString("latin1");
-    const hasReaddleOcr = detectReaddleInPage(parser, rec.dict, rawLatin);
-    const { runs, hasInvisibleText } = parseContentStreamRuns(
-      contentBuf,
-      fontMap,
-    );
-    const fallbackGrouped = groupRunsIntoLines(runs, rec.widthPt, "ocr-layer");
-    const pageImgStreams = collectPageImageStreams(parser, rec);
-    const pageImages = pageImgStreams.map((entry) => entry.inventory);
-    allImages.push(...pageImages);
+  const summaries = rawEntries.map((e) => e.summary);
+  const allImages: PdfImageInventoryItem[] = rawEntries.flatMap((e) =>
+    e.pageImgStreams.map((entry) => entry.inventory),
+  );
+  const specPages = rawEntries.map((e) => e.specPage);
 
-    const bboxPage = bboxPages?.get(rec.page);
-    const hasPopplerText = Boolean(bboxPage && bboxPage.lines.length > 0);
-    const popplerChars = hasPopplerText
-      ? bboxPage!.lines.reduce(
-          (acc, l) => acc + l.text.replace(/\s+/g, "").length,
-          0,
-        )
-      : 0;
-
-    // Combine binary parser visibility signals with Poppler character counts for fonts
-    // whose ToUnicode/encoding only Poppler decoded cleanly (e.g., Chrome/Skia Type0 fonts).
-    const effectiveVisibleChars =
-      hasInvisibleText && fallbackGrouped.visibleChars === 0
-        ? 0
-        : Math.max(fallbackGrouped.visibleChars, popplerChars);
-    const effectiveInvisibleChars =
-      hasInvisibleText && fallbackGrouped.visibleChars === 0
-        ? Math.max(fallbackGrouped.invisibleChars, popplerChars)
-        : fallbackGrouped.invisibleChars;
-
-    const chosenLines: ExtractedTextLine[] = hasPopplerText
-      ? bboxPage!.lines.map((line) => ({
-          ...line,
-          source:
-            hasInvisibleText && effectiveVisibleChars === 0
-              ? "ocr-layer"
-              : "bbox-layout",
-        }))
-      : fallbackGrouped.lines;
-
-    const textSample = chosenLines.map((l) => l.text).join("\n");
-    const { classification, ocrTrust, anomalies } = classifyPage({
-      visibleChars: effectiveVisibleChars,
-      invisibleChars: effectiveInvisibleChars,
-      images: pageImages,
-      hasReaddleOcr,
-      textSample,
-    });
-
-    summaries.push({
-      page: rec.page,
-      widthPt: rec.widthPt,
-      heightPt: rec.heightPt,
-      rotate: rec.rotate,
-      classification,
-      textCharCount: effectiveVisibleChars + effectiveInvisibleChars,
-      imageCount: pageImages.length,
-      hasReaddleOcr,
-      hasInvisibleTextLayer: hasInvisibleText,
-      ocrTrust,
-      anomalies,
-    });
-
-    const { blocks, footnotes } = buildBlocksFromLines(
-      chosenLines,
-      rec.page,
-      rec.heightPt,
-    );
-
-    if (ocrTrust === "digital-native" && options.assetsDir) {
-      for (const imgEntry of pageImgStreams) {
-        const extracted = await extractEmbeddedFigureToFile(
-          parser,
-          imgEntry,
-          path.resolve(options.assetsDir),
-        );
-        if (extracted) {
-          blocks.push({
-            kind: "figure",
-            id: imgEntry.inventory.id,
-            src: extracted.filePath,
-            alt: `Figure ${imgEntry.inventory.id}`,
-            provenance: {
-              sourceSha256: extracted.sourceSha256,
-              outputSha256: extracted.outputSha256,
-              mode: "extracted",
-              generativeRedraw: false,
-            },
-          });
-        }
-      }
-    }
-
-    const geometry: PdfLineGeometry[] = chosenLines.map((l) => ({
-      x: l.x,
-      y: l.y,
-      width: l.width,
-      height: l.height,
-      ...(l.vertical ? { vertical: true } : {}),
-      source: l.source,
-    }));
-    const rawOcrDraft =
-      ocrTrust === "unverified-embedded" && textSample.trim()
-        ? textSample.trim()
-        : undefined;
-
-    specPages.push({
-      page: rec.page,
-      widthPt: rec.widthPt,
-      heightPt: rec.heightPt,
-      rotate: rec.rotate,
-      classification,
-      ocrTrust,
-      blocks,
-      footnotes,
-      ...(geometry.length ? { geometry } : {}),
-      ...(rawOcrDraft ? { rawOcrDraft } : {}),
-    });
-  }
-
-  const nonEmpty = summaries.filter((p) => p.classification !== "empty");
-  let overall: PdfClassification = "empty";
-  if (nonEmpty.length > 0) {
-    const kinds = new Set(nonEmpty.map((p) => p.classification));
-    overall = kinds.size === 1 ? [...kinds][0] : "hybrid";
-  }
-
+  const overall = resolveOverallClassification(summaries);
   const outline = extractOutline(parser, pageByObjNum);
   const dpi = options.dpi ?? 300;
   const pageDimensionsByPage = new Map(
@@ -513,10 +381,10 @@ export async function extractPdfRawPages(
         sourceSha256,
         summaries.map((s) => s.page),
         path.resolve(options.renderDir),
-        dpi,
-        Boolean(options.tiles),
-        options.signal,
         {
+          dpi,
+          tiles: Boolean(options.tiles),
+          signal: options.signal,
           forceRender: options.forceRender,
           tileMode: options.tileMode,
           previewFormat: options.previewFormat,
@@ -526,40 +394,10 @@ export async function extractPdfRawPages(
       )
     : undefined;
 
-  const renderedByPage = new Map(
-    (renderOutput?.renderedPages ?? []).map((r) => [r.page, r]),
+  const renderedByPage = await attachRenderedPageMetadata(
+    specPages,
+    renderOutput,
   );
-  for (const sp of specPages) {
-    const ren = renderedByPage.get(sp.page);
-    if (!ren) continue;
-    sp.render = {
-      path: ren.path,
-      sha256: ren.sha256,
-      dpi: ren.dpi,
-      widthPx: ren.widthPx,
-      heightPx: ren.heightPx,
-    };
-    const cached = renderOutput?.projectionByPage.get(sp.page);
-    const needsGeometry =
-      (!sp.geometry || sp.geometry.length === 0) &&
-      pageRequiresOcrVerification(sp);
-    const projected =
-      cached ??
-      (needsGeometry || pageRequiresOcrVerification(sp)
-        ? await detectLineGeometryFromImage(ren.path, sp.widthPt, sp.heightPt)
-        : undefined);
-    if (projected) {
-      if (needsGeometry && projected.geometry.length > 0) {
-        sp.geometry = projected.geometry;
-      }
-      sp.inkStats = {
-        projectionLineCount: projected.geometry.length,
-        estimatedChars: projected.estimatedChars,
-        inkRatio: projected.inkRatio,
-        renderSha256: ren.sha256,
-      };
-    }
-  }
 
   const shards = planPdfShards(
     summaries.map((s) => {

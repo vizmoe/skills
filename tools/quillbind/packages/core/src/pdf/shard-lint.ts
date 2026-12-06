@@ -15,8 +15,59 @@ const SIMPLIFIED_MARKERS =
 const TRADITIONAL_MARKERS =
   /[這國為說時會發後裡書學經過對還進來們無與體點東風見開馬門長車]/gu;
 
-const CURRENCY_PROSE_WORDS_RE =
-  /\b(?:and|or|to|for|per|from|at|in|of|the|is|are|was|were|by|with|into|million|billion|thousand|dollars?|cents?|shares?|stock|stocks|call|calls|put|puts|strike|price|prices|profit|loss|buy|sell|bought|sold|worth|cost|costs|paid|pay)\b/iu;
+const CURRENCY_PROSE_WORDS = new Set([
+  "and",
+  "or",
+  "to",
+  "for",
+  "per",
+  "from",
+  "at",
+  "in",
+  "of",
+  "the",
+  "is",
+  "are",
+  "was",
+  "were",
+  "by",
+  "with",
+  "into",
+  "million",
+  "billion",
+  "thousand",
+  "dollar",
+  "dollars",
+  "cent",
+  "cents",
+  "share",
+  "shares",
+  "stock",
+  "stocks",
+  "call",
+  "calls",
+  "put",
+  "puts",
+  "strike",
+  "price",
+  "prices",
+  "profit",
+  "loss",
+  "buy",
+  "sell",
+  "bought",
+  "sold",
+  "worth",
+  "cost",
+  "costs",
+  "paid",
+  "pay",
+]);
+
+function hasCurrencyProseWord(text: string): boolean {
+  const words = text.toLowerCase().match(/\b[a-z]+\b/gu);
+  return words?.some((word) => CURRENCY_PROSE_WORDS.has(word)) ?? false;
+}
 
 /** Detect charset, Kangxi radical, PUA, replacement, and mixed-script anomalies. */
 export function detectCharsetAnomalies(text: string): string[] {
@@ -65,7 +116,7 @@ export function isSuspectCurrencyMath(tex: string): boolean {
   }
   if (
     /^\d[\d,.]*/u.test(trimmed) &&
-    CURRENCY_PROSE_WORDS_RE.test(trimmed) &&
+    hasCurrencyProseWord(trimmed) &&
     !/[=<>^_]/u.test(trimmed)
   ) {
     return true;
@@ -73,7 +124,7 @@ export function isSuspectCurrencyMath(tex: string): boolean {
   const wordMatches = trimmed.match(/[A-Za-z]{3,}/gu) ?? [];
   if (
     wordMatches.length >= 3 &&
-    CURRENCY_PROSE_WORDS_RE.test(trimmed) &&
+    hasCurrencyProseWord(trimmed) &&
     !/[=<>^_+\-*/]/u.test(trimmed)
   ) {
     return true;
@@ -81,36 +132,59 @@ export function isSuspectCurrencyMath(tex: string): boolean {
   return false;
 }
 
+function collectInlineMathRuns(
+  runs: PdfInlineRun[] | undefined,
+  out: { tex: string; display: boolean }[],
+): void {
+  if (!runs) return;
+  for (const r of runs) {
+    if (r.kind === "math-inline" && r.tex !== undefined) {
+      out.push({ tex: r.tex, display: false });
+    }
+  }
+}
+
+function collectTableMathExpressions(
+  b: Extract<PdfBlock, { kind: "table" }>,
+  out: { tex: string; display: boolean }[],
+): void {
+  for (const row of [...(b.head ?? []), ...b.body, ...(b.foot ?? [])]) {
+    for (const cell of row) collectInlineMathRuns(cell.inlines, out);
+  }
+}
+
+function collectBlockMathExpressions(
+  b: PdfBlock,
+  out: { tex: string; display: boolean }[],
+): void {
+  switch (b.kind) {
+    case "math-block":
+      if (b.tex !== undefined) out.push({ tex: b.tex, display: true });
+      break;
+    case "heading":
+    case "paragraph":
+      collectInlineMathRuns(b.inlines, out);
+      break;
+    case "table":
+      collectTableMathExpressions(b, out);
+      break;
+    case "list":
+      for (const item of b.items) {
+        if (typeof item !== "string") collectInlineMathRuns(item.inlines, out);
+      }
+      break;
+    case "figure":
+    case "hr":
+      break;
+  }
+}
+
 function collectMathExpressions(
   page: PdfSpecPage,
 ): { tex: string; display: boolean }[] {
   const out: { tex: string; display: boolean }[] = [];
-  const visitRuns = (runs: PdfInlineRun[] | undefined) => {
-    if (!runs) return;
-    for (const r of runs) {
-      if (r.kind === "math-inline" && r.tex !== undefined) {
-        out.push({ tex: r.tex, display: false });
-      }
-    }
-  };
-  for (const b of page.blocks) {
-    if (b.kind === "math-block" && b.tex !== undefined) {
-      out.push({ tex: b.tex, display: true });
-    } else if (b.kind === "heading" || b.kind === "paragraph") {
-      visitRuns(b.inlines);
-    } else if (b.kind === "table") {
-      for (const row of [...(b.head ?? []), ...b.body, ...(b.foot ?? [])]) {
-        for (const cell of row) visitRuns(cell.inlines);
-      }
-    } else if (b.kind === "list") {
-      for (const item of b.items) {
-        if (typeof item !== "string") visitRuns(item.inlines);
-      }
-    }
-  }
-  for (const fn of page.footnotes) {
-    visitRuns(fn.inlines);
-  }
+  for (const b of page.blocks) collectBlockMathExpressions(b, out);
+  for (const fn of page.footnotes) collectInlineMathRuns(fn.inlines, out);
   return out;
 }
 
@@ -136,6 +210,116 @@ function findTrailingTable(
   return undefined;
 }
 
+function checkParagraphContinueTargets(
+  prev: PdfSpecPage,
+  curr: PdfSpecPage,
+  currContinueParas: Extract<PdfBlock, { kind: "paragraph" }>[],
+  currFile: string | undefined,
+  diagnostics: PdfDiagnostic[],
+): void {
+  const prevParaIds = new Set(
+    prev.blocks
+      .filter(
+        (b): b is Extract<PdfBlock, { kind: "paragraph" }> =>
+          b.kind === "paragraph" && Boolean(b.id),
+      )
+      .map((b) => b.id!),
+  );
+  const prevTailPara = findTrailingParagraph(prev.blocks);
+  const fileField = currFile ? { file: currFile } : {};
+
+  for (const cp of currContinueParas) {
+    if (cp.stitchTarget && !prevParaIds.has(cp.stitchTarget)) {
+      diagnostics.push({
+        code: "STITCH_ORPHAN_TARGET",
+        severity: "error",
+        page: curr.page,
+        ...fileField,
+        message: `Page ${curr.page} ::continue-prev{target="${cp.stitchTarget}"} has no matching paragraph id on page ${prev.page}`,
+      });
+    } else if (!cp.stitchTarget && prevTailPara?.stitchWithNextPage === false) {
+      diagnostics.push({
+        code: "STITCH_ASYMMETRIC",
+        severity: "warning",
+        page: curr.page,
+        ...fileField,
+        message: `Page ${curr.page} sets continueFromPrevPage=true, but page ${prev.page} explicitly set stitchWithNextPage=false`,
+      });
+    }
+  }
+}
+
+function checkParagraphStitchPair(
+  prev: PdfSpecPage,
+  curr: PdfSpecPage,
+  prevFile: string | undefined,
+  currFile: string | undefined,
+  diagnostics: PdfDiagnostic[],
+): void {
+  const prevStitchParas = prev.blocks.filter(
+    (b): b is Extract<PdfBlock, { kind: "paragraph" }> =>
+      b.kind === "paragraph" && b.stitchWithNextPage === true,
+  );
+  const currContinueParas = curr.blocks.filter(
+    (b): b is Extract<PdfBlock, { kind: "paragraph" }> =>
+      b.kind === "paragraph" && b.continueFromPrevPage === true,
+  );
+  if (prevStitchParas.length > 0 && currContinueParas.length === 0) {
+    diagnostics.push({
+      code: "STITCH_ASYMMETRIC",
+      severity: "warning",
+      page: prev.page,
+      ...(prevFile ? { file: prevFile } : {}),
+      message: `Page ${prev.page} sets stitchWithNextPage=true, but page ${curr.page} has no continueFromPrevPage paragraph`,
+    });
+  }
+  checkParagraphContinueTargets(
+    prev,
+    curr,
+    currContinueParas,
+    currFile,
+    diagnostics,
+  );
+}
+
+function checkTableStitchPair(
+  prev: PdfSpecPage,
+  curr: PdfSpecPage,
+  prevFile: string | undefined,
+  currFile: string | undefined,
+  diagnostics: PdfDiagnostic[],
+): void {
+  const prevTailTable = findTrailingTable(prev.blocks);
+  const currContinueTables = curr.blocks.filter(
+    (b): b is Extract<PdfBlock, { kind: "table" }> =>
+      b.kind === "table" && b.continueFromPrevPage === true,
+  );
+  if (
+    prevTailTable?.stitchWithNextPage === true &&
+    currContinueTables.length === 0
+  ) {
+    diagnostics.push({
+      code: "STITCH_ASYMMETRIC",
+      severity: "warning",
+      page: prev.page,
+      ...(prevFile ? { file: prevFile } : {}),
+      message: `Page ${prev.page} table sets stitchWithNextPage=true, but page ${curr.page} has no continueFromPrevPage table`,
+    });
+  }
+  if (
+    currContinueTables.length > 0 &&
+    prevTailTable?.stitchWithNextPage === false
+  ) {
+    diagnostics.push({
+      code: "STITCH_ASYMMETRIC",
+      severity: "warning",
+      page: curr.page,
+      ...(currFile ? { file: currFile } : {}),
+      message: `Page ${curr.page} table sets continueFromPrevPage=true, but page ${prev.page} table explicitly set stitchWithNextPage=false`,
+    });
+  }
+}
+
 /** Check cross-page stitch symmetry across adjacent consecutive pages in a shard or spec. */
 export function checkStitchSymmetry(
   pages: readonly PdfSpecPage[],
@@ -147,91 +331,10 @@ export function checkStitchSymmetry(
     const prev = sorted[i - 1]!;
     const curr = sorted[i]!;
     if (curr.page !== prev.page + 1) continue;
-
     const prevFile = fileByPage?.get(prev.page);
     const currFile = fileByPage?.get(curr.page);
-
-    const prevStitchParas = prev.blocks.filter(
-      (b): b is Extract<PdfBlock, { kind: "paragraph" }> =>
-        b.kind === "paragraph" && b.stitchWithNextPage === true,
-    );
-    const currContinueParas = curr.blocks.filter(
-      (b): b is Extract<PdfBlock, { kind: "paragraph" }> =>
-        b.kind === "paragraph" && b.continueFromPrevPage === true,
-    );
-
-    if (prevStitchParas.length > 0 && currContinueParas.length === 0) {
-      diagnostics.push({
-        code: "STITCH_ASYMMETRIC",
-        severity: "warning",
-        page: prev.page,
-        ...(prevFile ? { file: prevFile } : {}),
-        message: `Page ${prev.page} sets stitchWithNextPage=true, but page ${curr.page} has no continueFromPrevPage paragraph`,
-      });
-    }
-
-    const prevParaIds = new Set(
-      prev.blocks
-        .filter(
-          (b): b is Extract<PdfBlock, { kind: "paragraph" }> =>
-            b.kind === "paragraph" && Boolean(b.id),
-        )
-        .map((b) => b.id!),
-    );
-    const prevTailPara = findTrailingParagraph(prev.blocks);
-
-    for (const cp of currContinueParas) {
-      if (cp.stitchTarget && !prevParaIds.has(cp.stitchTarget)) {
-        diagnostics.push({
-          code: "STITCH_ORPHAN_TARGET",
-          severity: "error",
-          page: curr.page,
-          ...(currFile ? { file: currFile } : {}),
-          message: `Page ${curr.page} ::continue-prev{target="${cp.stitchTarget}"} has no matching paragraph id on page ${prev.page}`,
-        });
-      } else if (
-        !cp.stitchTarget &&
-        prevTailPara?.stitchWithNextPage === false
-      ) {
-        diagnostics.push({
-          code: "STITCH_ASYMMETRIC",
-          severity: "warning",
-          page: curr.page,
-          ...(currFile ? { file: currFile } : {}),
-          message: `Page ${curr.page} sets continueFromPrevPage=true, but page ${prev.page} explicitly set stitchWithNextPage=false`,
-        });
-      }
-    }
-
-    const prevTailTable = findTrailingTable(prev.blocks);
-    const currContinueTables = curr.blocks.filter(
-      (b): b is Extract<PdfBlock, { kind: "table" }> =>
-        b.kind === "table" && b.continueFromPrevPage === true,
-    );
-    if (
-      prevTailTable?.stitchWithNextPage === true &&
-      currContinueTables.length === 0
-    ) {
-      diagnostics.push({
-        code: "STITCH_ASYMMETRIC",
-        severity: "warning",
-        page: prev.page,
-        ...(prevFile ? { file: prevFile } : {}),
-        message: `Page ${prev.page} table sets stitchWithNextPage=true, but page ${curr.page} has no continueFromPrevPage table`,
-      });
-    }
-    if (
-      currContinueTables.length > 0 &&
-      prevTailTable?.stitchWithNextPage === false
-    ) {
-      diagnostics.push({
-        code: "STITCH_ASYMMETRIC",
-        severity: "warning",
-        page: curr.page,
-        ...(currFile ? { file: currFile } : {}),
-        message: `Page ${curr.page} table sets continueFromPrevPage=true, but page ${prev.page} table explicitly set stitchWithNextPage=false`,
-      });
-    }
+    checkParagraphStitchPair(prev, curr, prevFile, currFile, diagnostics);
+    checkTableStitchPair(prev, curr, prevFile, currFile, diagnostics);
   }
   return diagnostics;
 }
@@ -253,12 +356,114 @@ async function resolveFigureExists(
     path.dirname(fileDir),
     path.dirname(path.dirname(fileDir)),
   ];
-  for (const dir of searchDirs) {
-    if (await exists(path.resolve(dir, src))) {
-      return { found: true, strict: false };
+  const matches = await Promise.all(
+    searchDirs.map((dir) => exists(path.resolve(dir, src))),
+  );
+  return { found: matches.some(Boolean), strict: false };
+}
+
+function lintSingleMathExpression(
+  pageNumber: number,
+  fileField: { file?: string },
+  expr: { tex: string; display: boolean },
+  compileMath: ReturnType<typeof createMathCompiler>,
+): PdfDiagnostic | undefined {
+  if (!expr.display && isSuspectCurrencyMath(expr.tex)) {
+    return {
+      code: "PDF_MD_SUSPECT_CURRENCY_MATH",
+      severity: "error",
+      page: pageNumber,
+      ...fileField,
+      message: String.raw`Suspect currency "$" parsed as inline math ($${expr.tex.slice(0, 60)}$); escape literal dollar signs as "\$"`,
+    };
+  }
+  try {
+    compileMath(expr.tex, expr.display);
+    return undefined;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const mode = expr.display ? "display" : "inline";
+    return {
+      code: "MATH_CONVERSION",
+      severity: "error",
+      page: pageNumber,
+      ...fileField,
+      message: `Invalid ${mode} TeX on page ${pageNumber} (${expr.tex.slice(0, 60)}): ${msg}`,
+    };
+  }
+}
+
+function lintPageMath(
+  page: PdfSpecPage,
+  file: string | undefined,
+  compileMath: ReturnType<typeof createMathCompiler>,
+): PdfDiagnostic[] {
+  const diagnostics: PdfDiagnostic[] = [];
+  const fileField = file ? { file } : {};
+  for (const expr of collectMathExpressions(page)) {
+    const issue = lintSingleMathExpression(
+      page.page,
+      fileField,
+      expr,
+      compileMath,
+    );
+    if (issue) diagnostics.push(issue);
+  }
+  return diagnostics;
+}
+
+function lintPageCharset(
+  page: PdfSpecPage,
+  file: string | undefined,
+): PdfDiagnostic[] {
+  const diagnostics: PdfDiagnostic[] = [];
+  const fileField = file ? { file } : {};
+  const fullText = collectPageTranscribedLines(page).join("\n");
+  for (const anomaly of detectCharsetAnomalies(fullText)) {
+    if (
+      anomaly.includes("PUA") ||
+      anomaly.includes("U+FFFD") ||
+      anomaly.includes("Kangxi")
+    ) {
+      diagnostics.push({
+        code: "PDF_SHARD_CHARSET_ANOMALY",
+        severity: "warning",
+        page: page.page,
+        ...fileField,
+        message: anomaly,
+      });
     }
   }
-  return { found: false, strict: false };
+  return diagnostics;
+}
+
+async function lintPageFigures(
+  page: PdfSpecPage,
+  file: string | undefined,
+): Promise<PdfDiagnostic[]> {
+  const fileField = file ? { file } : {};
+  const figureBlocks = page.blocks.filter(
+    (b): b is Extract<PdfBlock, { kind: "figure" }> => b.kind === "figure",
+  );
+  const checks = await Promise.all(
+    figureBlocks.map(async (b) => ({
+      src: b.src,
+      check: await resolveFigureExists(b.src, file),
+    })),
+  );
+  const diagnostics: PdfDiagnostic[] = [];
+  for (const { src, check } of checks) {
+    if (!check.found) {
+      diagnostics.push({
+        code: "PDF_FIGURE_ASSET_MISSING",
+        severity: check.strict ? "error" : "warning",
+        page: page.page,
+        ...fileField,
+        message: `Referenced figure asset does not exist: ${src}`,
+      });
+    }
+  }
+  return diagnostics;
 }
 
 /**
@@ -270,69 +475,20 @@ export async function lintPdfShardPages(
   pages: readonly PdfSpecPage[],
   options: { fileByPage?: ReadonlyMap<number, string> } = {},
 ): Promise<PdfDiagnostic[]> {
-  const diagnostics: PdfDiagnostic[] = [];
   const fileByPage = options.fileByPage;
   const compileMath = createMathCompiler();
-
-  for (const page of pages) {
-    const file = fileByPage?.get(page.page);
-    for (const expr of collectMathExpressions(page)) {
-      if (!expr.display && isSuspectCurrencyMath(expr.tex)) {
-        diagnostics.push({
-          code: "PDF_MD_SUSPECT_CURRENCY_MATH",
-          severity: "error",
-          page: page.page,
-          ...(file ? { file } : {}),
-          message: `Suspect currency "$" parsed as inline math ($${expr.tex.slice(0, 60)}$); escape literal dollar signs as "\\$"`,
-        });
-        continue;
-      }
-      try {
-        compileMath(expr.tex, expr.display);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        diagnostics.push({
-          code: "MATH_CONVERSION",
-          severity: "error",
-          page: page.page,
-          ...(file ? { file } : {}),
-          message: `Invalid ${expr.display ? "display" : "inline"} TeX on page ${page.page} (${expr.tex.slice(0, 60)}): ${msg}`,
-        });
-      }
-    }
-
-    const fullText = collectPageTranscribedLines(page).join("\n");
-    for (const anomaly of detectCharsetAnomalies(fullText)) {
-      if (
-        anomaly.includes("PUA") ||
-        anomaly.includes("U+FFFD") ||
-        anomaly.includes("Kangxi")
-      ) {
-        diagnostics.push({
-          code: "PDF_SHARD_CHARSET_ANOMALY",
-          severity: "warning",
-          page: page.page,
-          ...(file ? { file } : {}),
-          message: anomaly,
-        });
-      }
-    }
-
-    for (const b of page.blocks) {
-      if (b.kind !== "figure") continue;
-      const check = await resolveFigureExists(b.src, file);
-      if (!check.found) {
-        diagnostics.push({
-          code: "PDF_FIGURE_ASSET_MISSING",
-          severity: check.strict ? "error" : "warning",
-          page: page.page,
-          ...(file ? { file } : {}),
-          message: `Referenced figure asset does not exist: ${b.src}`,
-        });
-      }
-    }
-  }
-
-  diagnostics.push(...checkStitchSymmetry(pages, fileByPage));
-  return diagnostics;
+  const perPageDiagnostics = await Promise.all(
+    pages.map(async (page) => {
+      const file = fileByPage?.get(page.page);
+      return [
+        ...lintPageMath(page, file, compileMath),
+        ...lintPageCharset(page, file),
+        ...(await lintPageFigures(page, file)),
+      ];
+    }),
+  );
+  return [
+    ...perPageDiagnostics.flat(),
+    ...checkStitchSymmetry(pages, fileByPage),
+  ];
 }

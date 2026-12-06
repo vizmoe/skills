@@ -32,27 +32,43 @@ export function epubLabelsForLanguage(lang: string): {
   labels: EpubLabels;
 } {
   const isZh = lang.toLowerCase().startsWith("zh");
+  if (!isZh) {
+    return {
+      isZh: false,
+      labels: {
+        cover: "Cover",
+        titlepage: "Title Page",
+        colophon: "Colophon",
+        toc: "Contents",
+        notes: "Notes",
+        startOfText: "Start of text",
+      },
+    };
+  }
   const isHant = /hant|tw|hk|mo/i.test(lang);
   return {
-    isZh,
+    isZh: true,
     labels: {
-      cover: isZh ? "封面" : "Cover",
-      titlepage: isZh ? "扉页" : "Title Page",
-      colophon: isZh ? (isHant ? "版權頁" : "版权信息") : "Colophon",
-      toc: isZh ? (isHant ? "目錄" : "目录") : "Contents",
-      notes: isZh ? (isHant ? "註釋" : "注释") : "Notes",
-      startOfText: isZh ? "正文" : "Start of text",
+      cover: "封面",
+      titlepage: "扉页",
+      colophon: isHant ? "版權頁" : "版权信息",
+      toc: isHant ? "目錄" : "目录",
+      notes: isHant ? "註釋" : "注释",
+      startOfText: "正文",
     },
   };
 }
 
 export function renderNavList(items: NavItem[], fromDoc: string): string {
-  return `<ol>${items
-    .map(
-      (item) =>
-        `<li><a href="${e(relative(fromDoc, item.href))}">${e(item.title)}</a>${item.children.length ? renderNavList(item.children, fromDoc) : ""}</li>`,
-    )
-    .join("")}</ol>`;
+  const listItems = items
+    .map((item) => {
+      const subList = item.children.length
+        ? renderNavList(item.children, fromDoc)
+        : "";
+      return `<li><a href="${e(relative(fromDoc, item.href))}">${e(item.title)}</a>${subList}</li>`;
+    })
+    .join("");
+  return `<ol>${listItems}</ol>`;
 }
 
 export function mediaTypeForExt(ext: string): string {
@@ -73,7 +89,7 @@ export function mediaTypeForExt(ext: string): string {
   }
 }
 
-export async function renderFrontmatterDocuments(args: {
+interface FrontmatterRenderArgs {
   spec: PdfSpec;
   lang: string;
   isZh: boolean;
@@ -87,12 +103,14 @@ export async function renderFrontmatterDocuments(args: {
   manifestItems: EpubManifestItem[];
   spineIds: string[];
   spinePaths: string[];
-}): Promise<{ hasCover: boolean; includeTitlepage: boolean }> {
+}
+
+async function renderCoverDocument(
+  args: FrontmatterRenderArgs,
+): Promise<boolean> {
   const {
     spec,
     lang,
-    isZh,
-    labels,
     frontStyles,
     registerImage,
     set,
@@ -100,140 +118,183 @@ export async function renderFrontmatterDocuments(args: {
     spineIds,
     spinePaths,
   } = args;
-
-  // ① Cover (EPUB/cover.xhtml)
-  let hasCover = false;
-  if (spec.frontmatter.coverImage) {
-    const coverImg = await registerImage(spec.frontmatter.coverImage, true);
-    const coverAlt =
-      spec.frontmatter.coverAlt?.trim() ||
-      `${spec.metadata.title} — ${spec.metadata.authors.join(", ")}`;
-    const coverXhtml = shell(
-      spec.metadata.title,
-      lang,
-      `<main epub:type="cover"><figure><img src="${e(relative("EPUB/cover.xhtml", coverImg.href))}" alt="${e(coverAlt)}"/></figure></main>`,
-      frontStyles,
-      ' class="cover-document single-column" dir="ltr"',
-    );
-    xml(coverXhtml, "EPUB/cover.xhtml");
-    set("EPUB/cover.xhtml", coverXhtml);
-    manifestItems.push({
-      id: "cover-page",
-      href: "cover.xhtml",
-      mediaType: "application/xhtml+xml",
-    });
-    spineIds.push("cover-page");
-    spinePaths.push("EPUB/cover.xhtml");
-    hasCover = true;
-  }
-
-  // ② Titlepage (EPUB/titlepage.xhtml)
-  const includeTitlepage = spec.frontmatter.includeTitlepage !== false;
-  if (includeTitlepage) {
-    const tp = spec.frontmatter.titlepage ?? {
-      title: spec.metadata.title,
-      authors: spec.metadata.authors,
-      translators: spec.metadata.translators,
-      publisher: spec.metadata.publisher,
-    };
-    const tpLines: string[] = [`<h1>${e(tp.title)}</h1>`];
-    if (tp.subtitle?.trim()) {
-      tpLines.push(`<p class="chapter-subtitle">${e(tp.subtitle.trim())}</p>`);
-    }
-    if (tp.authors.length) {
-      tpLines.push(
-        `<p class="chapter-byline">${e(tp.authors.join(" · "))}</p>`,
-      );
-    }
-    if (tp.translators?.length) {
-      const trLabel = isZh
-        ? `${tp.translators.join("、")} 译`
-        : `Translated by ${tp.translators.join(", ")}`;
-      tpLines.push(`<p>${e(trLabel)}</p>`);
-    }
-    for (const extra of tp.extraLines ?? []) {
-      if (extra.trim()) tpLines.push(`<p>${e(extra.trim())}</p>`);
-    }
-    const pubLine = [tp.publisher, tp.imprint].filter(Boolean).join(" · ");
-    if (pubLine) tpLines.push(`<p>${e(pubLine)}</p>`);
-
-    const titlepageXhtml = shell(
-      tp.title,
-      lang,
-      `<main epub:type="frontmatter"><section epub:type="titlepage" class="titlepage-box">${tpLines.join("")}</section></main>`,
-      frontStyles,
-      ' class="single-column" dir="ltr"',
-    );
-    xml(titlepageXhtml, "EPUB/titlepage.xhtml");
-    set("EPUB/titlepage.xhtml", titlepageXhtml);
-    manifestItems.push({
-      id: "titlepage",
-      href: "titlepage.xhtml",
-      mediaType: "application/xhtml+xml",
-    });
-    spineIds.push("titlepage");
-    spinePaths.push("EPUB/titlepage.xhtml");
-  }
-
-  // ③ Colophon (EPUB/colophon.xhtml) — strictly right after titlepage, never in TOC
-  const col = spec.frontmatter.colophon;
-  const shouldEmitColophon =
-    spec.frontmatter.includeColophon === true ||
-    (spec.frontmatter.includeColophon !== false &&
-      Boolean(
-        col ||
-        spec.metadata.publisher ||
-        (spec.metadata.isbn && validIsbn(spec.metadata.isbn)),
-      ));
-  if (shouldEmitColophon) {
-    const colLines: string[] = [`<h1>${e(labels.colophon)}</h1>`];
-    const seenColophon = new Set<string>();
-    const pushColophonLine = (raw: string | undefined) => {
-      const trimmed = raw?.trim();
-      if (!trimmed) return;
-      const key = trimmed.replace(/\s+/gu, " ").toLowerCase();
-      if (seenColophon.has(key)) return;
-      seenColophon.add(key);
-      colLines.push(`<p>${e(trimmed)}</p>`);
-    };
-    pushColophonLine(spec.metadata.title);
-    pushColophonLine(col?.copyright);
-    const pub = col?.publisher?.trim() ?? spec.metadata.publisher?.trim();
-    pushColophonLine(pub);
-    pushColophonLine(col?.edition);
-    const isbnVal = col?.isbn?.trim() ?? spec.metadata.isbn?.trim();
-    if (isbnVal) {
-      pushColophonLine(/^isbn\b/iu.test(isbnVal) ? isbnVal : `ISBN ${isbnVal}`);
-    }
-    for (const line of col?.lines ?? []) {
-      pushColophonLine(line);
-    }
-    const colophonXhtml = shell(
-      labels.colophon,
-      lang,
-      `<main epub:type="frontmatter"><section epub:type="colophon" class="colophon-box">${colLines.join("")}</section></main>`,
-      frontStyles,
-      ' class="single-column" dir="ltr"',
-    );
-    xml(colophonXhtml, "EPUB/colophon.xhtml");
-    set("EPUB/colophon.xhtml", colophonXhtml);
-    manifestItems.push({
-      id: "colophon",
-      href: "colophon.xhtml",
-      mediaType: "application/xhtml+xml",
-    });
-    spineIds.push("colophon");
-    spinePaths.push("EPUB/colophon.xhtml");
-  }
-
-  // ④ Reserve TOC (EPUB/toc.xhtml) slot in spine before body chapters
+  if (!spec.frontmatter.coverImage) return false;
+  const coverImg = await registerImage(spec.frontmatter.coverImage, true);
+  const coverAlt =
+    spec.frontmatter.coverAlt?.trim() ||
+    `${spec.metadata.title} — ${spec.metadata.authors.join(", ")}`;
+  const coverXhtml = shell(
+    spec.metadata.title,
+    lang,
+    `<main epub:type="cover"><figure><img src="${e(relative("EPUB/cover.xhtml", coverImg.href))}" alt="${e(coverAlt)}"/></figure></main>`,
+    frontStyles,
+    ' class="cover-document single-column" dir="ltr"',
+  );
+  xml(coverXhtml, "EPUB/cover.xhtml");
+  set("EPUB/cover.xhtml", coverXhtml);
   manifestItems.push({
+    id: "cover-page",
+    href: "cover.xhtml",
+    mediaType: "application/xhtml+xml",
+  });
+  spineIds.push("cover-page");
+  spinePaths.push("EPUB/cover.xhtml");
+  return true;
+}
+
+function renderTitlepageDocument(args: FrontmatterRenderArgs): boolean {
+  const {
+    spec,
+    lang,
+    isZh,
+    frontStyles,
+    set,
+    manifestItems,
+    spineIds,
+    spinePaths,
+  } = args;
+  const includeTitlepage = spec.frontmatter.includeTitlepage !== false;
+  if (!includeTitlepage) return false;
+  const tp = spec.frontmatter.titlepage ?? {
+    title: spec.metadata.title,
+    authors: spec.metadata.authors,
+    translators: spec.metadata.translators,
+    publisher: spec.metadata.publisher,
+  };
+  const tpLines: string[] = [`<h1>${e(tp.title)}</h1>`];
+  if (tp.subtitle?.trim()) {
+    tpLines.push(`<p class="chapter-subtitle">${e(tp.subtitle.trim())}</p>`);
+  }
+  if (tp.authors.length) {
+    tpLines.push(`<p class="chapter-byline">${e(tp.authors.join(" · "))}</p>`);
+  }
+  if (tp.translators?.length) {
+    const trLabel = isZh
+      ? `${tp.translators.join("、")} 译`
+      : `Translated by ${tp.translators.join(", ")}`;
+    tpLines.push(`<p>${e(trLabel)}</p>`);
+  }
+  for (const extra of tp.extraLines ?? []) {
+    if (extra.trim()) tpLines.push(`<p>${e(extra.trim())}</p>`);
+  }
+  const pubLine = [tp.publisher, tp.imprint].filter(Boolean).join(" · ");
+  if (pubLine) tpLines.push(`<p>${e(pubLine)}</p>`);
+
+  const titlepageXhtml = shell(
+    tp.title,
+    lang,
+    `<main epub:type="frontmatter"><section epub:type="titlepage" class="titlepage-box">${tpLines.join("")}</section></main>`,
+    frontStyles,
+    ' class="single-column" dir="ltr"',
+  );
+  xml(titlepageXhtml, "EPUB/titlepage.xhtml");
+  set("EPUB/titlepage.xhtml", titlepageXhtml);
+  manifestItems.push({
+    id: "titlepage",
+    href: "titlepage.xhtml",
+    mediaType: "application/xhtml+xml",
+  });
+  spineIds.push("titlepage");
+  spinePaths.push("EPUB/titlepage.xhtml");
+  return true;
+}
+
+function shouldEmitColophonDocument(spec: PdfSpec): boolean {
+  if (spec.frontmatter.includeColophon === true) return true;
+  if (spec.frontmatter.includeColophon === false) return false;
+  return Boolean(
+    spec.frontmatter.colophon ||
+    spec.metadata.publisher ||
+    (spec.metadata.isbn && validIsbn(spec.metadata.isbn)),
+  );
+}
+
+function appendUniqueColophonLine(
+  raw: string | undefined,
+  seen: Set<string>,
+  lines: string[],
+): void {
+  const trimmed = raw?.trim();
+  if (!trimmed) return;
+  const key = trimmed.replace(/\s+/gu, " ").toLowerCase();
+  if (seen.has(key)) return;
+  seen.add(key);
+  lines.push(`<p>${e(trimmed)}</p>`);
+}
+
+function buildColophonLines(spec: PdfSpec, colophonLabel: string): string[] {
+  const col = spec.frontmatter.colophon;
+  const colLines: string[] = [`<h1>${e(colophonLabel)}</h1>`];
+  const seen = new Set<string>();
+  appendUniqueColophonLine(spec.metadata.title, seen, colLines);
+  appendUniqueColophonLine(col?.copyright, seen, colLines);
+  appendUniqueColophonLine(
+    col?.publisher?.trim() ?? spec.metadata.publisher?.trim(),
+    seen,
+    colLines,
+  );
+  appendUniqueColophonLine(col?.edition, seen, colLines);
+  const isbnVal = col?.isbn?.trim() ?? spec.metadata.isbn?.trim();
+  if (isbnVal) {
+    const formattedIsbn = /^isbn\b/iu.test(isbnVal)
+      ? isbnVal
+      : `ISBN ${isbnVal}`;
+    appendUniqueColophonLine(formattedIsbn, seen, colLines);
+  }
+  for (const line of col?.lines ?? []) {
+    appendUniqueColophonLine(line, seen, colLines);
+  }
+  return colLines;
+}
+
+function renderColophonDocument(args: FrontmatterRenderArgs): void {
+  const {
+    spec,
+    lang,
+    labels,
+    frontStyles,
+    set,
+    manifestItems,
+    spineIds,
+    spinePaths,
+  } = args;
+  if (!shouldEmitColophonDocument(spec)) return;
+  const colLines = buildColophonLines(spec, labels.colophon);
+  const colophonXhtml = shell(
+    labels.colophon,
+    lang,
+    `<main epub:type="frontmatter"><section epub:type="colophon" class="colophon-box">${colLines.join("")}</section></main>`,
+    frontStyles,
+    ' class="single-column" dir="ltr"',
+  );
+  xml(colophonXhtml, "EPUB/colophon.xhtml");
+  set("EPUB/colophon.xhtml", colophonXhtml);
+  manifestItems.push({
+    id: "colophon",
+    href: "colophon.xhtml",
+    mediaType: "application/xhtml+xml",
+  });
+  spineIds.push("colophon");
+  spinePaths.push("EPUB/colophon.xhtml");
+}
+
+export async function renderFrontmatterDocuments(
+  args: FrontmatterRenderArgs,
+): Promise<{ hasCover: boolean; includeTitlepage: boolean }> {
+  // ① Cover (EPUB/cover.xhtml)
+  const hasCover = await renderCoverDocument(args);
+  // ② Titlepage (EPUB/titlepage.xhtml)
+  const includeTitlepage = renderTitlepageDocument(args);
+  // ③ Colophon (EPUB/colophon.xhtml) — strictly right after titlepage, never in TOC
+  renderColophonDocument(args);
+  // ④ Reserve TOC (EPUB/toc.xhtml) slot in spine before body chapters
+  args.manifestItems.push({
     id: "toc-page",
     href: "toc.xhtml",
     mediaType: "application/xhtml+xml",
   });
-  spineIds.push("toc-page");
-  spinePaths.push("EPUB/toc.xhtml");
+  args.spineIds.push("toc-page");
+  args.spinePaths.push("EPUB/toc.xhtml");
 
   return { hasCover, includeTitlepage };
 }
@@ -304,10 +365,13 @@ export function renderTocAndNavDocuments(args: {
     `<li><a epub:type="bodymatter" href="${e(relative("EPUB/nav.xhtml", firstChapterHref))}">${e(labels.startOfText)}</a></li>`,
   );
 
+  const pageListNav = pageListItems.length
+    ? `<nav epub:type="page-list" role="doc-pagelist"><h2>Pages</h2>${renderNavList(pageListItems, "EPUB/nav.xhtml")}</nav>`
+    : "";
   const navXhtml = shell(
     labels.toc,
     lang,
-    `<nav epub:type="toc" role="doc-toc"><h1>${e(labels.toc)}</h1>${renderNavList(navDocTree, "EPUB/nav.xhtml")}</nav><nav epub:type="landmarks"><h2>Landmarks</h2><ol>${landmarks.join("")}</ol></nav>${pageListItems.length ? `<nav epub:type="page-list" role="doc-pagelist"><h2>Pages</h2>${renderNavList(pageListItems, "EPUB/nav.xhtml")}</nav>` : ""}`,
+    `<nav epub:type="toc" role="doc-toc"><h1>${e(labels.toc)}</h1>${renderNavList(navDocTree, "EPUB/nav.xhtml")}</nav><nav epub:type="landmarks"><h2>Landmarks</h2><ol>${landmarks.join("")}</ol></nav>${pageListNav}`,
     frontStyles,
     ' class="single-column" dir="ltr"',
   );
@@ -318,6 +382,38 @@ export function renderTocAndNavDocuments(args: {
     nodes.flatMap((n) => [n.href, ...collectHrefs(n.children)]);
   return [
     ...new Set([...collectHrefs(visibleTocTree), ...collectHrefs(navDocTree)]),
+  ];
+}
+
+function renderManifestItemXml(m: EpubManifestItem): string {
+  const propsAttr = m.properties?.length
+    ? ` properties="${m.properties.join(" ")}"`
+    : "";
+  return `<item id="${e(m.id)}" href="${e(m.href)}" media-type="${e(m.mediaType)}"${propsAttr}/>`;
+}
+
+function buildAccessibilityMetaEntries(
+  hasVisual: boolean,
+  hasPageList: boolean,
+  hasMathGlobal: boolean,
+): string[] {
+  return [
+    `<meta property="schema:accessMode">textual</meta>`,
+    ...(hasVisual ? [`<meta property="schema:accessMode">visual</meta>`] : []),
+    `<meta property="schema:accessModeSufficient">textual</meta>`,
+    `<meta property="schema:accessibilityFeature">structuralNavigation</meta>`,
+    `<meta property="schema:accessibilityFeature">tableOfContents</meta>`,
+    ...(hasPageList
+      ? [`<meta property="schema:accessibilityFeature">pageNavigation</meta>`]
+      : []),
+    ...(hasMathGlobal
+      ? [`<meta property="schema:accessibilityFeature">MathML</meta>`]
+      : []),
+    ...(hasVisual
+      ? [`<meta property="schema:accessibilityFeature">alternativeText</meta>`]
+      : []),
+    `<meta property="schema:accessibilityHazard">none</meta>`,
+    `<meta property="schema:accessibilitySummary">Reflowable single-column horizontal EPUB 3.3 reconstructed from PDF with semantic structure, navigation, and non-certified automated checks.</meta>`,
   ];
 }
 
@@ -381,30 +477,10 @@ export function writePackageOpfAndContainer(args: {
     `<meta property="rendition:layout">reflowable</meta>`,
     `<meta property="rendition:spread">none</meta>`,
     `<meta property="rendition:orientation">auto</meta>`,
-    `<meta property="schema:accessMode">textual</meta>`,
-    ...(hasVisual ? [`<meta property="schema:accessMode">visual</meta>`] : []),
-    `<meta property="schema:accessModeSufficient">textual</meta>`,
-    `<meta property="schema:accessibilityFeature">structuralNavigation</meta>`,
-    `<meta property="schema:accessibilityFeature">tableOfContents</meta>`,
-    ...(hasPageList
-      ? [`<meta property="schema:accessibilityFeature">pageNavigation</meta>`]
-      : []),
-    ...(hasMathGlobal
-      ? [`<meta property="schema:accessibilityFeature">MathML</meta>`]
-      : []),
-    ...(hasVisual
-      ? [`<meta property="schema:accessibilityFeature">alternativeText</meta>`]
-      : []),
-    `<meta property="schema:accessibilityHazard">none</meta>`,
-    `<meta property="schema:accessibilitySummary">Reflowable single-column horizontal EPUB 3.3 reconstructed from PDF with semantic structure, navigation, and non-certified automated checks.</meta>`,
+    ...buildAccessibilityMetaEntries(hasVisual, hasPageList, hasMathGlobal),
   ].join("");
 
-  const manifestXml = manifestItems
-    .map(
-      (m) =>
-        `<item id="${e(m.id)}" href="${e(m.href)}" media-type="${e(m.mediaType)}"${m.properties?.length ? ` properties="${m.properties.join(" ")}"` : ""}/>`,
-    )
-    .join("");
+  const manifestXml = manifestItems.map(renderManifestItemXml).join("");
   const spineXml = spineIds
     .map(
       (id) => `<itemref idref="${e(id)}" properties="rendition:spread-none"/>`,

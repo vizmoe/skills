@@ -104,34 +104,36 @@ async function buildContactSheet(
   const totalW = cols * cellW + (cols + 1) * gap;
   const totalH = rows * cellH + (rows + 1) * gap;
 
-  const composites: OverlayOptions[] = [];
-  for (let i = 0; i < crops.length; i++) {
-    const col = i % cols;
-    const row = Math.floor(i / cols);
-    const cellX = gap + col * (cellW + gap);
-    const cellY = gap + row * (cellH + gap);
+  const compositePairs = await Promise.all(
+    crops.map(async (crop, i): Promise<OverlayOptions[]> => {
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      const cellX = gap + col * (cellW + gap);
+      const cellY = gap + row * (cellH + gap);
 
-    const thumb = await sharp(crops[i]!.bytes)
-      .resize(imgW, imgH, {
-        fit: "contain",
-        background: { r: 255, g: 255, b: 255, alpha: 1 },
-      })
-      .png()
-      .toBuffer();
+      const thumb = await sharp(crop.bytes)
+        .resize(imgW, imgH, {
+          fit: "contain",
+          background: { r: 255, g: 255, b: 255, alpha: 1 },
+        })
+        .png()
+        .toBuffer();
 
-    composites.push(
-      {
-        input: thumb,
-        left: cellX + pad,
-        top: cellY + pad,
-      },
-      {
-        input: buildLabelSvg(crops[i]!.label, imgW, labelH),
-        left: cellX + pad,
-        top: cellY + pad + imgH,
-      },
-    );
-  }
+      return [
+        {
+          input: thumb,
+          left: cellX + pad,
+          top: cellY + pad,
+        },
+        {
+          input: buildLabelSvg(crop.label, imgW, labelH),
+          left: cellX + pad,
+          top: cellY + pad + imgH,
+        },
+      ];
+    }),
+  );
+  const composites = compositePairs.flat();
 
   const sheetBytes = await sharp({
     create: {
@@ -151,6 +153,155 @@ async function buildContactSheet(
     sha256: sha256(sheetBytes),
     width: totalW,
     height: totalH,
+  };
+}
+
+interface CachedCropSource {
+  bytes: Buffer;
+  sha256: string;
+  width: number;
+  height: number;
+}
+
+function validateCropSpecs(crops: readonly PdfCropBoxSpec[]): void {
+  const seenIds = new Set<string>();
+  for (const crop of crops) {
+    if (seenIds.has(crop.id)) {
+      fail("PDF_CROP_PLAN_INVALID", `Duplicate crop id: ${crop.id}`);
+    }
+    seenIds.add(crop.id);
+    if (crop.normalizedBox.width <= 0 || crop.normalizedBox.height <= 0) {
+      fail(
+        "PDF_CROP_PLAN_INVALID",
+        `Crop "${crop.id}" must have positive width and height`,
+      );
+    }
+  }
+}
+
+async function loadCropRenderManifest(
+  resolvedPlan: string,
+  manifestPath: string | undefined,
+): Promise<Map<number, PdfRenderManifest["pages"][number]>> {
+  if (!manifestPath) return new Map();
+  const resolvedManifest = path.isAbsolute(manifestPath)
+    ? manifestPath
+    : path.resolve(path.dirname(resolvedPlan), manifestPath);
+  if (!(await exists(resolvedManifest))) {
+    fail(
+      "PDF_RENDER_MANIFEST_MISSING",
+      `Render manifest not found: ${resolvedManifest}`,
+    );
+  }
+  const manifest = pdfRenderManifestSchema.parse(
+    await readJson<unknown>(resolvedManifest),
+  );
+  return new Map(manifest.pages.map((p) => [p.page, p]));
+}
+
+async function loadCachedCropSource(
+  sourcePath: string,
+  sourceCache: Map<string, CachedCropSource>,
+): Promise<CachedCropSource> {
+  const existing = sourceCache.get(sourcePath);
+  if (existing) return existing;
+  const bytes = await readSourceFile(sourcePath);
+  const meta = await sharp(bytes).metadata();
+  if (!meta.width || !meta.height) {
+    fail("IMAGE_INVALID", `Cannot read dimensions for ${sourcePath}`);
+  }
+  const cached: CachedCropSource = {
+    bytes,
+    sha256: sha256(bytes),
+    width: meta.width,
+    height: meta.height,
+  };
+  sourceCache.set(sourcePath, cached);
+  return cached;
+}
+
+function computePixelCropRect(
+  box: PdfNormalizedBox,
+  sourceWidth: number,
+  sourceHeight: number,
+): { left: number; top: number; width: number; height: number } {
+  const left = Math.min(
+    sourceWidth - 1,
+    Math.max(0, Math.round(box.x * sourceWidth)),
+  );
+  const top = Math.min(
+    sourceHeight - 1,
+    Math.max(0, Math.round(box.y * sourceHeight)),
+  );
+  const width = Math.min(
+    sourceWidth - left,
+    Math.max(1, Math.round(box.width * sourceWidth)),
+  );
+  const height = Math.min(
+    sourceHeight - top,
+    Math.max(1, Math.round(box.height * sourceHeight)),
+  );
+  return { left, top, width, height };
+}
+
+async function cropSingleFigure(
+  crop: PdfCropBoxSpec,
+  ctx: {
+    resolvedPlan: string;
+    resolvedOut: string;
+    manifestByPage: ReadonlyMap<number, PdfRenderManifest["pages"][number]>;
+    sourceCache: Map<string, CachedCropSource>;
+    signal?: AbortSignal;
+  },
+): Promise<{
+  figure: PdfCroppedFigureRecord;
+  sheetInput: { label: string; bytes: Buffer };
+}> {
+  checkAbort(ctx.signal);
+  const rawRenderPath =
+    crop.renderPath ?? ctx.manifestByPage.get(crop.page)?.path;
+  if (!rawRenderPath) {
+    fail(
+      "PDF_CROP_SOURCE_MISSING",
+      `Crop "${crop.id}" (page ${crop.page}) has no renderPath and page is absent from render manifest`,
+    );
+  }
+  const sourcePath = path.isAbsolute(rawRenderPath)
+    ? rawRenderPath
+    : path.resolve(path.dirname(ctx.resolvedPlan), rawRenderPath);
+
+  const cached = await loadCachedCropSource(sourcePath, ctx.sourceCache);
+  const rect = computePixelCropRect(
+    crop.normalizedBox,
+    cached.width,
+    cached.height,
+  );
+  const outBytes = await sharp(cached.bytes)
+    .extract(rect)
+    .png({ compressionLevel: 9 })
+    .toBuffer();
+  const outPath = path.join(ctx.resolvedOut, `${crop.id}.png`);
+  await fs.writeFile(outPath, outBytes, { flag: "wx" });
+
+  const label = crop.label ?? `${crop.id} (p.${crop.page})`;
+  return {
+    figure: {
+      id: crop.id,
+      page: crop.page,
+      label,
+      sourcePath,
+      outputPath: outPath,
+      width: rect.width,
+      height: rect.height,
+      normalizedBox: crop.normalizedBox,
+      provenance: {
+        sourceSha256: cached.sha256,
+        outputSha256: sha256(outBytes),
+        mode: "cropped",
+        generativeRedraw: false,
+      },
+    },
+    sheetInput: { label, bytes: outBytes },
   };
 }
 
@@ -181,121 +332,30 @@ export async function cropPdfFigures(
     `Refusing to overwrite existing figure crop directory: ${path.resolve(outputDir)}`,
   );
 
-  const seenIds = new Set<string>();
-  for (const crop of plan.crops) {
-    if (seenIds.has(crop.id)) {
-      fail("PDF_CROP_PLAN_INVALID", `Duplicate crop id: ${crop.id}`);
-    }
-    seenIds.add(crop.id);
-    if (crop.normalizedBox.width <= 0 || crop.normalizedBox.height <= 0) {
-      fail(
-        "PDF_CROP_PLAN_INVALID",
-        `Crop "${crop.id}" must have positive width and height`,
-      );
-    }
-  }
-
-  const manifestPath = options.renderManifest ?? plan.renderManifestPath;
-  let manifest: PdfRenderManifest | undefined;
-  if (manifestPath) {
-    const resolvedManifest = path.isAbsolute(manifestPath)
-      ? manifestPath
-      : path.resolve(path.dirname(resolvedPlan), manifestPath);
-    if (!(await exists(resolvedManifest))) {
-      fail(
-        "PDF_RENDER_MANIFEST_MISSING",
-        `Render manifest not found: ${resolvedManifest}`,
-      );
-    }
-    manifest = pdfRenderManifestSchema.parse(
-      await readJson<unknown>(resolvedManifest),
-    );
-  }
-  const manifestByPage = new Map(
-    (manifest?.pages ?? []).map((p) => [p.page, p]),
+  validateCropSpecs(plan.crops);
+  const manifestByPage = await loadCropRenderManifest(
+    resolvedPlan,
+    options.renderManifest ?? plan.renderManifestPath,
   );
 
   await fs.mkdir(resolvedOut, { recursive: true });
-  const sourceCache = new Map<
-    string,
-    { bytes: Buffer; sha256: string; width: number; height: number }
-  >();
+  const sourceCache = new Map<string, CachedCropSource>();
   const figures: PdfCroppedFigureRecord[] = [];
   const sheetInputs: { label: string; bytes: Buffer }[] = [];
+  const cropCtx = {
+    resolvedPlan,
+    resolvedOut,
+    manifestByPage,
+    sourceCache,
+    signal: options.signal,
+  };
 
-  for (const crop of plan.crops) {
-    checkAbort(options.signal);
-    const rawRenderPath =
-      crop.renderPath ?? manifestByPage.get(crop.page)?.path;
-    if (!rawRenderPath) {
-      fail(
-        "PDF_CROP_SOURCE_MISSING",
-        `Crop "${crop.id}" (page ${crop.page}) has no renderPath and page is absent from render manifest`,
-      );
-    }
-    const sourcePath = path.isAbsolute(rawRenderPath)
-      ? rawRenderPath
-      : path.resolve(path.dirname(resolvedPlan), rawRenderPath);
-
-    let cached = sourceCache.get(sourcePath);
-    if (!cached) {
-      const bytes = await readSourceFile(sourcePath);
-      const meta = await sharp(bytes).metadata();
-      if (!meta.width || !meta.height) {
-        fail("IMAGE_INVALID", `Cannot read dimensions for ${sourcePath}`);
-      }
-      cached = {
-        bytes,
-        sha256: sha256(bytes),
-        width: meta.width,
-        height: meta.height,
-      };
-      sourceCache.set(sourcePath, cached);
-    }
-
-    const left = Math.min(
-      cached.width - 1,
-      Math.max(0, Math.round(crop.normalizedBox.x * cached.width)),
-    );
-    const top = Math.min(
-      cached.height - 1,
-      Math.max(0, Math.round(crop.normalizedBox.y * cached.height)),
-    );
-    const width = Math.min(
-      cached.width - left,
-      Math.max(1, Math.round(crop.normalizedBox.width * cached.width)),
-    );
-    const height = Math.min(
-      cached.height - top,
-      Math.max(1, Math.round(crop.normalizedBox.height * cached.height)),
-    );
-
-    const outBytes = await sharp(cached.bytes)
-      .extract({ left, top, width, height })
-      .png({ compressionLevel: 9 })
-      .toBuffer();
-    const outPath = path.join(resolvedOut, `${crop.id}.png`);
-    await fs.writeFile(outPath, outBytes, { flag: "wx" });
-
-    const label = crop.label ?? `${crop.id} (p.${crop.page})`;
-    figures.push({
-      id: crop.id,
-      page: crop.page,
-      label,
-      sourcePath,
-      outputPath: outPath,
-      width,
-      height,
-      normalizedBox: crop.normalizedBox,
-      provenance: {
-        sourceSha256: cached.sha256,
-        outputSha256: sha256(outBytes),
-        mode: "cropped",
-        generativeRedraw: false,
-      },
-    });
-    sheetInputs.push({ label, bytes: outBytes });
-  }
+  await plan.crops.reduce<Promise<void>>(async (prev, crop) => {
+    await prev;
+    const { figure, sheetInput } = await cropSingleFigure(crop, cropCtx);
+    figures.push(figure);
+    sheetInputs.push(sheetInput);
+  }, Promise.resolve());
 
   const contactSheetPath = path.join(resolvedOut, "contact-sheet.png");
   const contactSheet = await buildContactSheet(sheetInputs, contactSheetPath);

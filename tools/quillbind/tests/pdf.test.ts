@@ -739,7 +739,7 @@ describe("Visual tiling, horizontal projection, token-budget sharding, per-page 
     expect(noneTileRes.tiles).toEqual([]);
 
     const proj = await detectLineGeometryFromImage(pagePng, 595, 842);
-    expect(proj.geometry.length).toBe(6);
+    expect(proj.geometry).toHaveLength(6);
     expect(proj.geometry[0].source).toBe("horizontal-projection");
     expect(proj.estimatedChars).toBeGreaterThan(10);
 
@@ -1412,7 +1412,7 @@ describe("PDF-to-EPUB 3.3 builder, non-destructive image restoration and P0-3/P0
     expect(report.output.width).toBeGreaterThanOrEqual(320);
 
     // Every emitted operation prefix matches PDF_RULES.imageOperations
-    expect(report.operations.length).toBe(5);
+    expect(report.operations).toHaveLength(5);
     for (const op of report.operations) {
       const key = op.split(":")[0];
       expect(PDF_RULES.imageOperations[key]?.allowed).toBe(true);

@@ -20,6 +20,7 @@ import {
   type TranslationPlan,
   type TranslationShardEntry,
   type TranslationShardFile,
+  type TranslationShardPlan,
   type TranslationUnit,
 } from "../bilingual-model.js";
 import { reconcileMarkers } from "../bilingual-markers.js";
@@ -93,6 +94,71 @@ export function activePlanUnits(plan: TranslationPlan): {
   return { activeUnits, skippedUserChars };
 }
 
+async function writeTranslationShardFile(options: {
+  shardPlan: TranslationShardPlan;
+  unitById: ReadonlyMap<string, TranslationUnit>;
+  resolvedOut: string;
+  format: "md" | "json";
+  plan: TranslationPlan;
+  planSha256: string;
+  glossarySha256?: string;
+}): Promise<{
+  id: string;
+  file: string;
+  unitCount: number;
+  estimatedTokens: number;
+}> {
+  const {
+    shardPlan,
+    unitById,
+    resolvedOut,
+    format,
+    plan,
+    planSha256,
+    glossarySha256,
+  } = options;
+  const units = shardPlan.unitIds
+    .map((id) => unitById.get(id))
+    .filter((u): u is TranslationUnit => Boolean(u));
+  const filePath = path.join(resolvedOut, `${shardPlan.id}.${format}`);
+  if (format === "md") {
+    const md = renderTranslationShardMarkdown({
+      shardId: shardPlan.id,
+      plan,
+      planSha256,
+      units,
+      glossarySha256,
+    });
+    await fs.writeFile(filePath, md, { flag: "wx" });
+  } else {
+    const payload: TranslationShardFile = {
+      schemaVersion: BILINGUAL_SCHEMA_VERSION,
+      kind: "quillbind-translation-shard",
+      shardId: shardPlan.id,
+      sourceSha256: plan.source.sha256,
+      planSha256,
+      sourceLanguage: plan.source.sourceLanguage,
+      targetLanguage: plan.targetLanguage,
+      mode: plan.mode,
+      ...(glossarySha256 ? { glossarySha256 } : {}),
+      translatedBy: "",
+      entries: units.map((u) => ({
+        unitId: u.id,
+        sourceText: u.sourceText,
+        translation: "",
+      })),
+      unresolved: [],
+    };
+    await json(filePath, payload);
+  }
+  return {
+    id: shardPlan.id,
+    file: filePath,
+    unitCount: units.length,
+    estimatedTokens: shardPlan.estimatedTokens,
+  };
+}
+
 export async function initTranslationShards(
   planFile: string,
   outputDir: string,
@@ -152,55 +218,19 @@ export async function initTranslationShards(
   );
   await fs.mkdir(resolvedOut, { recursive: true });
 
-  const outputs: {
-    id: string;
-    file: string;
-    unitCount: number;
-    estimatedTokens: number;
-  }[] = [];
-
-  for (const shardPlan of shardPlans) {
-    const units = shardPlan.unitIds
-      .map((id) => unitById.get(id))
-      .filter((u): u is TranslationUnit => Boolean(u));
-    const filePath = path.join(resolvedOut, `${shardPlan.id}.${format}`);
-    if (format === "md") {
-      const md = renderTranslationShardMarkdown({
-        shardId: shardPlan.id,
+  const outputs = await Promise.all(
+    shardPlans.map((shardPlan) =>
+      writeTranslationShardFile({
+        shardPlan,
+        unitById,
+        resolvedOut,
+        format,
         plan,
         planSha256,
-        units,
         glossarySha256,
-      });
-      await fs.writeFile(filePath, md, { flag: "wx" });
-    } else {
-      const payload: TranslationShardFile = {
-        schemaVersion: BILINGUAL_SCHEMA_VERSION,
-        kind: "quillbind-translation-shard",
-        shardId: shardPlan.id,
-        sourceSha256: plan.source.sha256,
-        planSha256,
-        sourceLanguage: plan.source.sourceLanguage,
-        targetLanguage: plan.targetLanguage,
-        mode: plan.mode,
-        ...(glossarySha256 ? { glossarySha256 } : {}),
-        translatedBy: "",
-        entries: units.map((u) => ({
-          unitId: u.id,
-          sourceText: u.sourceText,
-          translation: "",
-        })),
-        unresolved: [],
-      };
-      await json(filePath, payload);
-    }
-    outputs.push({
-      id: shardPlan.id,
-      file: filePath,
-      unitCount: units.length,
-      estimatedTokens: shardPlan.estimatedTokens,
-    });
-  }
+      }),
+    ),
+  );
 
   const indexPath = path.join(resolvedOut, "shards-index.json");
   await json(indexPath, {
@@ -272,6 +302,193 @@ async function loadShardFile(file: string): Promise<{
   return { shard: parsed.data, diagnostics: [] };
 }
 
+async function loadValidationPlanContext(planFile: string): Promise<{
+  plan: TranslationPlan;
+  expectedPlanSha: string;
+  activeUnitById: Map<string, TranslationUnit>;
+}> {
+  const planBytes = await readSourceFile(path.resolve(planFile));
+  const expectedPlanSha = sha256(planBytes);
+  const parsed = translationPlanSchema.safeParse(
+    JSON.parse(planBytes.toString("utf8")),
+  );
+  if (!parsed.success) {
+    fail("TRANSLATION_PLAN_INVALID", parsed.error.message);
+  }
+  const plan = parsed.data;
+  const { activeUnits } = activePlanUnits(plan);
+  return {
+    plan,
+    expectedPlanSha,
+    activeUnitById: new Map(activeUnits.map((u) => [u.id, u])),
+  };
+}
+
+function validateShardHeader(options: {
+  file: string;
+  shard: TranslationShardFile;
+  seenShardIds: Set<string>;
+  allowUntranslated: boolean;
+  plan?: TranslationPlan;
+  expectedPlanSha?: string;
+  diagnostics: TranslationDiagnostic[];
+}): void {
+  const {
+    file,
+    shard,
+    seenShardIds,
+    allowUntranslated,
+    plan,
+    expectedPlanSha,
+    diagnostics,
+  } = options;
+  if (seenShardIds.has(shard.shardId)) {
+    diagnostics.push({
+      code: "TRANSLATION_SHARD_DUPLICATE",
+      severity: "error",
+      file,
+      shardId: shard.shardId,
+      message: `Duplicate shardId "${shard.shardId}"`,
+    });
+  } else {
+    seenShardIds.add(shard.shardId);
+  }
+
+  if (!allowUntranslated && !shard.translatedBy.trim()) {
+    diagnostics.push({
+      code: "TRANSLATION_WORKER_MISSING",
+      severity: "error",
+      file,
+      shardId: shard.shardId,
+      message: `Shard "${shard.shardId}" must record a non-empty translatedBy worker identity`,
+    });
+  }
+
+  if (!plan || !expectedPlanSha) return;
+  if (shard.sourceSha256 !== plan.source.sha256) {
+    diagnostics.push({
+      code: "TRANSLATION_SOURCE_MISMATCH",
+      severity: "error",
+      file,
+      shardId: shard.shardId,
+      message: "Shard sourceSha256 does not match plan source",
+    });
+  }
+  if (shard.planSha256 !== expectedPlanSha) {
+    diagnostics.push({
+      code: "TRANSLATION_PLAN_MISMATCH",
+      severity: "error",
+      file,
+      shardId: shard.shardId,
+      message: "Shard planSha256 does not match current plan file",
+    });
+  }
+}
+
+function validateEntryAgainstPlan(options: {
+  file: string;
+  shardId: string;
+  entry: TranslationShardEntry;
+  activeUnitById: ReadonlyMap<string, TranslationUnit>;
+  diagnostics: TranslationDiagnostic[];
+}): void {
+  const { file, shardId, entry, activeUnitById, diagnostics } = options;
+  const planUnit = activeUnitById.get(entry.unitId);
+  if (!planUnit) {
+    diagnostics.push({
+      code: "TRANSLATION_UNIT_UNKNOWN",
+      severity: "error",
+      file,
+      shardId,
+      unitId: entry.unitId,
+      message: `Unit "${entry.unitId}" is not an active translatable unit in the plan`,
+    });
+    return;
+  }
+  if (!entry.translation.trim()) return;
+  const rec = reconcileMarkers(
+    planUnit.sourceText,
+    entry.translation,
+    planUnit.markers.map((m) => m.token),
+  );
+  if (rec.missing.length > 0) {
+    diagnostics.push({
+      code: "TRANSLATION_MARKER_MISSING",
+      severity: "warning",
+      file,
+      shardId,
+      unitId: entry.unitId,
+      message: `Unit "${entry.unitId}" omitted inline marker(s): ${rec.missing.join(", ")}`,
+    });
+  }
+  if (rec.invented.length > 0) {
+    diagnostics.push({
+      code: "TRANSLATION_MARKER_INVENTED",
+      severity: "warning",
+      file,
+      shardId,
+      unitId: entry.unitId,
+      message: `Unit "${entry.unitId}" contains invented inline marker(s): ${rec.invented.join(", ")}`,
+    });
+  }
+}
+
+function validateShardEntries(options: {
+  file: string;
+  shard: TranslationShardFile;
+  seenUnitIds: Set<string>;
+  allowUntranslated: boolean;
+  activeUnitById?: ReadonlyMap<string, TranslationUnit>;
+  diagnostics: TranslationDiagnostic[];
+}): number {
+  const {
+    file,
+    shard,
+    seenUnitIds,
+    allowUntranslated,
+    activeUnitById,
+    diagnostics,
+  } = options;
+  let count = 0;
+  for (const entry of shard.entries) {
+    count += 1;
+    if (seenUnitIds.has(entry.unitId)) {
+      diagnostics.push({
+        code: "TRANSLATION_UNIT_DUPLICATE",
+        severity: "error",
+        file,
+        shardId: shard.shardId,
+        unitId: entry.unitId,
+        message: `Unit "${entry.unitId}" appears in multiple shards`,
+      });
+    } else {
+      seenUnitIds.add(entry.unitId);
+    }
+
+    if (!allowUntranslated && !entry.translation.trim()) {
+      diagnostics.push({
+        code: "TRANSLATION_UNIT_EMPTY",
+        severity: "error",
+        file,
+        shardId: shard.shardId,
+        unitId: entry.unitId,
+        message: `Unit "${entry.unitId}" has an empty translation`,
+      });
+    }
+
+    if (activeUnitById) {
+      validateEntryAgainstPlan({
+        file,
+        shardId: shard.shardId,
+        entry,
+        activeUnitById,
+        diagnostics,
+      });
+    }
+  }
+  return count;
+}
+
 export async function validateTranslationShard(
   shardInput: string,
   options: { plan?: string; allowUntranslated?: boolean } = {},
@@ -285,145 +502,42 @@ export async function validateTranslationShard(
 }> {
   const files = await resolveShardFiles(shardInput);
   const diagnostics: TranslationDiagnostic[] = [];
-  let plan: TranslationPlan | undefined;
-  let expectedPlanSha: string | undefined;
-  let activeUnitById: Map<string, TranslationUnit> | undefined;
+  const planCtx = options.plan
+    ? await loadValidationPlanContext(options.plan)
+    : undefined;
+  const allowUntranslated = Boolean(options.allowUntranslated);
 
-  if (options.plan) {
-    const planBytes = await readSourceFile(path.resolve(options.plan));
-    expectedPlanSha = sha256(planBytes);
-    const parsed = translationPlanSchema.safeParse(
-      JSON.parse(planBytes.toString("utf8")),
-    );
-    if (!parsed.success) {
-      fail("TRANSLATION_PLAN_INVALID", parsed.error.message);
-    }
-    plan = parsed.data;
-    const { activeUnits } = activePlanUnits(plan);
-    activeUnitById = new Map(activeUnits.map((u) => [u.id, u]));
-  }
+  const loadedFiles = await Promise.all(
+    files.map(async (file) => ({ file, loaded: await loadShardFile(file) })),
+  );
 
   const seenShardIds = new Set<string>();
   const seenUnitIds = new Set<string>();
   let shardCount = 0;
   let unitCount = 0;
 
-  for (const file of files) {
-    const loaded = await loadShardFile(file);
+  for (const { file, loaded } of loadedFiles) {
     diagnostics.push(...loaded.diagnostics);
     const shard = loaded.shard;
     if (!shard) continue;
     shardCount += 1;
-
-    if (seenShardIds.has(shard.shardId)) {
-      diagnostics.push({
-        code: "TRANSLATION_SHARD_DUPLICATE",
-        severity: "error",
-        file,
-        shardId: shard.shardId,
-        message: `Duplicate shardId "${shard.shardId}"`,
-      });
-    } else {
-      seenShardIds.add(shard.shardId);
-    }
-
-    if (!options.allowUntranslated && !shard.translatedBy.trim()) {
-      diagnostics.push({
-        code: "TRANSLATION_WORKER_MISSING",
-        severity: "error",
-        file,
-        shardId: shard.shardId,
-        message: `Shard "${shard.shardId}" must record a non-empty translatedBy worker identity`,
-      });
-    }
-
-    if (plan && expectedPlanSha) {
-      if (shard.sourceSha256 !== plan.source.sha256) {
-        diagnostics.push({
-          code: "TRANSLATION_SOURCE_MISMATCH",
-          severity: "error",
-          file,
-          shardId: shard.shardId,
-          message: "Shard sourceSha256 does not match plan source",
-        });
-      }
-      if (shard.planSha256 !== expectedPlanSha) {
-        diagnostics.push({
-          code: "TRANSLATION_PLAN_MISMATCH",
-          severity: "error",
-          file,
-          shardId: shard.shardId,
-          message: "Shard planSha256 does not match current plan file",
-        });
-      }
-    }
-
-    for (const entry of shard.entries) {
-      unitCount += 1;
-      if (seenUnitIds.has(entry.unitId)) {
-        diagnostics.push({
-          code: "TRANSLATION_UNIT_DUPLICATE",
-          severity: "error",
-          file,
-          shardId: shard.shardId,
-          unitId: entry.unitId,
-          message: `Unit "${entry.unitId}" appears in multiple shards`,
-        });
-      } else {
-        seenUnitIds.add(entry.unitId);
-      }
-
-      if (!options.allowUntranslated && !entry.translation.trim()) {
-        diagnostics.push({
-          code: "TRANSLATION_UNIT_EMPTY",
-          severity: "error",
-          file,
-          shardId: shard.shardId,
-          unitId: entry.unitId,
-          message: `Unit "${entry.unitId}" has an empty translation`,
-        });
-      }
-
-      if (activeUnitById) {
-        const planUnit = activeUnitById.get(entry.unitId);
-        if (!planUnit) {
-          diagnostics.push({
-            code: "TRANSLATION_UNIT_UNKNOWN",
-            severity: "error",
-            file,
-            shardId: shard.shardId,
-            unitId: entry.unitId,
-            message: `Unit "${entry.unitId}" is not an active translatable unit in the plan`,
-          });
-        } else if (entry.translation.trim()) {
-          const rec = reconcileMarkers(
-            planUnit.sourceText,
-            entry.translation,
-            planUnit.markers.map((m) => m.token),
-          );
-          if (rec.missing.length > 0) {
-            diagnostics.push({
-              code: "TRANSLATION_MARKER_MISSING",
-              severity: "warning",
-              file,
-              shardId: shard.shardId,
-              unitId: entry.unitId,
-              message: `Unit "${entry.unitId}" omitted inline marker(s): ${rec.missing.join(", ")}`,
-            });
-          }
-          if (rec.invented.length > 0) {
-            diagnostics.push({
-              code: "TRANSLATION_MARKER_INVENTED",
-              severity: "warning",
-              file,
-              shardId: shard.shardId,
-              unitId: entry.unitId,
-              message: `Unit "${entry.unitId}" contains invented inline marker(s): ${rec.invented.join(", ")}`,
-            });
-          }
-        }
-      }
-    }
+    validateShardHeader({
+      file,
+      shard,
+      seenShardIds,
+      allowUntranslated,
+      plan: planCtx?.plan,
+      expectedPlanSha: planCtx?.expectedPlanSha,
+      diagnostics,
+    });
+    unitCount += validateShardEntries({
+      file,
+      shard,
+      seenUnitIds,
+      allowUntranslated,
+      activeUnitById: planCtx?.activeUnitById,
+      diagnostics,
+    });
   }
 
   const hasErrors = diagnostics.some((d) => d.severity === "error");
@@ -435,6 +549,20 @@ export async function validateTranslationShard(
     unitCount,
     diagnostics,
   };
+}
+
+function mergeGlossarySha(
+  current: string | undefined,
+  shard: TranslationShardFile,
+): string | undefined {
+  if (!shard.glossarySha256) return current;
+  if (current && current !== shard.glossarySha256) {
+    fail(
+      "TRANSLATION_GLOSSARY_MISMATCH",
+      `Shard "${shard.shardId}" references a different glossarySha256`,
+    );
+  }
+  return shard.glossarySha256;
 }
 
 export async function mergeTranslationShards(
@@ -486,19 +614,13 @@ export async function mergeTranslationShards(
   const translations: Record<string, string> = {};
   let glossarySha256: string | undefined;
 
-  for (const file of files) {
-    const loaded = await loadShardFile(file);
+  const loadedFiles = await Promise.all(
+    files.map((file) => loadShardFile(file)),
+  );
+  for (const loaded of loadedFiles) {
     if (!loaded.shard) continue;
     const shard = loaded.shard;
-    if (shard.glossarySha256) {
-      if (glossarySha256 && glossarySha256 !== shard.glossarySha256) {
-        fail(
-          "TRANSLATION_GLOSSARY_MISMATCH",
-          `Shard "${shard.shardId}" references a different glossarySha256`,
-        );
-      }
-      glossarySha256 = shard.glossarySha256;
-    }
+    glossarySha256 = mergeGlossarySha(glossarySha256, shard);
     const unitIds: string[] = [];
     for (const entry of shard.entries) {
       translations[entry.unitId] = entry.translation;

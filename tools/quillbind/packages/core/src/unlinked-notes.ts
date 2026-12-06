@@ -13,8 +13,45 @@ const NOTE_HEADING_RE =
 
 const CIRCLED_NUMBERS = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳";
 
-const UNIT_BEFORE_EXPONENT_RE =
-  /(?:^|[\s\d(\u4E00-\u9FFF])(?:mm|cm|dm|km|nm|μm|um|m|ft|in|yd|mi|kg|mg|g|s|h|Hz|Pa|mol|K|°C)\s*$/u;
+const EXPONENT_UNITS = new Set([
+  "mm",
+  "cm",
+  "dm",
+  "km",
+  "nm",
+  "μm",
+  "um",
+  "m",
+  "ft",
+  "in",
+  "yd",
+  "mi",
+  "kg",
+  "mg",
+  "g",
+  "s",
+  "h",
+  "Hz",
+  "Pa",
+  "mol",
+  "K",
+  "°C",
+]);
+
+const TRAILING_UNIT_RE = /(?:^|[\s\d(\u4E00-\u9FFF])([A-Za-zμ°]{1,3})$/u;
+
+const EXCLUDED_EPUB_TYPES = new Set([
+  "footnotes",
+  "footnote",
+  "endnotes",
+  "endnote",
+  "rearnotes",
+]);
+
+function hasUnitBeforeExponent(prevText: string): boolean {
+  const match = TRAILING_UNIT_RE.exec(prevText.trimEnd());
+  return match !== null && EXPONENT_UNITS.has(match[1]!);
+}
 
 const SCIENTIFIC_BASE_RE = /(?:(?:^|[\s×x·*(])10|[×x·^])\s*$/iu;
 
@@ -97,10 +134,7 @@ export function isFalsePositiveSupContext(
   if (SCIENTIFIC_BASE_RE.test(prevText)) return true;
 
   // Units like m^2, km^2, cm^3
-  if (
-    (trimmed === "2" || trimmed === "3") &&
-    UNIT_BEFORE_EXPONENT_RE.test(prevText)
-  ) {
+  if ((trimmed === "2" || trimmed === "3") && hasUnitBeforeExponent(prevText)) {
     return true;
   }
 
@@ -134,7 +168,7 @@ export function normalizeChapterMatchTitle(title: string): string {
   // Extract canonical "chapter N", "prologue", "epilogue", "introduction" prefixes when present.
   const chMatch = /^(chapter\s+\d+)\b/iu.exec(clean);
   if (chMatch) return chMatch[1]!.replace(/\s+/gu, " ");
-  const zhChMatch = /^(第\s*[0-9一二三四五六七八九十百]+\s*[章回节节])/u.exec(
+  const zhChMatch = /^(第\s*[0-9一二三四五六七八九十百]+\s*[章回节])/u.exec(
     clean,
   );
   if (zhChMatch) return zhChMatch[1]!.replace(/\s+/gu, "");
@@ -164,12 +198,14 @@ export function normalizeChapterMatchTitle(title: string): string {
       return label;
     }
   }
-  return clean.replace(/\s*[:：—–(（].*$/u, "").trim() || clean;
+  const sepIdx = clean.search(/[:：—–(（]/u);
+  const prefix = sepIdx >= 0 ? clean.slice(0, sepIdx).trim() : clean;
+  return prefix || clean;
 }
 
 function hasExcludedAncestor(el: Element): boolean {
   let cur: Node | null = el.parentNode;
-  while (cur && cur.nodeType === 1) {
+  while (cur?.nodeType === 1) {
     const parent = cur as Element;
     const tag = parent.localName ?? parent.nodeName;
     if (
@@ -182,15 +218,10 @@ function hasExcludedAncestor(el: Element): boolean {
       return true;
     }
     const classes = attr(parent, "class").split(/\s+/u);
-    const epubTypes = attr(parent, "epub:type").split(/\s+/u);
-    if (
-      classes.includes("footnotes") ||
-      epubTypes.includes("footnotes") ||
-      epubTypes.includes("footnote") ||
-      epubTypes.includes("endnotes") ||
-      epubTypes.includes("endnote") ||
-      epubTypes.includes("rearnotes")
-    ) {
+    const hasExcludedEpubType = attr(parent, "epub:type")
+      .split(/\s+/u)
+      .some((t) => EXCLUDED_EPUB_TYPES.has(t));
+    if (classes.includes("footnotes") || hasExcludedEpubType) {
       return true;
     }
     cur = parent.parentNode;
@@ -276,8 +307,8 @@ export function collectBareSupCalloutsInDoc(
       }
       return;
     }
-    for (let i = 0; i < el.childNodes.length; i++) {
-      walk(el.childNodes[i]!);
+    for (const child of Array.from(el.childNodes)) {
+      walk(child);
       if (stopped) return;
     }
   };
@@ -325,22 +356,31 @@ export function detectUnlinkedNoteCalloutsInEpub(
   return findings;
 }
 
+function runTextAt(runs: readonly PdfInlineRun[], index: number): string {
+  const run = index >= 0 && index < runs.length ? runs[index] : undefined;
+  return run?.kind === "text" ? run.text : "";
+}
+
+function extractSupLabel(
+  run: PdfInlineRun,
+  runs: readonly PdfInlineRun[],
+  index: number,
+): string | null {
+  if (run.kind !== "text" || !run.sup) return null;
+  const prevText = runTextAt(runs, index - 1);
+  const nextText = runTextAt(runs, index + 1);
+  if (isFalsePositiveSupContext(run.text, prevText, nextText)) return null;
+  return normalizeCalloutLabel(run.text)?.display ?? null;
+}
+
 function collectBareSupInRuns(
   runs: readonly PdfInlineRun[] | undefined,
 ): string[] {
   if (!runs) return [];
   const out: string[] = [];
-  for (let i = 0; i < runs.length; i++) {
-    const r = runs[i]!;
-    if (r.kind !== "text" || !r.sup) continue;
-    const prev = i > 0 ? runs[i - 1] : undefined;
-    const next = i + 1 < runs.length ? runs[i + 1] : undefined;
-    const prevText = prev?.kind === "text" ? prev.text : "";
-    const nextText = next?.kind === "text" ? next.text : "";
-    if (!isFalsePositiveSupContext(r.text, prevText, nextText)) {
-      const parsed = normalizeCalloutLabel(r.text);
-      if (parsed) out.push(parsed.display);
-    }
+  for (const [i, run] of runs.entries()) {
+    const label = extractSupLabel(run, runs, i);
+    if (label) out.push(label);
   }
   return out;
 }
@@ -366,22 +406,55 @@ function collectBareSupInBlock(block: PdfBlock): string[] {
   return [];
 }
 
+function scanPageForNoteHeading(page: PdfSpec["pages"][number]): {
+  hasNoteHeading: boolean;
+  isBookLevel: boolean;
+} {
+  let hasNoteHeading = false;
+  let isBookLevel = false;
+  for (const b of page.blocks) {
+    if (b.kind === "heading" && isNoteSectionHeading(b.text)) {
+      hasNoteHeading = true;
+      if (b.level === 1) isBookLevel = true;
+    }
+  }
+  return { hasNoteHeading, isBookLevel };
+}
+
+function findSpecNoteHeadings(pages: PdfSpec["pages"]): {
+  hasAnyNoteHeading: boolean;
+  firstBookNotesPage?: number;
+} {
+  let hasAnyNoteHeading = false;
+  let firstBookNotesPage: number | undefined;
+  for (const p of pages) {
+    const found = scanPageForNoteHeading(p);
+    if (found.hasNoteHeading) hasAnyNoteHeading = true;
+    if (found.isBookLevel && firstBookNotesPage === undefined) {
+      firstBookNotesPage = p.page;
+    }
+  }
+  return { hasAnyNoteHeading, firstBookNotesPage };
+}
+
+function collectPageBareSupsBeforeNoteHeading(
+  blocks: readonly PdfBlock[],
+): string[] {
+  const labels: string[] = [];
+  for (const b of blocks) {
+    if (b.kind === "heading" && isNoteSectionHeading(b.text)) break;
+    labels.push(...collectBareSupInBlock(b));
+  }
+  return labels;
+}
+
 /** Detect unlinked `:sup[N]` note callouts in a PdfSpec when a Notes/References/注释 heading exists. */
 export function detectUnlinkedNoteCalloutsInSpec(
   spec: PdfSpec,
 ): PdfDiagnostic[] {
-  let firstBookNotesPage: number | undefined;
-  let hasAnyNoteHeading = false;
-  for (const p of spec.pages) {
-    for (const b of p.blocks) {
-      if (b.kind === "heading" && isNoteSectionHeading(b.text)) {
-        hasAnyNoteHeading = true;
-        if (b.level === 1 && firstBookNotesPage === undefined) {
-          firstBookNotesPage = p.page;
-        }
-      }
-    }
-  }
+  const { hasAnyNoteHeading, firstBookNotesPage } = findSpecNoteHeadings(
+    spec.pages,
+  );
   if (!hasAnyNoteHeading) return [];
 
   const diagnostics: PdfDiagnostic[] = [];
@@ -389,11 +462,7 @@ export function detectUnlinkedNoteCalloutsInSpec(
     if (firstBookNotesPage !== undefined && p.page >= firstBookNotesPage) {
       continue;
     }
-    const labels: string[] = [];
-    for (const b of p.blocks) {
-      if (b.kind === "heading" && isNoteSectionHeading(b.text)) break;
-      labels.push(...collectBareSupInBlock(b));
-    }
+    const labels = collectPageBareSupsBeforeNoteHeading(p.blocks);
     if (labels.length > 0) {
       diagnostics.push({
         code: "UNLINKED_NOTE_CALLOUT",

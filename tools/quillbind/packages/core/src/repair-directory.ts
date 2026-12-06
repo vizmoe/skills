@@ -45,7 +45,14 @@ function aggregateRepairStatus(
 }
 
 function escapeMarkdownLabel(value: string): string {
-  return value.replace(/[\r\n]/g, " ").replace(/\|/g, "\\|");
+  return value.replaceAll(/[\r\n]/g, " ").replaceAll("|", String.raw`\|`);
+}
+
+function formatRepairStatusCell(row: DirectoryRepairEntry): string {
+  if (row.status === "repaired") {
+    return row.resumed ? "✅ Repaired (resumed)" : "✅ Repaired";
+  }
+  return `❌ Failed (\`${row.error?.code ?? "REPAIR_FAILED"}\`)`;
 }
 
 function formatDirectoryRepairRow(row: DirectoryRepairEntry): string {
@@ -53,12 +60,7 @@ function formatDirectoryRepairRow(row: DirectoryRepairEntry): string {
   const bookCell = row.artifact
     ? `[${escaped}](<${encodeURI(row.artifact.path)}>)`
     : `\`${escaped}\``;
-  const statusCell =
-    row.status === "repaired"
-      ? row.resumed
-        ? "✅ Repaired (resumed)"
-        : "✅ Repaired"
-      : `❌ Failed (\`${row.error?.code ?? "REPAIR_FAILED"}\`)`;
+  const statusCell = formatRepairStatusCell(row);
   const changesCell = row.changes !== undefined ? String(row.changes) : "—";
   const hashCell = row.artifact
     ? `\`${row.artifact.sha256.slice(0, 12)}\``
@@ -68,6 +70,28 @@ function formatDirectoryRepairRow(row: DirectoryRepairEntry): string {
       ? `[summary.md](<${encodeURI(row.reports.markdown)}>)`
       : escapeMarkdownLabel(row.error?.message ?? "See repair-summary.json");
   return `| ${bookCell} | ${statusCell} | ${changesCell} | ${hashCell} | ${reportCell} |`;
+}
+
+async function hashDirectoryInputs(
+  rawFiles: readonly { file: string; relative: string }[],
+  signal?: AbortSignal,
+): Promise<{ file: string; relative: string; hash: string }[]> {
+  const inputs: { file: string; relative: string; hash: string }[] = new Array(
+    rawFiles.length,
+  );
+  let hashNext = 0;
+  const hashWorker = async (): Promise<void> => {
+    if (hashNext >= rawFiles.length) return;
+    checkAbort(signal);
+    const idx = hashNext++;
+    const item = rawFiles[idx]!;
+    inputs[idx] = { ...item, hash: await sha256File(item.file) };
+    await hashWorker();
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(4, rawFiles.length) }, hashWorker),
+  );
+  return inputs;
 }
 
 /** Snapshot inputs once, upgrade/repair each EPUB to EPUB 3.4, and resume only hash-verified outputs. */
@@ -159,20 +183,7 @@ export async function repairDirectory(
     };
     await visit(source);
     if (!rawFiles.length) fail("INPUT_EMPTY", "No original EPUB files found");
-    const inputs: { file: string; relative: string; hash: string }[] =
-      new Array(rawFiles.length);
-    let hashNext = 0;
-    const hashWorker = async () => {
-      while (hashNext < rawFiles.length) {
-        checkAbort(options.signal);
-        const idx = hashNext++;
-        const item = rawFiles[idx]!;
-        inputs[idx] = { ...item, hash: await sha256File(item.file) };
-      }
-    };
-    await Promise.all(
-      Array.from({ length: Math.min(4, rawFiles.length) }, hashWorker),
-    );
+    const inputs = await hashDirectoryInputs(rawFiles, options.signal);
     const results: (DirectoryRepairEntry | undefined)[] = new Array(
       inputs.length,
     );

@@ -146,6 +146,56 @@ export async function collectMetadataZhconvert(
   return { ...content, digest: sha256(stable(content)) };
 }
 
+function indexVerifiedLockEntries(
+  entries: MetadataZhconvertLock["entries"],
+): Map<string, string> {
+  const bySource = new Map<string, string>();
+  for (const entry of entries) {
+    if (bySource.has(entry.sourceSha256)) {
+      fail(
+        "ZHCONVERT_LOCK_INVALID",
+        "Metadata zhconvert lock contains duplicate source hashes",
+      );
+    }
+    if (sha256(entry.text) !== entry.outputSha256) {
+      fail(
+        "ZHCONVERT_LOCK_INVALID",
+        "Metadata zhconvert lock entry output hash mismatch",
+      );
+    }
+    bySource.set(entry.sourceSha256, entry.text);
+  }
+  return bySource;
+}
+
+function verifyLockedFields(
+  content: Omit<MetadataZhconvertLock, "digest">,
+  bySource: ReadonlyMap<string, string>,
+): void {
+  const sourceKeys = Object.keys(content.sourceFields).sort((a, b) =>
+    a.localeCompare(b, "en"),
+  );
+  const outputKeys = Object.keys(content.fields).sort((a, b) =>
+    a.localeCompare(b, "en"),
+  );
+  if (stable(sourceKeys) !== stable(outputKeys)) {
+    fail(
+      "ZHCONVERT_LOCK_INVALID",
+      "Metadata zhconvert lock field keys do not match sourceFields",
+    );
+  }
+  for (const key of sourceKeys) {
+    const src = content.sourceFields[key];
+    const expected = han.test(src) ? bySource.get(sha256(src)) : src;
+    if (expected === undefined || content.fields[key] !== expected) {
+      fail(
+        "ZHCONVERT_LOCK_INVALID",
+        `Metadata zhconvert lock field "${key}" does not match locked response`,
+      );
+    }
+  }
+}
+
 /** Parse and cryptographically verify an offline metadata zhconvert lock file. */
 export function readMetadataZhconvertLock(
   source: string,
@@ -171,50 +221,14 @@ export function readMetadataZhconvertLock(
       "Metadata zhconvert lock digest mismatch; regenerate with --online",
     );
   }
-  const bySource = new Map<string, string>();
-  for (const entry of content.entries) {
-    if (bySource.has(entry.sourceSha256)) {
-      fail(
-        "ZHCONVERT_LOCK_INVALID",
-        "Metadata zhconvert lock contains duplicate source hashes",
-      );
-    }
-    if (sha256(entry.text) !== entry.outputSha256) {
-      fail(
-        "ZHCONVERT_LOCK_INVALID",
-        "Metadata zhconvert lock entry output hash mismatch",
-      );
-    }
-    bySource.set(entry.sourceSha256, entry.text);
-  }
+  const bySource = indexVerifiedLockEntries(content.entries);
   if (content.entries.length > 0 && content.revision === null) {
     fail(
       "ZHCONVERT_LOCK_INVALID",
       "Metadata zhconvert lock is missing dictionary revision",
     );
   }
-  const sourceKeys = Object.keys(content.sourceFields).sort((a, b) =>
-    a.localeCompare(b, "en"),
-  );
-  const outputKeys = Object.keys(content.fields).sort((a, b) =>
-    a.localeCompare(b, "en"),
-  );
-  if (stable(sourceKeys) !== stable(outputKeys)) {
-    fail(
-      "ZHCONVERT_LOCK_INVALID",
-      "Metadata zhconvert lock field keys do not match sourceFields",
-    );
-  }
-  for (const key of sourceKeys) {
-    const src = content.sourceFields[key];
-    const expected = han.test(src) ? bySource.get(sha256(src)) : src;
-    if (expected === undefined || content.fields[key] !== expected) {
-      fail(
-        "ZHCONVERT_LOCK_INVALID",
-        `Metadata zhconvert lock field "${key}" does not match locked response`,
-      );
-    }
-  }
+  verifyLockedFields(content, bySource);
   return parsed.data;
 }
 

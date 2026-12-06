@@ -79,6 +79,68 @@ function detectShardNumericSlotShift(
   return { witnesses, examples };
 }
 
+interface TranslationQaSignals {
+  missingUnits: number;
+  echoSuspects: number;
+  markerIssues: number;
+  numericShiftShards: number;
+  scriptMismatches: number;
+  glossaryDrifts: number;
+}
+
+function verifyShardRecord(
+  shard: TranslationMergedFile["shards"][number],
+  rec: TranslationVerificationFile["shards"][number] | undefined,
+  verifierId: string,
+  diagnostics: TranslationDiagnostic[],
+): void {
+  if (!rec) {
+    diagnostics.push({
+      code: "TRANSLATION_VERIFICATION_REQUIRED",
+      severity: "error",
+      shardId: shard.shardId,
+      message: `Missing verification entry for shard "${shard.shardId}"`,
+    });
+    return;
+  }
+  if (
+    !isDistinctActor(shard.translatedBy, rec.verifiedBy) ||
+    !isDistinctActor(rec.translatedBy, rec.verifiedBy) ||
+    !isDistinctActor(shard.translatedBy, verifierId)
+  ) {
+    diagnostics.push({
+      code: "TRANSLATION_SELF_APPROVAL_FORBIDDEN",
+      severity: "error",
+      shardId: shard.shardId,
+      message: `Shard "${shard.shardId}" cannot be verified by its translator "${shard.translatedBy}"`,
+    });
+  }
+  if (rec.contentSha256 !== shard.contentSha256) {
+    diagnostics.push({
+      code: "TRANSLATION_VERIFICATION_STALE",
+      severity: "error",
+      shardId: shard.shardId,
+      message: `Shard "${shard.shardId}" contentSha256 changed after verification`,
+    });
+  }
+  if (rec.status !== "verified") {
+    diagnostics.push({
+      code: "TRANSLATION_SHARD_REJECTED",
+      severity: "error",
+      shardId: shard.shardId,
+      message: `Shard "${shard.shardId}" has verification status "${rec.status}"`,
+    });
+  }
+  if (rec.unresolved.length > 0) {
+    diagnostics.push({
+      code: "TRANSLATION_UNRESOLVED_ITEMS",
+      severity: "error",
+      shardId: shard.shardId,
+      message: `Verification for shard "${shard.shardId}" still lists ${rec.unresolved.length} unresolved item(s)`,
+    });
+  }
+}
+
 /** Verify independent read-only verifier records against merged translations. */
 export function verifyTranslationRecords(
   merged: TranslationMergedFile,
@@ -120,52 +182,12 @@ export function verifyTranslationRecords(
   }
   const byShard = new Map(verification.shards.map((s) => [s.shardId, s]));
   for (const shard of merged.shards) {
-    const rec = byShard.get(shard.shardId);
-    if (!rec) {
-      diagnostics.push({
-        code: "TRANSLATION_VERIFICATION_REQUIRED",
-        severity: "error",
-        shardId: shard.shardId,
-        message: `Missing verification entry for shard "${shard.shardId}"`,
-      });
-      continue;
-    }
-    if (
-      !isDistinctActor(shard.translatedBy, rec.verifiedBy) ||
-      !isDistinctActor(rec.translatedBy, rec.verifiedBy) ||
-      !isDistinctActor(shard.translatedBy, verification.verifierId)
-    ) {
-      diagnostics.push({
-        code: "TRANSLATION_SELF_APPROVAL_FORBIDDEN",
-        severity: "error",
-        shardId: shard.shardId,
-        message: `Shard "${shard.shardId}" cannot be verified by its translator "${shard.translatedBy}"`,
-      });
-    }
-    if (rec.contentSha256 !== shard.contentSha256) {
-      diagnostics.push({
-        code: "TRANSLATION_VERIFICATION_STALE",
-        severity: "error",
-        shardId: shard.shardId,
-        message: `Shard "${shard.shardId}" contentSha256 changed after verification`,
-      });
-    }
-    if (rec.status !== "verified") {
-      diagnostics.push({
-        code: "TRANSLATION_SHARD_REJECTED",
-        severity: "error",
-        shardId: shard.shardId,
-        message: `Shard "${shard.shardId}" has verification status "${rec.status}"`,
-      });
-    }
-    if (rec.unresolved.length > 0) {
-      diagnostics.push({
-        code: "TRANSLATION_UNRESOLVED_ITEMS",
-        severity: "error",
-        shardId: shard.shardId,
-        message: `Verification for shard "${shard.shardId}" still lists ${rec.unresolved.length} unresolved item(s)`,
-      });
-    }
+    verifyShardRecord(
+      shard,
+      byShard.get(shard.shardId),
+      verification.verifierId,
+      diagnostics,
+    );
   }
   return diagnostics;
 }
@@ -182,33 +204,16 @@ export function assertTranslationVerified(
   }
 }
 
-export async function checkTranslationMerged(
-  mergedFile: string,
-  options: {
-    plan?: string;
-    glossary?: string;
-    verification?: string;
-  } = {},
-): Promise<{
-  status: "pass" | "fail";
-  operation: "epub-translate-check";
-  sourceSha256: string;
-  planSha256: string;
-  shardCount: number;
-  unitCount: number;
-  signals: {
-    missingUnits: number;
-    echoSuspects: number;
-    markerIssues: number;
-    numericShiftShards: number;
-    scriptMismatches: number;
-    glossaryDrifts: number;
-  };
-  diagnostics: TranslationDiagnostic[];
+async function loadOptionalQaInputs(options: {
+  plan?: string;
+  glossary?: string;
+  verification?: string;
+}): Promise<{
+  plan?: TranslationPlan;
+  planSha256?: string;
+  glossary?: TranslationGlossary;
+  verification?: TranslationVerificationFile;
 }> {
-  const merged = translationMergedFileSchema.parse(
-    await readJson<unknown>(path.resolve(mergedFile)),
-  );
   let plan: TranslationPlan | undefined;
   let planSha256: string | undefined;
   if (options.plan) {
@@ -229,9 +234,237 @@ export async function checkTranslationMerged(
       await readJson<unknown>(path.resolve(options.verification)),
     );
   }
+  return { plan, planSha256, glossary, verification };
+}
+
+function checkNumericShifts(
+  merged: TranslationMergedFile,
+  unitById: ReadonlyMap<string, TranslationUnit>,
+  signals: TranslationQaSignals,
+  diagnostics: TranslationDiagnostic[],
+): void {
+  for (const shard of merged.shards) {
+    const shardUnits = shard.unitIds
+      .map((id) => unitById.get(id))
+      .filter((u): u is TranslationUnit => Boolean(u));
+    const shift = detectShardNumericSlotShift(shardUnits, merged.translations);
+    if (shift.witnesses >= SHIFT_MIN_WITNESSES) {
+      signals.numericShiftShards += 1;
+      diagnostics.push({
+        code: "TRANSLATION_NUMERIC_SHIFT",
+        severity: "warning",
+        shardId: shard.shardId,
+        message: `Possible slot shift in shard "${shard.shardId}" (${shift.witnesses} shifted numbers: ${shift.examples.join(", ")})`,
+      });
+    }
+  }
+}
+
+function checkUnitMarkers(
+  unit: TranslationUnit,
+  translated: string,
+  signals: TranslationQaSignals,
+  diagnostics: TranslationDiagnostic[],
+): void {
+  const rec = reconcileMarkers(
+    unit.sourceText,
+    translated,
+    unit.markers.map((m) => m.token),
+  );
+  if (rec.missing.length === 0 && rec.invented.length === 0) return;
+  signals.markerIssues += 1;
+  const missingDesc = rec.missing.join(", ") || "none";
+  const inventedDesc = rec.invented.join(", ") || "none";
+  diagnostics.push({
+    code:
+      rec.missing.length > 0
+        ? "TRANSLATION_MARKER_MISSING"
+        : "TRANSLATION_MARKER_INVENTED",
+    severity: "warning",
+    unitId: unit.id,
+    message: `Unit "${unit.id}" marker drift (missing: ${missingDesc}; invented: ${inventedDesc})`,
+  });
+}
+
+function checkGlossaryDrift(
+  unit: TranslationUnit,
+  translated: string,
+  glossary: TranslationGlossary | undefined,
+  signals: TranslationQaSignals,
+  diagnostics: TranslationDiagnostic[],
+): void {
+  if (!glossary) return;
+  const lowerSource = unit.sourceText.toLowerCase();
+  const lowerTarget = translated.toLowerCase();
+  for (const term of glossary.terms) {
+    if (
+      lowerSource.includes(term.source.toLowerCase()) &&
+      !lowerTarget.includes(term.target.toLowerCase())
+    ) {
+      signals.glossaryDrifts += 1;
+      diagnostics.push({
+        code: "TRANSLATION_GLOSSARY_DRIFT",
+        severity: "warning",
+        unitId: unit.id,
+        message: `Unit "${unit.id}" contains glossary term "${term.source}" without expected target "${term.target}"`,
+      });
+    }
+  }
+}
+
+function checkActiveUnitTranslation(options: {
+  unit: TranslationUnit;
+  translated: string | undefined;
+  targetLanguage: string;
+  differentLang: boolean;
+  glossary?: TranslationGlossary;
+  signals: TranslationQaSignals;
+  diagnostics: TranslationDiagnostic[];
+}): void {
+  const {
+    unit,
+    translated,
+    targetLanguage,
+    differentLang,
+    glossary,
+    signals,
+    diagnostics,
+  } = options;
+  if (typeof translated !== "string" || !translated.trim()) {
+    signals.missingUnits += 1;
+    diagnostics.push({
+      code: "TRANSLATION_UNIT_MISSING",
+      severity: "error",
+      unitId: unit.id,
+      message: `Missing or blank translation for unit "${unit.id}"`,
+    });
+    return;
+  }
+  checkUnitMarkers(unit, translated, signals, diagnostics);
+  if (
+    differentLang &&
+    countLetterChars(unit.sourceText) >= 12 &&
+    translated.replace(/\s+/gu, " ").trim() ===
+      unit.sourceText.replace(/\s+/gu, " ").trim()
+  ) {
+    signals.echoSuspects += 1;
+    diagnostics.push({
+      code: "TRANSLATION_ECHO_SUSPECT",
+      severity: "warning",
+      unitId: unit.id,
+      message: `Unit "${unit.id}" translation is byte-identical to source text`,
+    });
+  }
+  if (checkTargetScriptMismatch(targetLanguage, translated)) {
+    signals.scriptMismatches += 1;
+    diagnostics.push({
+      code: "TRANSLATION_SCRIPT_MISMATCH",
+      severity: "warning",
+      unitId: unit.id,
+      message: `Unit "${unit.id}" translation lacks expected script for target language "${targetLanguage}"`,
+    });
+  }
+  checkGlossaryDrift(unit, translated, glossary, signals, diagnostics);
+}
+
+function checkMergedWithPlan(options: {
+  merged: TranslationMergedFile;
+  plan: TranslationPlan;
+  planSha256: string;
+  glossary?: TranslationGlossary;
+  signals: TranslationQaSignals;
+  diagnostics: TranslationDiagnostic[];
+}): void {
+  const { merged, plan, planSha256, glossary, signals, diagnostics } = options;
+  if (merged.planSha256 !== planSha256) {
+    diagnostics.push({
+      code: "TRANSLATION_PLAN_MISMATCH",
+      severity: "error",
+      message: "Merged translations planSha256 does not match provided plan",
+    });
+  }
+  const { activeUnits } = activePlanUnits(plan);
+  const unitById = new Map(activeUnits.map((u) => [u.id, u]));
+  const differentLang =
+    baseLanguage(plan.source.sourceLanguage) !==
+    baseLanguage(plan.targetLanguage);
+
+  checkNumericShifts(merged, unitById, signals, diagnostics);
+  for (const unit of activeUnits) {
+    checkActiveUnitTranslation({
+      unit,
+      translated: merged.translations[unit.id],
+      targetLanguage: plan.targetLanguage,
+      differentLang,
+      glossary,
+      signals,
+      diagnostics,
+    });
+  }
+}
+
+function checkMergedWithoutPlan(
+  merged: TranslationMergedFile,
+  signals: TranslationQaSignals,
+  diagnostics: TranslationDiagnostic[],
+): void {
+  for (const shard of merged.shards) {
+    for (const unitId of shard.unitIds) {
+      if (!merged.translations[unitId]?.trim()) {
+        signals.missingUnits += 1;
+        diagnostics.push({
+          code: "TRANSLATION_UNIT_MISSING",
+          severity: "error",
+          shardId: shard.shardId,
+          unitId,
+          message: `Missing or blank translation for unit "${unitId}"`,
+        });
+      }
+    }
+  }
+}
+
+function checkUnresolvedShards(
+  merged: TranslationMergedFile,
+  diagnostics: TranslationDiagnostic[],
+): void {
+  for (const shard of merged.shards) {
+    if (shard.unresolved.length > 0) {
+      diagnostics.push({
+        code: "TRANSLATION_UNRESOLVED_ITEMS",
+        severity: "error",
+        shardId: shard.shardId,
+        message: `Shard "${shard.shardId}" has ${shard.unresolved.length} unresolved item(s)`,
+      });
+    }
+  }
+}
+
+export async function checkTranslationMerged(
+  mergedFile: string,
+  options: {
+    plan?: string;
+    glossary?: string;
+    verification?: string;
+  } = {},
+): Promise<{
+  status: "pass" | "fail";
+  operation: "epub-translate-check";
+  sourceSha256: string;
+  planSha256: string;
+  shardCount: number;
+  unitCount: number;
+  signals: TranslationQaSignals;
+  diagnostics: TranslationDiagnostic[];
+}> {
+  const merged = translationMergedFileSchema.parse(
+    await readJson<unknown>(path.resolve(mergedFile)),
+  );
+  const { plan, planSha256, glossary, verification } =
+    await loadOptionalQaInputs(options);
 
   const diagnostics: TranslationDiagnostic[] = [];
-  const signals = {
+  const signals: TranslationQaSignals = {
     missingUnits: 0,
     echoSuspects: 0,
     markerIssues: 0,
@@ -241,139 +474,22 @@ export async function checkTranslationMerged(
   };
 
   if (plan && planSha256) {
-    if (merged.planSha256 !== planSha256) {
-      diagnostics.push({
-        code: "TRANSLATION_PLAN_MISMATCH",
-        severity: "error",
-        message: "Merged translations planSha256 does not match provided plan",
-      });
-    }
-    const { activeUnits } = activePlanUnits(plan);
-    const unitById = new Map(activeUnits.map((u) => [u.id, u]));
-    const differentLang =
-      baseLanguage(plan.source.sourceLanguage) !==
-      baseLanguage(plan.targetLanguage);
-
-    for (const shard of merged.shards) {
-      const shardUnits = shard.unitIds
-        .map((id) => unitById.get(id))
-        .filter((u): u is TranslationUnit => Boolean(u));
-      const shift = detectShardNumericSlotShift(
-        shardUnits,
-        merged.translations,
-      );
-      if (shift.witnesses >= SHIFT_MIN_WITNESSES) {
-        signals.numericShiftShards += 1;
-        diagnostics.push({
-          code: "TRANSLATION_NUMERIC_SHIFT",
-          severity: "warning",
-          shardId: shard.shardId,
-          message: `Possible slot shift in shard "${shard.shardId}" (${shift.witnesses} shifted numbers: ${shift.examples.join(", ")})`,
-        });
-      }
-    }
-
-    for (const unit of activeUnits) {
-      const translated = merged.translations[unit.id];
-      if (typeof translated !== "string" || !translated.trim()) {
-        signals.missingUnits += 1;
-        diagnostics.push({
-          code: "TRANSLATION_UNIT_MISSING",
-          severity: "error",
-          unitId: unit.id,
-          message: `Missing or blank translation for unit "${unit.id}"`,
-        });
-        continue;
-      }
-      const rec = reconcileMarkers(
-        unit.sourceText,
-        translated,
-        unit.markers.map((m) => m.token),
-      );
-      if (rec.missing.length > 0 || rec.invented.length > 0) {
-        signals.markerIssues += 1;
-        diagnostics.push({
-          code:
-            rec.missing.length > 0
-              ? "TRANSLATION_MARKER_MISSING"
-              : "TRANSLATION_MARKER_INVENTED",
-          severity: "warning",
-          unitId: unit.id,
-          message: `Unit "${unit.id}" marker drift (missing: ${rec.missing.join(", ") || "none"}; invented: ${rec.invented.join(", ") || "none"})`,
-        });
-      }
-      if (
-        differentLang &&
-        countLetterChars(unit.sourceText) >= 12 &&
-        translated.replace(/\s+/gu, " ").trim() ===
-          unit.sourceText.replace(/\s+/gu, " ").trim()
-      ) {
-        signals.echoSuspects += 1;
-        diagnostics.push({
-          code: "TRANSLATION_ECHO_SUSPECT",
-          severity: "warning",
-          unitId: unit.id,
-          message: `Unit "${unit.id}" translation is byte-identical to source text`,
-        });
-      }
-      if (checkTargetScriptMismatch(plan.targetLanguage, translated)) {
-        signals.scriptMismatches += 1;
-        diagnostics.push({
-          code: "TRANSLATION_SCRIPT_MISMATCH",
-          severity: "warning",
-          unitId: unit.id,
-          message: `Unit "${unit.id}" translation lacks expected script for target language "${plan.targetLanguage}"`,
-        });
-      }
-      if (glossary) {
-        const lowerSource = unit.sourceText.toLowerCase();
-        const lowerTarget = translated.toLowerCase();
-        for (const term of glossary.terms) {
-          if (
-            lowerSource.includes(term.source.toLowerCase()) &&
-            !lowerTarget.includes(term.target.toLowerCase())
-          ) {
-            signals.glossaryDrifts += 1;
-            diagnostics.push({
-              code: "TRANSLATION_GLOSSARY_DRIFT",
-              severity: "warning",
-              unitId: unit.id,
-              message: `Unit "${unit.id}" contains glossary term "${term.source}" without expected target "${term.target}"`,
-            });
-          }
-        }
-      }
-    }
+    checkMergedWithPlan({
+      merged,
+      plan,
+      planSha256,
+      glossary,
+      signals,
+      diagnostics,
+    });
   } else {
-    for (const shard of merged.shards) {
-      for (const unitId of shard.unitIds) {
-        if (!merged.translations[unitId]?.trim()) {
-          signals.missingUnits += 1;
-          diagnostics.push({
-            code: "TRANSLATION_UNIT_MISSING",
-            severity: "error",
-            shardId: shard.shardId,
-            unitId,
-            message: `Missing or blank translation for unit "${unitId}"`,
-          });
-        }
-      }
-    }
+    checkMergedWithoutPlan(merged, signals, diagnostics);
   }
 
   if (verification) {
     diagnostics.push(...verifyTranslationRecords(merged, verification));
   } else {
-    for (const shard of merged.shards) {
-      if (shard.unresolved.length > 0) {
-        diagnostics.push({
-          code: "TRANSLATION_UNRESOLVED_ITEMS",
-          severity: "error",
-          shardId: shard.shardId,
-          message: `Shard "${shard.shardId}" has ${shard.unresolved.length} unresolved item(s)`,
-        });
-      }
-    }
+    checkUnresolvedShards(merged, diagnostics);
   }
 
   const hasErrors = diagnostics.some((d) => d.severity === "error");

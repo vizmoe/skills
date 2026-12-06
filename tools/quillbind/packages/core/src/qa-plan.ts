@@ -59,6 +59,17 @@ const evenly = <T>(items: T[], count: number): T[] =>
         (_, i) => items[Math.round((i * (items.length - 1)) / (count - 1))],
       );
 
+function countPassingScreenshots(
+  policy: NonNullable<QaOptions["screenshots"]>,
+  matrixCases: number,
+  sampleCount: number,
+  modeCount: number,
+): number {
+  if (policy === "all") return matrixCases;
+  if (policy === "failures-and-samples") return sampleCount * modeCount;
+  return 0;
+}
+
 /** Deterministic coverage policy shared by estimates and browser execution. */
 export function planQa(documents: QaDocument[], options: QaOptions = {}) {
   const strategy = options.coverage ?? "full";
@@ -109,12 +120,12 @@ export function planQa(documents: QaDocument[], options: QaOptions = {}) {
     (total, document) => total + widths.length * document.modes.length,
     0,
   );
-  const passingScreenshots =
-    screenshots === "all"
-      ? matrixCases
-      : screenshots === "failures-and-samples"
-        ? samples.size * fullModes.length
-        : 0;
+  const passingScreenshots = countPassingScreenshots(
+    screenshots,
+    matrixCases,
+    samples.size,
+    fullModes.length,
+  );
   const estimateBytes = (count: number) => ({
     low: count * 32 * 1024,
     high: count * 256 * 1024,

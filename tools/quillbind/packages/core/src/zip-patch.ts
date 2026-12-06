@@ -125,7 +125,7 @@ function verifyPatchedZip(
   const verified = inspectZipIndex(result, maintenanceLimits).entries;
   for (const [name, before] of entries) {
     const after = verified.get(name);
-    if (!after || after.method !== before.method)
+    if (after?.method !== before.method)
       fail("PATCH_READBACK", `Archive preservation failed: ${name}`);
     const replacement = replacements.get(name);
     if (replacement !== undefined) {

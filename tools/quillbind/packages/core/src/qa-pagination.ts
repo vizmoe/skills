@@ -29,6 +29,265 @@ export function paginationPreservesContent(
   );
 }
 
+interface PaginationRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+interface RawPaginationImage {
+  complete: boolean;
+  naturalWidth: number;
+  display: string;
+  visibility: string;
+  opacity: string;
+  fontSize: string;
+  rect: PaginationRect;
+}
+
+interface VisiblePaginationImage {
+  rect: PaginationRect;
+  isInline: boolean;
+}
+
+interface RawBodyBox {
+  left: number;
+  top: number;
+  bottom: number;
+  width: number;
+  paddingLeft: string;
+  paddingRight: string;
+  columnWidth: string;
+  columnCount: string;
+  columnGap: string;
+  fontSize: string;
+}
+
+function browserCollectPaginationText(allowSourceHidden: boolean): {
+  hiddenText: number;
+  fragments: number;
+  textRects: PaginationRect[];
+} {
+  const hiddenElements = new Set<Element | null>();
+  for (const el of Array.from(document.body.querySelectorAll("*"))) {
+    if (
+      hiddenElements.has(el.parentElement) ||
+      el.hasAttribute("hidden") ||
+      (allowSourceHidden && getComputedStyle(el).display === "none")
+    ) {
+      hiddenElements.add(el);
+    }
+  }
+  const excludedTags = new Set(["STYLE", "SCRIPT", "NOSCRIPT"]);
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let hiddenText = 0;
+  let fragments = 0;
+  const textRects: PaginationRect[] = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    const parent = node.parentElement;
+    if (
+      !node.textContent?.trim() ||
+      excludedTags.has(parent?.tagName ?? "") ||
+      hiddenElements.has(parent)
+    ) {
+      continue;
+    }
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const visible = Array.from(range.getClientRects()).filter(
+      (r) => r.width * r.height > 0,
+    );
+    fragments += visible.length;
+    if (!visible.length) {
+      hiddenText++;
+      continue;
+    }
+    textRects.push(
+      ...visible.map((r) => ({
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+      })),
+    );
+  }
+  return { hiddenText, fragments, textRects };
+}
+
+function browserCollectPaginationImages(): {
+  total: number;
+  rawImages: RawPaginationImage[];
+} {
+  const images = Array.from(document.images);
+  return {
+    total: images.length,
+    rawImages: images.map((image) => {
+      const rect = image.getBoundingClientRect();
+      const style = getComputedStyle(image);
+      return {
+        complete: image.complete,
+        naturalWidth: image.naturalWidth,
+        display: style.display,
+        visibility: style.visibility,
+        opacity: style.opacity,
+        fontSize: style.fontSize,
+        rect: {
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+          width: rect.width,
+          height: rect.height,
+        },
+      };
+    }),
+  };
+}
+
+function browserCollectPaginationBodyBox(): RawBodyBox {
+  const bodyRect = document.body.getBoundingClientRect();
+  const bodyStyle = getComputedStyle(document.body);
+  return {
+    left: bodyRect.left,
+    top: bodyRect.top,
+    bottom: bodyRect.bottom,
+    width: bodyRect.width,
+    paddingLeft: bodyStyle.paddingLeft,
+    paddingRight: bodyStyle.paddingRight,
+    columnWidth: bodyStyle.columnWidth,
+    columnCount: bodyStyle.columnCount,
+    columnGap: bodyStyle.columnGap,
+    fontSize: bodyStyle.fontSize,
+  };
+}
+
+function isHiddenPaginationImage(image: RawPaginationImage): boolean {
+  return (
+    !image.complete ||
+    !image.naturalWidth ||
+    image.display === "none" ||
+    image.visibility === "hidden" ||
+    Number(image.opacity) === 0 ||
+    image.rect.width === 0 ||
+    image.rect.height === 0
+  );
+}
+
+function classifyPaginationImages(rawImages: readonly RawPaginationImage[]): {
+  hiddenImages: number;
+  visibleImages: VisiblePaginationImage[];
+} {
+  const visibleImages: VisiblePaginationImage[] = [];
+  let hiddenImages = 0;
+  for (const image of rawImages) {
+    if (isHiddenPaginationImage(image)) {
+      hiddenImages++;
+      continue;
+    }
+    const fontSize = Number.parseFloat(image.fontSize) || 16;
+    visibleImages.push({
+      rect: image.rect,
+      isInline:
+        image.display === "inline" && image.rect.height <= fontSize * 2.2,
+    });
+  }
+  return { hiddenImages, visibleImages };
+}
+
+function paginationRectsOverlap(
+  a: PaginationRect,
+  b: PaginationRect,
+  minOverlap: number,
+  minArea: number,
+): boolean {
+  const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+  const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+  return ox > minOverlap && oy > minOverlap && ox * oy >= minArea;
+}
+
+function countPaginationImageOverlaps(
+  visibleImages: readonly VisiblePaginationImage[],
+  textRects: readonly PaginationRect[],
+): number {
+  let imageOverlaps = 0;
+  for (const [i, img] of visibleImages.entries()) {
+    const minOverlap = img.isInline ? 4 : 2;
+    const minArea = img.isInline ? 25 : 16;
+    const overlapsText = textRects.some((tr) =>
+      paginationRectsOverlap(img.rect, tr, minOverlap, minArea),
+    );
+    const overlapsImage =
+      !overlapsText &&
+      visibleImages.some(
+        (other, j) =>
+          i !== j && paginationRectsOverlap(img.rect, other.rect, 2, 16),
+      );
+    if (overlapsText || overlapsImage) imageOverlaps++;
+  }
+  return imageOverlaps;
+}
+
+function resolvePaginationColumnWidth(
+  body: RawBodyBox,
+  forcedColWidth?: number,
+): number {
+  const padLeft = Number.parseFloat(body.paddingLeft) || 0;
+  const padRight = Number.parseFloat(body.paddingRight) || 0;
+  const contentWidth = Math.max(1, body.width - padLeft - padRight);
+  if (forcedColWidth) return forcedColWidth;
+  const rawColW = Number.parseFloat(body.columnWidth);
+  const rawColCount = Number.parseInt(body.columnCount, 10);
+  const parsedGap = Number.parseFloat(body.columnGap);
+  const rawGap = Number.isFinite(parsedGap)
+    ? parsedGap
+    : Number.parseFloat(body.fontSize) || 16;
+  const hasColCount = Number.isFinite(rawColCount) && rawColCount >= 1;
+  if (Number.isFinite(rawColW) && rawColW > 0) {
+    const naturalCount = Math.max(
+      1,
+      Math.floor((contentWidth + rawGap) / (rawColW + rawGap)),
+    );
+    const count = hasColCount
+      ? Math.min(rawColCount, naturalCount)
+      : naturalCount;
+    return (contentWidth - rawGap * (count - 1)) / count;
+  }
+  if (hasColCount) {
+    return Math.max(
+      0,
+      (contentWidth - rawGap * (rawColCount - 1)) / rawColCount,
+    );
+  }
+  return contentWidth;
+}
+
+function countClippedPaginationImages(
+  visibleImages: readonly VisiblePaginationImage[],
+  body: RawBodyBox | null,
+  forcedColWidth?: number,
+): number {
+  if (!body) return 0;
+  const colWidth = resolvePaginationColumnWidth(body, forcedColWidth);
+  let clippedImages = 0;
+  for (const img of visibleImages) {
+    if (
+      img.rect.width > colWidth + 2 ||
+      img.rect.left < body.left - 2 ||
+      img.rect.top < body.top - 2 ||
+      img.rect.bottom > body.bottom + 2
+    ) {
+      clippedImages++;
+    }
+  }
+  return clippedImages;
+}
+
 async function measurePaginationPass(
   page: Page,
   {
@@ -84,172 +343,36 @@ async function measurePaginationPass(
     navigate ? undefined : { settledFrames: 1, skipMediaDecode: true },
   );
   const paginatedText = await page.locator("body").textContent();
-  const metrics = await page.evaluate(
-    ({ vertical, forcedColWidth, allowSourceHidden }) => {
-      const walker = document.createTreeWalker(
-        document.body,
-        NodeFilter.SHOW_TEXT,
-      );
-      let hiddenText = 0,
-        fragments = 0;
-      const textRects: DOMRect[] = [];
-      while (walker.nextNode()) {
-        const node = walker.currentNode;
-        if (
-          !node.textContent?.trim() ||
-          ["STYLE", "SCRIPT", "NOSCRIPT"].includes(
-            node.parentElement?.tagName ?? "",
-          )
-        )
-          continue;
-        let intentionallyHidden = false;
-        for (
-          let cur = node.parentElement;
-          cur && cur !== document.body;
-          cur = cur.parentElement
-        ) {
-          if (
-            cur.hasAttribute("hidden") ||
-            (allowSourceHidden && getComputedStyle(cur).display === "none")
-          ) {
-            intentionallyHidden = true;
-            break;
-          }
-        }
-        if (intentionallyHidden) continue;
-        const range = document.createRange();
-        range.selectNodeContents(node);
-        const visible = Array.from(range.getClientRects()).filter(
-          (r) => r.width > 0 && r.height > 0,
-        );
-        fragments += visible.length;
-        if (!visible.length) hiddenText++;
-        else textRects.push(...visible);
-      }
-      const images = Array.from(document.images);
-      const visibleImages: {
-        rect: DOMRect;
-        isInline: boolean;
-      }[] = [];
-      let hiddenImages = 0;
-      for (const image of images) {
-        const rect = image.getBoundingClientRect();
-        const style = getComputedStyle(image);
-        const hidden =
-          !image.complete ||
-          !image.naturalWidth ||
-          style.display === "none" ||
-          style.visibility === "hidden" ||
-          Number(style.opacity) === 0 ||
-          rect.width === 0 ||
-          rect.height === 0;
-        if (hidden) {
-          hiddenImages++;
-          continue;
-        }
-        const fontSize = Number.parseFloat(style.fontSize) || 16;
-        visibleImages.push({
-          rect,
-          isInline: style.display === "inline" && rect.height <= fontSize * 2.2,
-        });
-      }
-
-      let imageOverlaps = 0;
-      for (let i = 0; i < visibleImages.length; i++) {
-        const img = visibleImages[i]!;
-        const minOverlap = img.isInline ? 4 : 2;
-        const minArea = img.isInline ? 25 : 16;
-        let overlapped = false;
-        for (const tr of textRects) {
-          const ox =
-            Math.min(img.rect.right, tr.right) -
-            Math.max(img.rect.left, tr.left);
-          const oy =
-            Math.min(img.rect.bottom, tr.bottom) -
-            Math.max(img.rect.top, tr.top);
-          if (ox > minOverlap && oy > minOverlap && ox * oy >= minArea) {
-            overlapped = true;
-            break;
-          }
-        }
-        if (!overlapped) {
-          for (let j = 0; j < visibleImages.length; j++) {
-            if (i === j) continue;
-            const other = visibleImages[j]!.rect;
-            const ox =
-              Math.min(img.rect.right, other.right) -
-              Math.max(img.rect.left, other.left);
-            const oy =
-              Math.min(img.rect.bottom, other.bottom) -
-              Math.max(img.rect.top, other.top);
-            if (ox > 2 && oy > 2 && ox * oy >= 16) {
-              overlapped = true;
-              break;
-            }
-          }
-        }
-        if (overlapped) imageOverlaps++;
-      }
-
-      let clippedImages = 0;
-      if (!vertical) {
-        const bodyRect = document.body.getBoundingClientRect();
-        const bodyStyle = getComputedStyle(document.body);
-        const padLeft = Number.parseFloat(bodyStyle.paddingLeft) || 0;
-        const padRight = Number.parseFloat(bodyStyle.paddingRight) || 0;
-        const contentWidth = Math.max(1, bodyRect.width - padLeft - padRight);
-        const rawColW = Number.parseFloat(bodyStyle.columnWidth);
-        const rawColCount = Number.parseInt(bodyStyle.columnCount, 10);
-        const parsedGap = Number.parseFloat(bodyStyle.columnGap);
-        const rawGap = Number.isFinite(parsedGap)
-          ? parsedGap
-          : Number.parseFloat(bodyStyle.fontSize) || 16;
-        let colWidth = forcedColWidth ?? contentWidth;
-        if (!forcedColWidth) {
-          if (Number.isFinite(rawColW) && rawColW > 0) {
-            let count = Math.max(
-              1,
-              Math.floor((contentWidth + rawGap) / (rawColW + rawGap)),
-            );
-            if (Number.isFinite(rawColCount) && rawColCount >= 1) {
-              count = Math.min(rawColCount, count);
-            }
-            colWidth = (contentWidth - rawGap * (count - 1)) / count;
-          } else if (Number.isFinite(rawColCount) && rawColCount >= 1) {
-            colWidth = Math.max(
-              0,
-              (contentWidth - rawGap * (rawColCount - 1)) / rawColCount,
-            );
-          }
-        }
-        for (const img of visibleImages) {
-          if (
-            img.rect.width > colWidth + 2 ||
-            img.rect.left < bodyRect.left - 2 ||
-            img.rect.top < bodyRect.top - 2 ||
-            img.rect.bottom > bodyRect.bottom + 2
-          ) {
-            clippedImages++;
-          }
-        }
-      }
-
-      return {
-        hiddenText,
-        fragments,
-        images: images.length,
-        hiddenImages,
-        imageOverlaps,
-        clippedImages,
-      };
-    },
-    {
-      vertical: isVertical,
-      forcedColWidth: explicitColumnWidth,
-      allowSourceHidden: preserveSourceStyles,
-    },
+  const [textData, imageData, bodyBox] = await Promise.all([
+    page.evaluate(browserCollectPaginationText, preserveSourceStyles),
+    page.evaluate(browserCollectPaginationImages),
+    isVertical
+      ? Promise.resolve<RawBodyBox | null>(null)
+      : page.evaluate(browserCollectPaginationBodyBox),
+  ]);
+  const { hiddenImages, visibleImages } = classifyPaginationImages(
+    imageData.rawImages,
   );
-  return { paginatedText, metrics };
+  const imageOverlaps = countPaginationImageOverlaps(
+    visibleImages,
+    textData.textRects,
+  );
+  const clippedImages = countClippedPaginationImages(
+    visibleImages,
+    bodyBox,
+    explicitColumnWidth,
+  );
+  return {
+    paginatedText,
+    metrics: {
+      hiddenText: textData.hiddenText,
+      fragments: textData.fragments,
+      images: imageData.total,
+      hiddenImages,
+      imageOverlaps,
+      clippedImages,
+    },
+  };
 }
 
 export async function checkPagination(

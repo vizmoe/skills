@@ -55,6 +55,27 @@ function stridedSamples(texts: string[]): string[] {
   return result;
 }
 
+function defaultLedgerClassification(
+  autoClassify: boolean,
+  isNum: boolean,
+): Pick<TranslationLedgerRow, "action" | "decidedBy" | "contentType"> {
+  if (!autoClassify) {
+    return { action: null, decidedBy: null, contentType: null };
+  }
+  if (isNum) {
+    return {
+      action: "skip",
+      decidedBy: "rule",
+      contentType: "numeric-apparatus",
+    };
+  }
+  return {
+    action: "translate",
+    decidedBy: "rule",
+    contentType: "book-prose",
+  };
+}
+
 export function buildTranslationLedger(
   units: readonly TranslationUnit[],
   totalChars: number,
@@ -81,13 +102,7 @@ export function buildTranslationLedger(
       pct,
       meanChars,
       samples: stridedSamples(list.map((u) => u.sourceText)),
-      action: autoClassify ? (isNum ? "skip" : "translate") : null,
-      decidedBy: autoClassify ? "rule" : null,
-      contentType: autoClassify
-        ? isNum
-          ? "numeric-apparatus"
-          : "book-prose"
-        : null,
+      ...defaultLedgerClassification(autoClassify, isNum),
     });
   }
   return rows.sort(
@@ -108,7 +123,7 @@ export function validateLedgerRowState(
   if (row.decidedBy === null) {
     return `${row.key}: action is "${row.action}" but decidedBy is null`;
   }
-  if (!row.contentType || !row.contentType.trim()) {
+  if (!row.contentType?.trim()) {
     return `${row.key}: action is "${row.action}" without a contentType label`;
   }
   return null;

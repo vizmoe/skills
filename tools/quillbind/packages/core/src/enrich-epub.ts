@@ -54,9 +54,12 @@ export async function enrichEpub(
     const sources = readBookWalkerLock(
       (await readSourceFile(options.bookwalker)).toString(),
     );
-    const converted = await summary.check("metadata", async () => {
+    const converted = await summary.check("metadata", () => {
       const enriched = applyBookWalkerMetadata(bytes, sources);
-      return { ...enriched, diagnostics: enriched.report.diagnostics };
+      return Promise.resolve({
+        ...enriched,
+        diagnostics: enriched.report.diagnostics,
+      });
     });
     checkAbort(options.signal);
     await fs.writeFile(candidate, converted.bytes, { flag: "wx" });
@@ -65,7 +68,7 @@ export async function enrichEpub(
       reporter: summary,
     });
     const firstSha256 = sha256(converted.bytes);
-    const reproducibility = await summary.check("reproducibility", async () => {
+    const reproducibility = await summary.check("reproducibility", () => {
       const repeated = applyBookWalkerMetadata(bytes, sources);
       const secondSha256 = sha256(repeated.bytes);
       const result = {
@@ -76,7 +79,7 @@ export async function enrichEpub(
       };
       if (result.status === "fail")
         fail("NONDETERMINISTIC_BUILD", "Repeated enriched EPUB bytes differ");
-      return result;
+      return Promise.resolve(result);
     });
     checkAbort(options.signal);
     // A concurrent creator or dangling symlink must never be overwritten.

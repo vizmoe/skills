@@ -132,9 +132,8 @@ export function hasNonZeroRotation(value: string): boolean {
       .map((part) => part.trim())
       .filter(Boolean);
     const angle = args.at(-1) ?? "";
-    const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(?:deg|rad|grad|turn)?$/i.exec(
-      angle,
-    );
+    const match =
+      /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:deg|rad|grad|turn)?$/i.exec(angle);
     if (!match || Math.abs(Number.parseFloat(match[1]!)) > 1e-6) {
       rotated = true;
     }

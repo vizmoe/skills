@@ -3,17 +3,23 @@ import { checkAbort, diagnostic } from "./errors.js";
 import type { Diagnostic } from "./model.js";
 import { ready } from "./qa-ready.js";
 import { externalHyperlink } from "./hyperlinks.js";
+import { NS } from "./xml.js";
+
+interface LinkCheckContext {
+  page: Page;
+  name: string;
+  origin: string;
+  signal: AbortSignal | undefined;
+  diagnostics: Diagnostic[];
+  preserveSourceStyles: boolean;
+}
 
 async function checkInternalLink(
-  page: Page,
+  ctx: LinkCheckContext,
   ref: { href: string },
-  name: string,
-  origin: string,
-  signal: AbortSignal | undefined,
-  diagnostics: Diagnostic[],
-  preserveSourceStyles: boolean,
   checkedDestinations: Map<string, boolean>,
 ) {
+  const { page, name, origin, signal, diagnostics, preserveSourceStyles } = ctx;
   checkAbort(signal);
   const destination = new URL(ref.href, `${origin}/${name}`);
   const cached = checkedDestinations.get(destination.href);
@@ -53,14 +59,10 @@ async function checkInternalLink(
 }
 
 async function checkFootnoteLink(
-  page: Page,
+  ctx: LinkCheckContext,
   ref: { id: string; href: string },
-  name: string,
-  origin: string,
-  signal: AbortSignal | undefined,
-  diagnostics: Diagnostic[],
-  preserveSourceStyles: boolean,
 ) {
+  const { page, name, origin, signal, diagnostics, preserveSourceStyles } = ctx;
   checkAbort(signal);
   const sourceUrl = new URL(`${origin}/${name}`);
   const destUrl = new URL(ref.href, sourceUrl.href);
@@ -170,16 +172,25 @@ export async function checkPageLinks(
   },
 ) {
   const diagnostics: Diagnostic[] = [];
-  const hrefs = await page.locator("a[href]").evaluateAll((anchors) =>
-    anchors.map((anchor) => ({
-      href: anchor.getAttribute("href")!,
-      id: anchor.id,
-      footnote:
-        anchor.getAttributeNS("http://www.idpf.org/2007/ops", "type") ===
-          "noteref" ||
-        anchor.getAttribute("epub:type") === "noteref" ||
-        anchor.getAttribute("role") === "doc-noteref",
-    })),
+  const ctx: LinkCheckContext = {
+    page,
+    name,
+    origin,
+    signal,
+    diagnostics,
+    preserveSourceStyles,
+  };
+  const hrefs = await page.locator("a[href]").evaluateAll(
+    (anchors, epubNs) =>
+      anchors.map((anchor) => ({
+        href: anchor.getAttribute("href")!,
+        id: anchor.id,
+        footnote:
+          anchor.getAttributeNS(epubNs, "type") === "noteref" ||
+          anchor.getAttribute("epub:type") === "noteref" ||
+          anchor.getAttribute("role") === "doc-noteref",
+      })),
+    NS.epub,
   );
   const internalLinks = hrefs.filter(
     (h) => !h.footnote && !externalHyperlink(h.href),
@@ -188,16 +199,7 @@ export async function checkPageLinks(
   let linkChain = Promise.resolve();
   for (const ref of internalLinks)
     linkChain = linkChain.then(() =>
-      checkInternalLink(
-        page,
-        ref,
-        name,
-        origin,
-        signal,
-        diagnostics,
-        preserveSourceStyles,
-        checkedDestinations,
-      ),
+      checkInternalLink(ctx, ref, checkedDestinations),
     );
   await linkChain;
   if (internalLinks.length) {
@@ -206,17 +208,7 @@ export async function checkPageLinks(
   }
   let noteChain = Promise.resolve();
   for (const ref of hrefs.filter((h) => h.footnote))
-    noteChain = noteChain.then(() =>
-      checkFootnoteLink(
-        page,
-        ref,
-        name,
-        origin,
-        signal,
-        diagnostics,
-        preserveSourceStyles,
-      ),
-    );
+    noteChain = noteChain.then(() => checkFootnoteLink(ctx, ref));
   await noteChain;
   return diagnostics;
 }

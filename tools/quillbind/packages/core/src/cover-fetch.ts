@@ -323,7 +323,7 @@ export async function resolveCoverFetch(
     };
   }
 
-  const exists = async (target: string) =>
+  const exists = (target: string) =>
     fs.lstat(target).then(
       () => true,
       (error: NodeJS.ErrnoException) => {

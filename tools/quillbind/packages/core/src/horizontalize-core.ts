@@ -1,4 +1,4 @@
-import type { Element, Node } from "@xmldom/xmldom";
+import type { Document, Element, Node } from "@xmldom/xmldom";
 import postcss from "postcss";
 import { inspectBytes, type EpubInspection } from "./epub.js";
 import { fail } from "./errors.js";
@@ -67,13 +67,14 @@ const VERTICAL_PUNCTUATION: Readonly<Record<string, string>> = {
   "\uFE47": "［",
   "\uFE48": "］",
 };
-const VERTICAL_PUNCT_RE = /[\uFE10-\uFE19\uFE30-\uFE44\uFE47\uFE48]/gu;
+const VERTICAL_PUNCT_RE = /[\uFE10-\uFE19\uFE30-\uFE44\uFE47\uFE48]/u;
+const VERTICAL_PUNCT_GLOBAL_RE = /[\uFE10-\uFE19\uFE30-\uFE44\uFE47\uFE48]/gu;
 
 /** High-frequency Traditional-only vs Simplified-only Han characters for script detection. */
 const TRADITIONAL_ONLY_RE =
-  /[體國學書語經實與為這來時點發對說關後從無現會過還進開門問間長動頭邊東車馬風電飛館機網軟資當業種樣氣義節應愛聽見認識談論讀記讓設試語請誰課謝變轉輸辦農醫療錢銀錯鐵錄鍵長響頁題顏類願飲養體髮鬥鬧魚鳥麵黃點齊]/gu;
+  /[體國學書語經實與為這來時點發對說關後從無現會過還進開門問間長動頭邊東車馬風電飛館機網軟資當業種樣氣義節應愛聽見認識談論讀記讓設試請誰課謝變轉輸辦農醫療錢銀錯鐵錄鍵響頁題顏類願飲養髮鬥鬧魚鳥麵黃齊]/gu;
 const SIMPLIFIED_ONLY_RE =
-  /[体国学书语经实与为这来时点发对说关后从无现会过还进开门问间长动头边东车马风电飞馆机网软资当业种样气义节应爱听见认识谈论读记让设试请谁课谢变转输办农医疗钱银错铁录键响页题颜类愿饮养发斗闹鱼鸟面黄齐]/gu;
+  /[体国学书语经实与为这来时点发对说关后从无现会过还进开门问间长动头边东车马风电飞馆机网软资当业种样气义节应爱听见认识谈论读记让设试请谁课谢变转输办农医疗钱银错铁录键响页题颜类愿饮养斗闹鱼鸟面黄齐]/gu;
 
 export interface VerticalLayoutReport {
   isVertical: boolean;
@@ -135,10 +136,11 @@ function rewriteInlineStyle(
   const wrapped = `x { ${style} }`;
   const rewritten = rewriteCssDeclarations(wrapped, from);
   if (!rewritten.changed) return { style, changed: false };
-  const inner = rewritten.css
-    .replace(/^\s*x\s*\{\s*/u, "")
-    .replace(/\s*\}\s*$/u, "")
-    .trim();
+  const trimmed = rewritten.css.trim();
+  const withoutPrefix = trimmed.replace(/^x\s*\{/u, "");
+  const inner = (
+    withoutPrefix.endsWith("}") ? withoutPrefix.slice(0, -1) : withoutPrefix
+  ).trim();
   return { style: inner, changed: true };
 }
 
@@ -184,11 +186,10 @@ function hasUnprotectedVerticalPunctuation(node: Node): boolean {
   );
 }
 
-function detectVerticalDocuments(
+function detectVerticalStylesheets(
   info: EpubInspection,
   indicators: string[],
 ): void {
-  const cjk = CJK_LANGUAGES.test(info.language);
   for (const item of info.manifest) {
     if (item.mediaType !== "text/css") continue;
     const entry = info.entries.get(item.path);
@@ -196,23 +197,45 @@ function detectVerticalDocuments(
       indicators.push(`${item.path}:writing-mode`);
     }
   }
+}
+
+function hasInlineVerticalStyle(doc: Document): boolean {
+  for (const el of elements(doc)) {
+    const style = attr(el, "style");
+    if (style && hasVerticalCss(`x { ${style} }`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function detectVerticalInDocument(
+  docPath: string,
+  doc: Document,
+  cjk: boolean,
+  indicators: string[],
+): void {
+  const root = doc.documentElement;
+  if (cjk && root && attr(root, "dir").toLowerCase() === "rtl") {
+    indicators.push(`${docPath}:html@dir=rtl`);
+  }
+  if (hasInlineVerticalStyle(doc)) {
+    indicators.push(`${docPath}:inline-writing-mode`);
+  }
+  const body = elements(doc, "body", NS.xhtml)[0];
+  if (body && hasUnprotectedVerticalPunctuation(body)) {
+    indicators.push(`${docPath}:vertical-punctuation`);
+  }
+}
+
+function detectVerticalDocuments(
+  info: EpubInspection,
+  indicators: string[],
+): void {
+  const cjk = CJK_LANGUAGES.test(info.language);
+  detectVerticalStylesheets(info, indicators);
   for (const [docPath, doc] of info.documents) {
-    const root = doc.documentElement;
-    if (cjk && root && attr(root, "dir").toLowerCase() === "rtl") {
-      indicators.push(`${docPath}:html@dir=rtl`);
-    }
-    let hasInlineVertical = false;
-    for (const el of elements(doc)) {
-      const style = attr(el, "style");
-      if (style && hasVerticalCss(`x { ${style} }`)) {
-        hasInlineVertical = true;
-      }
-    }
-    const body = elements(doc, "body", NS.xhtml)[0];
-    if (hasInlineVertical) indicators.push(`${docPath}:inline-writing-mode`);
-    if (body && hasUnprotectedVerticalPunctuation(body)) {
-      indicators.push(`${docPath}:vertical-punctuation`);
-    }
+    detectVerticalInDocument(docPath, doc, cjk, indicators);
   }
 }
 
@@ -254,8 +277,8 @@ function normalizeVerticalTextNodes(node: Node, state: { changed: boolean }) {
   if (node.nodeType === 3 || node.nodeType === 4) {
     const value = node.nodeValue ?? "";
     if (VERTICAL_PUNCT_RE.test(value)) {
-      node.nodeValue = value.replace(
-        VERTICAL_PUNCT_RE,
+      node.nodeValue = value.replaceAll(
+        VERTICAL_PUNCT_GLOBAL_RE,
         (ch) => VERTICAL_PUNCTUATION[ch] ?? ch,
       );
       state.changed = true;
@@ -342,6 +365,48 @@ function horizontalizeStylesheets(
   }
 }
 
+function horizontalizeElement(
+  el: Element,
+  docPath: string,
+  cjk: boolean,
+): boolean {
+  let changed = false;
+  if (
+    cjk &&
+    el.localName === "body" &&
+    attr(el, "dir").toLowerCase() === "rtl"
+  ) {
+    el.setAttribute("dir", "ltr");
+    changed = true;
+  }
+  if (!el.hasAttribute("style")) return changed;
+  const rewritten = rewriteInlineStyle(attr(el, "style"), docPath);
+  if (!rewritten.changed) return changed;
+  if (rewritten.style) el.setAttribute("style", rewritten.style);
+  else el.removeAttribute("style");
+  return true;
+}
+
+function horizontalizeDocument(
+  docPath: string,
+  raw: Buffer,
+  cjk: boolean,
+): Buffer | null {
+  const doc = contentXml(raw.toString("utf8"), docPath);
+  const state = { changed: false };
+  const root = doc.documentElement;
+  if (cjk && root && attr(root, "dir").toLowerCase() === "rtl") {
+    root.setAttribute("dir", "ltr");
+    state.changed = true;
+  }
+  for (const el of elements(doc)) {
+    if (horizontalizeElement(el, docPath, cjk)) state.changed = true;
+  }
+  const body = elements(doc, "body", NS.xhtml)[0];
+  if (body) normalizeVerticalTextNodes(body, state);
+  return state.changed ? Buffer.from(serialize(doc)) : null;
+}
+
 function horizontalizeDocuments(
   info: EpubInspection,
   entries: Map<string, Buffer>,
@@ -351,35 +416,9 @@ function horizontalizeDocuments(
   for (const docPath of info.documents.keys()) {
     const raw = entries.get(docPath);
     if (!raw) continue;
-    const doc = contentXml(raw.toString("utf8"), docPath);
-    const state = { changed: false };
-    const root = doc.documentElement;
-    if (cjk && root && attr(root, "dir").toLowerCase() === "rtl") {
-      root.setAttribute("dir", "ltr");
-      state.changed = true;
-    }
-    for (const el of elements(doc)) {
-      if (
-        cjk &&
-        el.localName === "body" &&
-        attr(el, "dir").toLowerCase() === "rtl"
-      ) {
-        el.setAttribute("dir", "ltr");
-        state.changed = true;
-      }
-      if (el.hasAttribute("style")) {
-        const rewritten = rewriteInlineStyle(attr(el, "style"), docPath);
-        if (rewritten.changed) {
-          if (rewritten.style) el.setAttribute("style", rewritten.style);
-          else el.removeAttribute("style");
-          state.changed = true;
-        }
-      }
-    }
-    const body = elements(doc, "body", NS.xhtml)[0];
-    if (body) normalizeVerticalTextNodes(body, state);
-    if (state.changed) {
-      entries.set(docPath, Buffer.from(serialize(doc)));
+    const serialized = horizontalizeDocument(docPath, raw, cjk);
+    if (serialized) {
+      entries.set(docPath, serialized);
       changes.push(`${docPath}: horizontalized layout/punctuation`);
     }
   }

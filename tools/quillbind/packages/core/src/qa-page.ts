@@ -159,93 +159,187 @@ function browserCheckElementVisibility(): PageIssue[] {
   return issues;
 }
 
-function browserCheckImages(vertical: boolean): PageIssue[] {
-  const issues: PageIssue[] = [];
-  const visibleImages: {
-    rect: DOMRect;
-    isInline: boolean;
-    label: string;
-  }[] = [];
-  for (const element of Array.from(document.querySelectorAll("img"))) {
-    if (!(element instanceof HTMLImageElement)) continue;
-    if (!element.complete || !element.naturalWidth) {
-      issues.push({ code: "IMAGE_DECODE", message: element.alt });
-      continue;
-    }
-    const rect = element.getBoundingClientRect();
-    const style = getComputedStyle(element);
-    if (
-      Math.abs(
-        rect.width / rect.height - element.naturalWidth / element.naturalHeight,
-      ) > 0.05
-    )
-      issues.push({ code: "IMAGE_RATIO", message: element.alt });
-    if (
-      style.display === "none" ||
-      style.visibility === "hidden" ||
-      Number(style.opacity) === 0 ||
-      rect.width === 0 ||
-      rect.height === 0
-    )
-      continue;
-    const label = element.alt || element.getAttribute("src") || "img";
-    const fontSize = Number.parseFloat(style.fontSize) || 16;
-    visibleImages.push({
-      rect,
-      isInline: style.display === "inline" && rect.height <= fontSize * 2.2,
-      label,
+interface BoxRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+interface RawImageMetric {
+  alt: string;
+  src: string;
+  complete: boolean;
+  naturalWidth: number;
+  naturalHeight: number;
+  display: string;
+  visibility: string;
+  opacity: string;
+  fontSize: string;
+  rect: BoxRect;
+  innerWidth: number;
+}
+
+interface VisibleImageBox {
+  rect: BoxRect;
+  isInline: boolean;
+  label: string;
+}
+
+function browserCollectImageMetrics(): RawImageMetric[] {
+  return Array.from(document.querySelectorAll("img"))
+    .filter((el): el is HTMLImageElement => el instanceof HTMLImageElement)
+    .map((element) => {
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return {
+        alt: element.alt,
+        src: element.getAttribute("src") ?? "",
+        complete: element.complete,
+        naturalWidth: element.naturalWidth,
+        naturalHeight: element.naturalHeight,
+        display: style.display,
+        visibility: style.visibility,
+        opacity: style.opacity,
+        fontSize: style.fontSize,
+        rect: {
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+          width: rect.width,
+          height: rect.height,
+        },
+        innerWidth,
+      };
     });
-    if (!vertical && (rect.left < -2 || rect.right > innerWidth + 2))
-      issues.push({
-        code: "IMAGE_CLIP",
-        message: `Image overflows viewport horizontally: ${label}`,
-      });
-  }
-  if (!visibleImages.length) return issues;
+}
+
+function browserCollectTextRects(): BoxRect[] {
+  const excludedTags = new Set(["STYLE", "SCRIPT", "NOSCRIPT"]);
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  const textRects: DOMRect[] = [];
+  const textRects: BoxRect[] = [];
   while (walker.nextNode()) {
     const node = walker.currentNode;
     if (
       !node.textContent?.trim() ||
-      ["STYLE", "SCRIPT", "NOSCRIPT"].includes(
-        node.parentElement?.tagName ?? "",
-      )
+      excludedTags.has(node.parentElement?.tagName ?? "")
     )
       continue;
     const range = document.createRange();
     range.selectNodeContents(node);
     for (const rect of Array.from(range.getClientRects())) {
-      if (rect.width > 0 && rect.height > 0) textRects.push(rect);
+      if (rect.width > 0 && rect.height > 0) {
+        textRects.push({
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+          width: rect.width,
+          height: rect.height,
+        });
+      }
     }
   }
-  for (let i = 0; i < visibleImages.length; i++) {
-    const img = visibleImages[i]!;
+  return textRects;
+}
+
+function isHiddenImageMetric(img: RawImageMetric): boolean {
+  return (
+    img.display === "none" ||
+    img.visibility === "hidden" ||
+    Number(img.opacity) === 0 ||
+    img.rect.width === 0 ||
+    img.rect.height === 0
+  );
+}
+
+function classifyImageMetric(
+  img: RawImageMetric,
+  vertical: boolean,
+  issues: PageIssue[],
+  visibleImages: VisibleImageBox[],
+): void {
+  if (!img.complete || !img.naturalWidth) {
+    issues.push({ code: "IMAGE_DECODE", message: img.alt });
+    return;
+  }
+  if (
+    Math.abs(
+      img.rect.width / img.rect.height - img.naturalWidth / img.naturalHeight,
+    ) > 0.05
+  ) {
+    issues.push({ code: "IMAGE_RATIO", message: img.alt });
+  }
+  if (isHiddenImageMetric(img)) return;
+  const label = img.alt || img.src || "img";
+  const fontSize = Number.parseFloat(img.fontSize) || 16;
+  visibleImages.push({
+    rect: img.rect,
+    isInline: img.display === "inline" && img.rect.height <= fontSize * 2.2,
+    label,
+  });
+  if (
+    !vertical &&
+    (img.rect.left < -2 || img.rect.right > img.innerWidth + 2)
+  ) {
+    issues.push({
+      code: "IMAGE_CLIP",
+      message: `Image overflows viewport horizontally: ${label}`,
+    });
+  }
+}
+
+function rectsOverlap(
+  a: BoxRect,
+  b: BoxRect,
+  minOverlap: number,
+  minArea: number,
+): boolean {
+  const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+  const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+  return ox > minOverlap && oy > minOverlap && ox * oy >= minArea;
+}
+
+function findImageOverlapIssues(
+  visibleImages: readonly VisibleImageBox[],
+  textRects: readonly BoxRect[],
+): PageIssue[] {
+  const issues: PageIssue[] = [];
+  for (const [i, img] of visibleImages.entries()) {
     const minOverlap = img.isInline ? 4 : 2;
     const minArea = img.isInline ? 25 : 16;
-    const hitsText = textRects.some((tr) => {
-      const ox =
-        Math.min(img.rect.right, tr.right) - Math.max(img.rect.left, tr.left);
-      const oy =
-        Math.min(img.rect.bottom, tr.bottom) - Math.max(img.rect.top, tr.top);
-      return ox > minOverlap && oy > minOverlap && ox * oy >= minArea;
-    });
-    const hitsImage = visibleImages.some((other, j) => {
-      if (i === j) return false;
-      const ox =
-        Math.min(img.rect.right, other.rect.right) -
-        Math.max(img.rect.left, other.rect.left);
-      const oy =
-        Math.min(img.rect.bottom, other.rect.bottom) -
-        Math.max(img.rect.top, other.rect.top);
-      return ox > 2 && oy > 2 && ox * oy >= 16;
-    });
-    if (hitsText || hitsImage)
+    const hitsText = textRects.some((tr) =>
+      rectsOverlap(img.rect, tr, minOverlap, minArea),
+    );
+    const hitsImage = visibleImages.some(
+      (other, j) => i !== j && rectsOverlap(img.rect, other.rect, 2, 16),
+    );
+    if (hitsText || hitsImage) {
       issues.push({
         code: "IMAGE_OVERLAP",
         message: `Image overlaps text or another image: ${img.label}`,
       });
+    }
   }
+  return issues;
+}
+
+async function evaluatePageImages(
+  page: Page,
+  vertical: boolean,
+): Promise<PageIssue[]> {
+  const rawImages = await page.evaluate(browserCollectImageMetrics);
+  const issues: PageIssue[] = [];
+  const visibleImages: VisibleImageBox[] = [];
+  for (const img of rawImages) {
+    classifyImageMetric(img, vertical, issues, visibleImages);
+  }
+  if (!visibleImages.length) return issues;
+  const textRects = await page.evaluate(browserCollectTextRects);
+  issues.push(...findImageOverlapIssues(visibleImages, textRects));
   return issues;
 }
 
@@ -284,7 +378,7 @@ async function evaluatePageMetrics(
     expected.preserveSourceStyles
       ? Promise.resolve<PageIssue[]>([])
       : page.evaluate(browserCheckElementVisibility),
-    page.evaluate(browserCheckImages, box.vertical),
+    evaluatePageImages(page, box.vertical),
     page.evaluate(browserCheckTables),
   ]);
   return {

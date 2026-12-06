@@ -81,21 +81,20 @@ export function createSharedBrowser(): SharedBrowserHandle {
   return {
     acquire: (signal?: AbortSignal) => {
       checkAbort(signal);
-      if (!launching) {
-        launching = launch(signal).catch((error) => {
-          launching = undefined;
-          throw error;
-        });
-      }
+      launching ??= launch(signal).catch((error) => {
+        launching = undefined;
+        throw error;
+      });
       return launching;
     },
     close: () => {
       if (!launching) return Promise.resolve();
       const pending = launching;
-      return (closing ??= pending.then(
+      closing ??= pending.then(
         (browser) => browser.close(),
         () => undefined,
-      ));
+      );
+      return closing;
     },
   };
 }
@@ -221,172 +220,147 @@ async function runDocumentAssignment(
   return outcome;
 }
 
-/** Internal gate entry: validateInternal(info) must pass before opening a browser. */
-export async function runInspectedQa(
-  file: string,
-  info: EpubInspection,
-  options: QaOptions & {
-    reports?: string;
-    signal?: AbortSignal;
-    browser?: Browser;
-    sharedBrowser?: SharedBrowserHandle;
-  } = {},
-): Promise<QaReport> {
-  checkAbort(options.signal);
-  const plan = planQa(inspectedQaDocuments(info), options);
-  const output =
-    options.reports ?? path.join(`${path.resolve(file)}.reports`, "qa");
-  await fs.rm(path.join(output, "screenshots"), {
-    recursive: true,
-    force: true,
-  });
-  const ownedBrowser = !options.browser && !options.sharedBrowser;
-  let browser: Browser;
-  if (options.browser) {
-    browser = options.browser;
-  } else if (options.sharedBrowser) {
-    browser = await options.sharedBrowser.acquire(options.signal);
-  } else {
-    const executablePath = await browserPath();
-    checkAbort(options.signal);
-    browser = await chromium
-      .launch({ executablePath, headless: true, timeout: 30000 })
-      .catch((error: unknown) => {
-        checkAbort(options.signal);
-        fail(
-          "ENVIRONMENT_ERROR",
-          `Chromium could not start: ${String(error)}`,
-          {
-            tool: "chromium",
-            reason: "launch-failed",
-          },
-        );
-      });
+async function acquireQaBrowser(options: {
+  signal?: AbortSignal;
+  browser?: Browser;
+  sharedBrowser?: SharedBrowserHandle;
+}): Promise<Browser> {
+  if (options.browser) return options.browser;
+  if (options.sharedBrowser) {
+    return options.sharedBrowser.acquire(options.signal);
   }
-  let server: Awaited<ReturnType<typeof serveEpub>> | undefined;
-  let activeContext: Awaited<ReturnType<Browser["newContext"]>> | undefined;
-  let browserClosing: Promise<void> | undefined;
-  const closeBrowser = () =>
-    ownedBrowser ? (browserClosing ??= browser.close()) : Promise.resolve();
-  const onAbort = () => {
-    if (ownedBrowser) void closeBrowser().catch(() => {});
-    else void activeContext?.close().catch(() => {});
-  };
-  options.signal?.addEventListener("abort", onAbort, { once: true });
-  const state: QaRunState = {
-    diagnostics: [],
-    cases: [],
-    screenshots: [],
-    execution: [],
-    axeFailures: 0,
-    fontSet: [],
-  };
-  let browserVersion: string;
-  try {
-    checkAbort(options.signal);
-    server = await serveEpub(info);
-    const origin = server.origin;
-    browserVersion = browser.version();
-    // Reuse one BrowserContext with up to 2 Pages so multi-chapter QA runs concurrently while preserving deterministic report order.
-    const context = await browser.newContext({
-      viewport: { width: 390, height: 844 },
-      deviceScaleFactor: 1,
-      locale: "en-US",
-      timezoneId: "UTC",
-      serviceWorkers: "block",
-      javaScriptEnabled: true,
+  const executablePath = await browserPath();
+  checkAbort(options.signal);
+  return chromium
+    .launch({ executablePath, headless: true, timeout: 30000 })
+    .catch((error: unknown) => {
+      checkAbort(options.signal);
+      fail("ENVIRONMENT_ERROR", `Chromium could not start: ${String(error)}`, {
+        tool: "chromium",
+        reason: "launch-failed",
+      });
     });
-    activeContext = context;
-    const pageStates = new Map<Page, ActivePageState>();
-    const unmappedDiagnostics: Diagnostic[] = [];
-    try {
-      await context.route("**/*", async (route) => {
-        const url = new URL(route.request().url());
-        if (url.origin !== origin) {
-          let active: ActivePageState | undefined;
-          try {
-            active = pageStates.get(route.request().frame().page());
-          } catch {
-            active = undefined;
-          }
-          const issue = diagnostic(
-            "QA_NETWORK",
-            "Blocked unexpected browser request",
-            active?.doc ?? "",
-          );
-          if (active) active.errors.push(issue);
-          else unmappedDiagnostics.push(issue);
-          await route.abort();
-        } else await route.continue();
-      });
-      const slots: AssignmentOutcome[] = [];
-      if (plan.assignments.length > 0) {
-        // Keep one Page per BrowserContext to avoid renderer-process contention and /dev/shm pressure under parallel workers.
-        const page = await context.newPage();
-        const pageState: ActivePageState = { doc: "", errors: [] };
-        pageStates.set(page, pageState);
-        page.on("pageerror", (error) =>
-          pageState.errors.push(
-            diagnostic("QA_SCRIPT", error.message, pageState.doc),
-          ),
-        );
-        page.on("response", (response) => {
-          if (response.status() >= 400)
-            pageState.errors.push(
-              diagnostic(
-                "QA_RESOURCE",
-                `HTTP ${response.status()}: ${new URL(response.url()).pathname}`,
-                pageState.doc,
-              ),
-            );
-        });
-        for (const assignment of plan.assignments) {
-          checkAbort(options.signal);
-          slots.push(
-            await runDocumentAssignment(page, pageState, info, assignment, {
-              origin,
-              output,
-              plan,
-              preserveSourceStyles: Boolean(options.preserveSourceStyles),
-              signal: options.signal,
-            }),
-          );
-        }
-      }
-      state.diagnostics.push(...unmappedDiagnostics);
-      for (const slot of slots) {
-        if (!slot) continue;
-        state.diagnostics.push(...slot.diagnostics);
-        state.cases.push(...slot.cases);
-        state.screenshots.push(...slot.screenshots);
-        if (slot.execution) state.execution.push(slot.execution);
-        state.axeFailures += slot.axeFailures;
-        if (slot.fontSet.length) state.fontSet = slot.fontSet;
-      }
-    } finally {
-      activeContext = undefined;
-      await context.close().catch((error: unknown) => {
-        state.diagnostics.push(
-          diagnostic("QA_CONTEXT_CLOSE", String(error), ""),
-        );
-      });
+}
+
+async function installContextRouteGuard(
+  context: Awaited<ReturnType<Browser["newContext"]>>,
+  origin: string,
+  pageStates: ReadonlyMap<Page, ActivePageState>,
+  unmappedDiagnostics: Diagnostic[],
+): Promise<void> {
+  await context.route("**/*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin === origin) {
+      await route.continue();
+      return;
     }
-  } catch (error) {
-    checkAbort(options.signal);
-    throw error;
-  } finally {
-    options.signal?.removeEventListener("abort", onAbort);
-    const cleanup = await Promise.allSettled([closeBrowser(), server?.close()]);
-    for (const [index, outcome] of cleanup.entries())
-      if (outcome.status === "rejected")
-        state.diagnostics.push(
-          diagnostic(
-            index === 0 ? "QA_BROWSER_CLOSE" : "QA_SERVER_CLOSE",
-            String(outcome.reason),
-          ),
+    let active: ActivePageState | undefined;
+    try {
+      active = pageStates.get(route.request().frame().page());
+    } catch {
+      active = undefined;
+    }
+    const issue = diagnostic(
+      "QA_NETWORK",
+      "Blocked unexpected browser request",
+      active?.doc ?? "",
+    );
+    if (active) active.errors.push(issue);
+    else unmappedDiagnostics.push(issue);
+    await route.abort();
+  });
+}
+
+function attachPageListeners(page: Page, pageState: ActivePageState): void {
+  page.on("pageerror", (error) =>
+    pageState.errors.push(
+      diagnostic("QA_SCRIPT", error.message, pageState.doc),
+    ),
+  );
+  page.on("response", (response) => {
+    if (response.status() >= 400)
+      pageState.errors.push(
+        diagnostic(
+          "QA_RESOURCE",
+          `HTTP ${response.status()}: ${new URL(response.url()).pathname}`,
+          pageState.doc,
+        ),
+      );
+  });
+}
+
+async function runAssignmentsSequentially(
+  page: Page,
+  pageState: ActivePageState,
+  info: EpubInspection,
+  contextOptions: {
+    origin: string;
+    output: string;
+    plan: QaPlan;
+    preserveSourceStyles: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<AssignmentOutcome[]> {
+  const slots: AssignmentOutcome[] = [];
+  let chain = Promise.resolve();
+  for (const assignment of contextOptions.plan.assignments) {
+    chain = chain
+      .then(() => {
+        checkAbort(contextOptions.signal);
+        return runDocumentAssignment(
+          page,
+          pageState,
+          info,
+          assignment,
+          contextOptions,
         );
+      })
+      .then((outcome) => {
+        slots.push(outcome);
+      });
   }
-  checkAbort(options.signal);
+  await chain;
+  return slots;
+}
+
+function mergeSlotOutcomes(
+  state: QaRunState,
+  unmappedDiagnostics: readonly Diagnostic[],
+  slots: readonly AssignmentOutcome[],
+): void {
+  state.diagnostics.push(...unmappedDiagnostics);
+  for (const slot of slots) {
+    state.diagnostics.push(...slot.diagnostics);
+    state.cases.push(...slot.cases);
+    state.screenshots.push(...slot.screenshots);
+    if (slot.execution) state.execution.push(slot.execution);
+    state.axeFailures += slot.axeFailures;
+    if (slot.fontSet.length) state.fontSet = slot.fontSet;
+  }
+}
+
+function recordCleanupFailures(
+  cleanup: readonly PromiseSettledResult<unknown>[],
+  diagnostics: Diagnostic[],
+): void {
+  for (const [index, outcome] of cleanup.entries()) {
+    if (outcome.status === "rejected") {
+      diagnostics.push(
+        diagnostic(
+          index === 0 ? "QA_BROWSER_CLOSE" : "QA_SERVER_CLOSE",
+          String(outcome.reason),
+        ),
+      );
+    }
+  }
+}
+
+function buildQaReport(
+  info: EpubInspection,
+  plan: QaPlan,
+  state: QaRunState,
+  browserVersion: string,
+): QaReport {
   const { diagnostics, cases, screenshots, execution, axeFailures, fontSet } =
     state;
   if (cases.length !== plan.cases)
@@ -434,7 +408,7 @@ export async function runInspectedQa(
       "human perception of color-only information",
     ],
   };
-  const report: QaReport = {
+  return {
     ...result(diagnostics),
     artifactSha256: info.sha256,
     automatedAccessibilityChecks:
@@ -455,6 +429,109 @@ export async function runInspectedQa(
     },
     coverage,
   };
+}
+
+/** Internal gate entry: validateInternal(info) must pass before opening a browser. */
+export async function runInspectedQa(
+  file: string,
+  info: EpubInspection,
+  options: QaOptions & {
+    reports?: string;
+    signal?: AbortSignal;
+    browser?: Browser;
+    sharedBrowser?: SharedBrowserHandle;
+  } = {},
+): Promise<QaReport> {
+  checkAbort(options.signal);
+  const plan = planQa(inspectedQaDocuments(info), options);
+  const output =
+    options.reports ?? path.join(`${path.resolve(file)}.reports`, "qa");
+  await fs.rm(path.join(output, "screenshots"), {
+    recursive: true,
+    force: true,
+  });
+  const ownedBrowser = !options.browser && !options.sharedBrowser;
+  const browser = await acquireQaBrowser(options);
+  let server: Awaited<ReturnType<typeof serveEpub>> | undefined;
+  let activeContext: Awaited<ReturnType<Browser["newContext"]>> | undefined;
+  let browserClosing: Promise<void> | undefined;
+  const closeBrowser = () => {
+    if (!ownedBrowser) return Promise.resolve();
+    browserClosing ??= browser.close();
+    return browserClosing;
+  };
+  const onAbort = () => {
+    if (ownedBrowser) void closeBrowser().catch(() => {});
+    else void activeContext?.close().catch(() => {});
+  };
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+  const state: QaRunState = {
+    diagnostics: [],
+    cases: [],
+    screenshots: [],
+    execution: [],
+    axeFailures: 0,
+    fontSet: [],
+  };
+  let browserVersion: string;
+  try {
+    checkAbort(options.signal);
+    server = await serveEpub(info);
+    const origin = server.origin;
+    browserVersion = browser.version();
+    // Reuse one BrowserContext with up to 2 Pages so multi-chapter QA runs concurrently while preserving deterministic report order.
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: 1,
+      locale: "en-US",
+      timezoneId: "UTC",
+      serviceWorkers: "block",
+      javaScriptEnabled: true,
+    });
+    activeContext = context;
+    const pageStates = new Map<Page, ActivePageState>();
+    const unmappedDiagnostics: Diagnostic[] = [];
+    try {
+      await installContextRouteGuard(
+        context,
+        origin,
+        pageStates,
+        unmappedDiagnostics,
+      );
+      let slots: AssignmentOutcome[] = [];
+      if (plan.assignments.length > 0) {
+        // Keep one Page per BrowserContext to avoid renderer-process contention and /dev/shm pressure under parallel workers.
+        const page = await context.newPage();
+        const pageState: ActivePageState = { doc: "", errors: [] };
+        pageStates.set(page, pageState);
+        attachPageListeners(page, pageState);
+        slots = await runAssignmentsSequentially(page, pageState, info, {
+          origin,
+          output,
+          plan,
+          preserveSourceStyles: Boolean(options.preserveSourceStyles),
+          signal: options.signal,
+        });
+      }
+      mergeSlotOutcomes(state, unmappedDiagnostics, slots);
+    } finally {
+      activeContext = undefined;
+      await context.close().catch((error: unknown) => {
+        state.diagnostics.push(
+          diagnostic("QA_CONTEXT_CLOSE", String(error), ""),
+        );
+      });
+    }
+  } catch (error) {
+    checkAbort(options.signal);
+    throw error;
+  } finally {
+    options.signal?.removeEventListener("abort", onAbort);
+    const cleanup = await Promise.allSettled([closeBrowser(), server?.close()]);
+    recordCleanupFailures(cleanup, state.diagnostics);
+  }
+  checkAbort(options.signal);
+  const report = buildQaReport(info, plan, state, browserVersion);
   await json(path.join(output, "report.json"), report);
   return report;
 }

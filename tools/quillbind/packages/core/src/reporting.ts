@@ -5,6 +5,7 @@ import { json } from "./json.js";
 import type { Artifact, CompatibilityReport } from "./model.js";
 
 type CheckStatus = "not-run" | "running" | "pass" | "fail";
+type RunStatus = "running" | "pass" | "fail";
 interface Check {
   status: CheckStatus;
   distribution?: CompatibilityReport["distribution"];
@@ -63,7 +64,7 @@ const steps = {
 };
 
 const cleanCell = (value: string) =>
-  value.replace(/[\r\n]+/g, " ").replace(/\|/g, "\\|");
+  value.replaceAll(/[\r\n]+/g, " ").replaceAll("|", String.raw`\|`);
 
 const codeSpan = (value: string) => `\`${value.replace(/[\r\n`]+/g, " ")}\``;
 
@@ -76,7 +77,10 @@ export function formatBytes(bytes: number): string {
     value /= 1024;
     unitIndex += 1;
   }
-  return `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[unitIndex]} (${bytes.toLocaleString("en-US")} B)`;
+  let decimals = 2;
+  if (value >= 100) decimals = 0;
+  else if (value >= 10) decimals = 1;
+  return `${value.toFixed(decimals)} ${units[unitIndex]} (${bytes.toLocaleString("en-US")} B)`;
 }
 
 function formatDuration(ms: number): string {
@@ -87,7 +91,7 @@ function formatDuration(ms: number): string {
   return `${mins}m ${secs}s`;
 }
 
-function formatStatusBadge(status: "running" | "pass" | "fail"): string {
+function formatStatusBadge(status: RunStatus): string {
   if (status === "pass") return "✅ PASS";
   if (status === "fail") return "❌ FAIL";
   return "⏳ RUNNING";
@@ -122,7 +126,7 @@ function resolveDiagnosticCode(
 }
 
 function nextActionsForStatus(
-  status: "running" | "pass" | "fail",
+  status: RunStatus,
   failure?: { code: string; message: string },
   warningCount = 0,
 ): string[] {
@@ -163,6 +167,15 @@ function formatDiagnosticLine(issue: {
   return `- **${cleanCell(issue.code)}**: ${cleanCell(issue.message)}${sourceSuffix}`;
 }
 
+function formatBlockerLines(
+  blockers: readonly { code: string; message: string; source?: string }[],
+  failure?: { code: string; message: string },
+): string[] {
+  if (blockers.length) return blockers.map(formatDiagnosticLine);
+  if (failure) return [formatDiagnosticLine(failure)];
+  return ["None."];
+}
+
 export class ReleaseReporter {
   readonly runId = randomUUID();
   readonly startedAt = new Date().toISOString();
@@ -175,7 +188,7 @@ export class ReleaseReporter {
     summaryJson: string;
     summaryMarkdown: string;
   };
-  private status: "running" | "pass" | "fail" = "running";
+  private status: RunStatus = "running";
   private artifact?: Artifact;
   private failure?: { code: string; message: string };
   private finishedAt?: string;
@@ -343,11 +356,7 @@ export class ReleaseReporter {
     ]
       .filter(([id]) => this.checks[id]?.status === "pass")
       .map(([, title, file]) => `[${title}](${file})`);
-    const blockerLines = this.blockers.length
-      ? this.blockers.map(formatDiagnosticLine)
-      : this.failure
-        ? [formatDiagnosticLine(this.failure)]
-        : ["None."];
+    const blockerLines = formatBlockerLines(this.blockers, this.failure);
     const overviewRows = [
       `| Status | ${formatStatusBadge(this.status)} |`,
       `| Operation | \`${this.operation}\` |`,

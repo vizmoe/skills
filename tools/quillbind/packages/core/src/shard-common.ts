@@ -103,6 +103,23 @@ export async function assertNewOutputDir(
   return resolved;
 }
 
+function resolveDeclaredPath(dir: string, value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  return path.isAbsolute(value) ? value : path.resolve(dir, value);
+}
+
+function extractShardItemFiles(dir: string, item: unknown): string[] {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+  const rec = item as { files?: unknown; file?: unknown };
+  if (Array.isArray(rec.files)) {
+    return rec.files
+      .map((f) => resolveDeclaredPath(dir, f))
+      .filter((p): p is string => p !== null);
+  }
+  const single = resolveDeclaredPath(dir, rec.file);
+  return single ? [single] : [];
+}
+
 async function readManifestShardFiles(
   dir: string,
 ): Promise<string[] | undefined> {
@@ -120,33 +137,59 @@ async function readManifestShardFiles(
   const shards = (parsed as { shards?: unknown }).shards;
   if (!Array.isArray(shards) || shards.length === 0) return undefined;
 
-  const declared: string[] = [];
-  for (const item of shards) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as { files?: unknown; file?: unknown };
-    if (Array.isArray(rec.files)) {
-      for (const f of rec.files) {
-        if (typeof f === "string" && f.trim()) {
-          declared.push(path.isAbsolute(f) ? f : path.resolve(dir, f));
-        }
-      }
-    } else if (typeof rec.file === "string" && rec.file.trim()) {
-      declared.push(
-        path.isAbsolute(rec.file) ? rec.file : path.resolve(dir, rec.file),
-      );
-    }
-  }
+  const declared = shards.flatMap((item) => extractShardItemFiles(dir, item));
   if (declared.length === 0) return undefined;
 
-  for (const file of declared) {
-    if (!(await exists(file))) {
-      fail(
-        "SHARD_MISSING",
-        `Manifest shards-index.json references missing shard file: ${file}`,
-      );
-    }
+  const checks = await Promise.all(
+    declared.map(async (file) => ({ file, ok: await exists(file) })),
+  );
+  const missing = checks.find((check) => !check.ok);
+  if (missing) {
+    fail(
+      "SHARD_MISSING",
+      `Manifest shards-index.json references missing shard file: ${missing.file}`,
+    );
   }
   return declared;
+}
+
+function isMatchingShardFilename(
+  name: string,
+  filenameFilter?: RegExp,
+): boolean {
+  if (name === "shards-index.json") return false;
+  if (!name.endsWith(".md") && !name.endsWith(".json")) return false;
+  return !filenameFilter || filenameFilter.test(name);
+}
+
+function walkShardEntry(
+  dir: string,
+  entry: { name: string; isDirectory(): boolean; isFile(): boolean },
+  filenameFilter?: RegExp,
+): Promise<string[]> {
+  const full = path.join(dir, entry.name);
+  if (entry.isDirectory()) {
+    return walkShardDir(full, filenameFilter);
+  }
+  if (entry.isFile() && isMatchingShardFilename(entry.name, filenameFilter)) {
+    return Promise.resolve([full]);
+  }
+  return Promise.resolve([]);
+}
+
+async function walkShardDir(
+  dir: string,
+  filenameFilter?: RegExp,
+): Promise<string[]> {
+  const manifestFiles = await readManifestShardFiles(dir);
+  if (manifestFiles) return manifestFiles;
+  const entries = (await fs.readdir(dir, { withFileTypes: true })).sort(
+    (a, b) => a.name.localeCompare(b.name, "en"),
+  );
+  const groups = await Promise.all(
+    entries.map((entry) => walkShardEntry(dir, entry, filenameFilter)),
+  );
+  return groups.flat();
 }
 
 /** Expand comma-separated shard files or directories into sorted `.md`/`.json` paths. */
@@ -162,46 +205,33 @@ export async function resolveShardInputFiles(
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  const files: string[] = [];
 
-  const walk = async (dir: string): Promise<void> => {
-    const manifestFiles = await readManifestShardFiles(dir);
-    if (manifestFiles) {
-      files.push(...manifestFiles);
-      return;
-    }
-    const entries = (await fs.readdir(dir, { withFileTypes: true })).sort(
-      (a, b) => a.name.localeCompare(b.name, "en"),
+  const stats = await Promise.all(
+    parts.map(async (part) => {
+      const resolved = path.resolve(part);
+      const stat = await fs.stat(resolved).catch(() => null);
+      return { resolved, stat };
+    }),
+  );
+
+  const missing = stats.find((item) => !item.stat);
+  if (missing) {
+    fail(
+      "SHARD_MISSING",
+      options.missingMessage
+        ? options.missingMessage(missing.resolved)
+        : `Shard input does not exist: ${missing.resolved}`,
     );
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await walk(full);
-      } else if (
-        entry.isFile() &&
-        entry.name !== "shards-index.json" &&
-        (entry.name.endsWith(".md") || entry.name.endsWith(".json")) &&
-        (!options.filenameFilter || options.filenameFilter.test(entry.name))
-      ) {
-        files.push(full);
-      }
-    }
-  };
-
-  for (const part of parts) {
-    const resolved = path.resolve(part);
-    const stat = await fs.stat(resolved).catch(() => null);
-    if (!stat) {
-      fail(
-        "SHARD_MISSING",
-        options.missingMessage
-          ? options.missingMessage(resolved)
-          : `Shard input does not exist: ${resolved}`,
-      );
-    }
-    if (stat.isDirectory()) await walk(resolved);
-    else files.push(resolved);
   }
+
+  const expanded = await Promise.all(
+    stats.map(({ resolved, stat }) =>
+      stat?.isDirectory()
+        ? walkShardDir(resolved, options.filenameFilter)
+        : Promise.resolve([resolved]),
+    ),
+  );
+  const files = expanded.flat();
   if (files.length === 0) {
     fail(
       "SHARD_MISSING",

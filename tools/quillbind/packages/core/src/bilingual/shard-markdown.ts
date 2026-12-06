@@ -54,28 +54,181 @@ export function renderTranslationShardMarkdown(options: {
   return lines.join("\n");
 }
 
+function trimmedString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function parseUnresolvedItem(entry: unknown): TranslationUnresolvedItem | null {
+  const plain = trimmedString(entry);
+  if (plain) return { reason: plain };
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+  const rec = entry as Record<string, unknown>;
+  const reason = trimmedString(rec.reason);
+  if (!reason) return null;
+  const unitId = trimmedString(rec.unitId);
+  const context = trimmedString(rec.context);
+  return {
+    ...(unitId ? { unitId } : {}),
+    reason,
+    ...(context ? { context } : {}),
+  };
+}
+
 function parseUnresolvedItems(raw: unknown): TranslationUnresolvedItem[] {
   if (!Array.isArray(raw)) return [];
   const items: TranslationUnresolvedItem[] = [];
   for (const entry of raw) {
-    if (typeof entry === "string" && entry.trim()) {
-      items.push({ reason: entry.trim() });
-    } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-      const rec = entry as Record<string, unknown>;
-      if (typeof rec.reason === "string" && rec.reason.trim()) {
-        items.push({
-          ...(typeof rec.unitId === "string" && rec.unitId.trim()
-            ? { unitId: rec.unitId.trim() }
-            : {}),
-          reason: rec.reason.trim(),
-          ...(typeof rec.context === "string" && rec.context.trim()
-            ? { context: rec.context.trim() }
-            : {}),
-        });
-      }
-    }
+    const item = parseUnresolvedItem(entry);
+    if (item) items.push(item);
   }
   return items;
+}
+
+function readClosedBlock(
+  bodyLines: readonly string[],
+  startIndex: number,
+  closeLine: string,
+): { closed: boolean; nextIndex: number; text: string } {
+  const contentLines: string[] = [];
+  let i = startIndex;
+  while (i < bodyLines.length) {
+    if (bodyLines[i].trimEnd() === closeLine) {
+      return {
+        closed: true,
+        nextIndex: i + 1,
+        text: contentLines.join("\n").trim(),
+      };
+    }
+    contentLines.push(bodyLines[i]);
+    i += 1;
+  }
+  return { closed: false, nextIndex: i, text: "" };
+}
+
+function recordParsedBlock(options: {
+  blockKind: string;
+  unitId: string;
+  blockText: string;
+  lineNum: number;
+  fileLabel: string;
+  sources: Map<string, string>;
+  targets: Map<string, { text: string; line: number }>;
+  order: string[];
+  diagnostics: TranslationDiagnostic[];
+}): void {
+  const {
+    blockKind,
+    unitId,
+    blockText,
+    lineNum,
+    fileLabel,
+    sources,
+    targets,
+    order,
+    diagnostics,
+  } = options;
+  if (blockKind === "source") {
+    sources.set(unitId, blockText);
+    if (!order.includes(unitId)) order.push(unitId);
+  } else if (targets.has(unitId)) {
+    diagnostics.push({
+      code: "TRANSLATION_UNIT_DUPLICATE",
+      severity: "error",
+      file: fileLabel,
+      unitId,
+      line: lineNum,
+      message: `Duplicate :::target block for unit "${unitId}"`,
+    });
+  } else {
+    targets.set(unitId, { text: blockText, line: lineNum });
+    if (!order.includes(unitId)) order.push(unitId);
+  }
+}
+
+function parseMarkdownShardBlocks(
+  body: string,
+  lineOffset: number,
+  fileLabel: string,
+  diagnostics: TranslationDiagnostic[],
+): {
+  sources: Map<string, string>;
+  targets: Map<string, { text: string; line: number }>;
+  order: string[];
+} {
+  const bodyLines = body.split("\n");
+  const sources = new Map<string, string>();
+  const targets = new Map<string, { text: string; line: number }>();
+  const order: string[] = [];
+
+  let i = 0;
+  while (i < bodyLines.length) {
+    const lineNum = i + 1 + lineOffset;
+    const openMatch = /^(:{3,})(source|target)\{id="([^"]+)"\}\s*$/u.exec(
+      bodyLines[i],
+    );
+    if (!openMatch) {
+      i += 1;
+      continue;
+    }
+    const [, fence, blockKind, unitId] = openMatch;
+    const block = readClosedBlock(bodyLines, i + 1, fence);
+    i = block.nextIndex;
+    if (!block.closed) {
+      diagnostics.push({
+        code: "TRANSLATION_MD_BLOCK",
+        severity: "error",
+        file: fileLabel,
+        unitId,
+        line: lineNum,
+        message: `Unclosed ${fence}${blockKind}{id="${unitId}"} block`,
+      });
+      continue;
+    }
+    recordParsedBlock({
+      blockKind,
+      unitId,
+      blockText: block.text,
+      lineNum,
+      fileLabel,
+      sources,
+      targets,
+      order,
+      diagnostics,
+    });
+  }
+
+  return { sources, targets, order };
+}
+
+function assembleShardEntries(
+  sources: ReadonlyMap<string, string>,
+  targets: ReadonlyMap<string, { text: string; line: number }>,
+  order: readonly string[],
+  fileLabel: string,
+  diagnostics: TranslationDiagnostic[],
+): TranslationShardEntry[] {
+  const entries: TranslationShardEntry[] = [];
+  for (const unitId of order) {
+    const tgt = targets.get(unitId);
+    if (!tgt) {
+      diagnostics.push({
+        code: "TRANSLATION_UNIT_MISSING",
+        severity: "error",
+        file: fileLabel,
+        unitId,
+        message: `Missing :::target block for unit "${unitId}"`,
+      });
+      continue;
+    }
+    entries.push({
+      unitId,
+      ...(sources.has(unitId) ? { sourceText: sources.get(unitId) } : {}),
+      translation: tgt.text,
+    });
+  }
+  return entries;
 }
 
 export function compileTranslationShardMarkdown(
@@ -99,88 +252,20 @@ export function compileTranslationShardMarkdown(
   }
 
   const fm = extracted.frontmatter;
-  const lineOffset = extracted.lineOffset;
-  const bodyLines = extracted.body.split("\n");
-  const sources = new Map<string, string>();
-  const targets = new Map<string, { text: string; line: number }>();
-  const order: string[] = [];
-
-  let i = 0;
-  while (i < bodyLines.length) {
-    const rawLine = bodyLines[i];
-    const lineNum = i + 1 + lineOffset;
-    const openMatch = /^(:{3,})(source|target)\{id="([^"]+)"\}\s*$/u.exec(
-      rawLine,
-    );
-    if (!openMatch) {
-      i += 1;
-      continue;
-    }
-    const [, fence, blockKind, unitId] = openMatch;
-    const closeLine = fence;
-    const contentLines: string[] = [];
-    i += 1;
-    let closed = false;
-    while (i < bodyLines.length) {
-      if (bodyLines[i].trimEnd() === closeLine) {
-        closed = true;
-        i += 1;
-        break;
-      }
-      contentLines.push(bodyLines[i]);
-      i += 1;
-    }
-    if (!closed) {
-      diagnostics.push({
-        code: "TRANSLATION_MD_BLOCK",
-        severity: "error",
-        file: fileLabel,
-        unitId,
-        line: lineNum,
-        message: `Unclosed ${fence}${blockKind}{id="${unitId}"} block`,
-      });
-      continue;
-    }
-    const blockText = contentLines.join("\n").trim();
-    if (blockKind === "source") {
-      sources.set(unitId, blockText);
-      if (!order.includes(unitId)) order.push(unitId);
-    } else {
-      if (targets.has(unitId)) {
-        diagnostics.push({
-          code: "TRANSLATION_UNIT_DUPLICATE",
-          severity: "error",
-          file: fileLabel,
-          unitId,
-          line: lineNum,
-          message: `Duplicate :::target block for unit "${unitId}"`,
-        });
-      } else {
-        targets.set(unitId, { text: blockText, line: lineNum });
-        if (!order.includes(unitId)) order.push(unitId);
-      }
-    }
-  }
-
-  const entries: TranslationShardEntry[] = [];
-  for (const unitId of order) {
-    const tgt = targets.get(unitId);
-    if (!tgt) {
-      diagnostics.push({
-        code: "TRANSLATION_UNIT_MISSING",
-        severity: "error",
-        file: fileLabel,
-        unitId,
-        message: `Missing :::target block for unit "${unitId}"`,
-      });
-      continue;
-    }
-    entries.push({
-      unitId,
-      ...(sources.has(unitId) ? { sourceText: sources.get(unitId) } : {}),
-      translation: tgt.text,
-    });
-  }
+  const { sources, targets, order } = parseMarkdownShardBlocks(
+    extracted.body,
+    extracted.lineOffset,
+    fileLabel,
+    diagnostics,
+  );
+  const entries = assembleShardEntries(
+    sources,
+    targets,
+    order,
+    fileLabel,
+    diagnostics,
+  );
+  const glossarySha256 = trimmedString(fm.glossarySha256);
 
   const rawShard = {
     schemaVersion: fm.schemaVersion ?? BILINGUAL_SCHEMA_VERSION,
@@ -191,11 +276,8 @@ export function compileTranslationShardMarkdown(
     sourceLanguage: fm.sourceLanguage ?? "",
     targetLanguage: fm.targetLanguage,
     mode: fm.mode,
-    ...(typeof fm.glossarySha256 === "string" && fm.glossarySha256.trim()
-      ? { glossarySha256: fm.glossarySha256.trim() }
-      : {}),
-    translatedBy:
-      typeof fm.translatedBy === "string" ? fm.translatedBy.trim() : "",
+    ...(glossarySha256 ? { glossarySha256 } : {}),
+    translatedBy: trimmedString(fm.translatedBy) ?? "",
     entries,
     unresolved: parseUnresolvedItems(fm.unresolved),
   };

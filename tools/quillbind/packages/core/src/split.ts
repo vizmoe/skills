@@ -396,6 +396,58 @@ async function verifyStagedVolume(
   };
 }
 
+async function verifyStagedVolumes(
+  packagedVolumes: readonly PackagedSplitVolume[],
+  staging: string,
+  reports: string,
+  output: string,
+  sharedBrowser: SharedBrowserHandle,
+  signal?: AbortSignal,
+) {
+  type VerifiedVolume = Awaited<ReturnType<typeof verifyStagedVolume>>;
+  const volumeSlots: (VerifiedVolume | undefined)[] = new Array(
+    packagedVolumes.length,
+  );
+  let nextVolume = 0;
+  const concurrency = Math.min(2, packagedVolumes.length);
+  const batchAbort = new AbortController();
+  const volumeSignal = signal
+    ? AbortSignal.any([signal, batchAbort.signal])
+    : batchAbort.signal;
+  let firstError: Error | undefined;
+  const volumeWorker = async (): Promise<void> => {
+    if (nextVolume >= packagedVolumes.length) return;
+    checkAbort(volumeSignal);
+    const index = nextVolume++;
+    volumeSlots[index] = await verifyStagedVolume(
+      packagedVolumes[index]!,
+      staging,
+      reports,
+      output,
+      sharedBrowser,
+      volumeSignal,
+    );
+    await volumeWorker();
+  };
+  const settledVolumes = await Promise.allSettled(
+    Array.from({ length: concurrency }, () =>
+      volumeWorker().catch((error: unknown) => {
+        const err = error instanceof Error ? error : new Error(String(error));
+        firstError ??= err;
+        batchAbort.abort();
+        throw err;
+      }),
+    ),
+  );
+  if (firstError !== undefined) throw firstError;
+  for (const outcome of settledVolumes) {
+    if (outcome.status === "rejected") throw outcome.reason;
+  }
+  return volumeSlots.filter(
+    (item): item is VerifiedVolume => item !== undefined,
+  );
+}
+
 async function assertPathDoesNotExist(target: string) {
   const existsAlready = await fs.lstat(target).then(
     () => true,
@@ -434,47 +486,13 @@ export async function splitEpub(
   try {
     await json(path.join(reports, "plan.json"), options.plan);
     await json(path.join(reports, "coverage.json"), result.report);
-    const volumeSlots: (
-      Awaited<ReturnType<typeof verifyStagedVolume>> | undefined
-    )[] = new Array(result.volumes.length);
-    let nextVolume = 0;
-    const concurrency = Math.min(2, result.volumes.length);
-    const batchAbort = new AbortController();
-    const volumeSignal = options.signal
-      ? AbortSignal.any([options.signal, batchAbort.signal])
-      : batchAbort.signal;
-    let firstError: Error | undefined;
-    const volumeWorker = async () => {
-      while (nextVolume < result.volumes.length) {
-        checkAbort(volumeSignal);
-        const index = nextVolume++;
-        volumeSlots[index] = await verifyStagedVolume(
-          result.volumes[index]!,
-          staging,
-          reports,
-          output,
-          sharedBrowser,
-          volumeSignal,
-        );
-      }
-    };
-    const settledVolumes = await Promise.allSettled(
-      Array.from({ length: concurrency }, () =>
-        volumeWorker().catch((error: unknown) => {
-          const err = error instanceof Error ? error : new Error(String(error));
-          firstError ??= err;
-          batchAbort.abort();
-          throw err;
-        }),
-      ),
-    );
-    if (firstError !== undefined) throw firstError;
-    for (const outcome of settledVolumes) {
-      if (outcome.status === "rejected") throw outcome.reason;
-    }
-    const volumes = volumeSlots.filter(
-      (item): item is Awaited<ReturnType<typeof verifyStagedVolume>> =>
-        item !== undefined,
+    const volumes = await verifyStagedVolumes(
+      result.volumes,
+      staging,
+      reports,
+      output,
+      sharedBrowser,
+      options.signal,
     );
     if ((await sha256File(file)) !== sha256(bytes))
       fail("SPLIT_STALE", "Source changed during verification");
@@ -520,10 +538,13 @@ export async function splitEpub(
         "",
         "| Volume | Title | EPUB 3.4 | QA Cases | SHA-256 |",
         "| --- | --- | --- | ---: | --- |",
-        ...volumes.map(
-          (v) =>
-            `| \`${v.key}.epub\` | ${v.metadata.metadata.title.replace(/\|/g, "\\|")} | ✅ Pass | ${v.qa.cases} | \`${v.sha256.slice(0, 12)}\` |`,
-        ),
+        ...volumes.map((v) => {
+          const title = v.metadata.metadata.title.replaceAll(
+            "|",
+            String.raw`\|`,
+          );
+          return `| \`${v.key}.epub\` | ${title} | ✅ Pass | ${v.qa.cases} | \`${v.sha256.slice(0, 12)}\` |`;
+        }),
         "",
       ].join("\n"),
     );

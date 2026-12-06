@@ -2121,4 +2121,54 @@ describe("installed standalone delivery-audit helper", () => {
     expect(invalid.rc).toBe(2);
     expect(invalid.payload.code).toBe("DELIVERY_INPUT");
   });
+
+  it("records deterministic auditedSources in delivery-audit output for single and multi-book reports", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-audited-sources-"),
+    );
+    tempDirs.push(root);
+    const srcA = path.join(root, "alpha.pdf");
+    const srcB = path.join(root, "beta.pdf");
+    const outA = path.join(root, "alpha.epub");
+    const outB = path.join(root, "beta.epub");
+    await fs.writeFile(srcA, "alpha-pdf");
+    await fs.writeFile(srcB, "beta-pdf");
+    await fs.writeFile(outA, "alpha-epub");
+    await fs.writeFile(outB, "beta-epub");
+
+    const reportPath = path.join(root, "report.json");
+    await fs.writeFile(
+      reportPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "narrow-request",
+        items: [
+          {
+            id: "beta",
+            format: "pdf",
+            source: { path: srcB, sha256: sha256("beta-pdf") },
+            final: { path: outB, sha256: sha256("beta-epub") },
+            originalDisposition: "preserved-by-user",
+          },
+          {
+            id: "alpha",
+            format: "pdf",
+            source: { path: srcA, sha256: sha256("alpha-pdf") },
+            final: { path: outA, sha256: sha256("alpha-epub") },
+            originalDisposition: "preserved-by-user",
+          },
+        ],
+      }),
+    );
+
+    const audited = await runDeliveryCli(["audit", "--input", reportPath]);
+    expect(audited.rc).toBe(0);
+    expect(audited.payload.ok).toBe(true);
+    const expected = [
+      { path: path.resolve(srcA), sha256: sha256("alpha-pdf") },
+      { path: path.resolve(srcB), sha256: sha256("beta-pdf") },
+    ].sort((a, b) => a.sha256.localeCompare(b.sha256, "en"));
+    expect(audited.payload.auditedSources).toEqual(expected);
+  });
 });

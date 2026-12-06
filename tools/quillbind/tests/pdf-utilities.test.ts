@@ -506,13 +506,35 @@ describe("pdf clean-work", () => {
       path.join(workDir, "_qa", "screenshots", "shot.png"),
       Buffer.alloc(1024, 3),
     );
+    const bookSha = "1".repeat(64);
     await fs.writeFile(
       path.join(workDir, "shards", "shard-01", "p0001.md"),
-      "# Chapter 1\n",
+      `---\npage: 1\nsourceSha256: "${bookSha}"\n---\n# Chapter 1\n`,
     );
-    await fs.writeFile(path.join(workDir, "spec.merged.json"), "{}");
-    await fs.writeFile(path.join(workDir, "verification.json"), "{}");
-    await fs.writeFile(path.join(workDir, "ledger.json"), "{}");
+    await fs.writeFile(
+      path.join(workDir, "spec.merged.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: "quillbind-pdf-spec",
+        source: { path: "/inbox/book.pdf", sha256: bookSha },
+      }),
+    );
+    await fs.writeFile(
+      path.join(workDir, "verification.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: "quillbind-pdf-verification",
+        sourceSha256: bookSha,
+      }),
+    );
+    await fs.writeFile(
+      path.join(workDir, "ledger.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: "quillbind-pdf-ledger",
+        sourceSha256: bookSha,
+      }),
+    );
 
     // Missing audit -> blocked
     await expect(cleanPdfWorkDir(workDir)).rejects.toMatchObject({
@@ -535,7 +557,7 @@ describe("pdf clean-work", () => {
       cleanPdfWorkDir(workDir, { audit: badAudit }),
     ).rejects.toMatchObject({ code: "WORK_CLEAN_UNVERIFIED" });
 
-    // Valid completed audit
+    // Valid completed audit bound to bookSha
     const goodAudit = path.join(workDir, "delivery-audit.json");
     await fs.writeFile(
       goodAudit,
@@ -544,6 +566,7 @@ describe("pdf clean-work", () => {
         operation: "delivery-audit",
         ok: true,
         status: "completed",
+        auditedSources: [{ path: "/inbox/book.pdf", sha256: bookSha }],
         issues: [],
       }),
     );
@@ -554,6 +577,7 @@ describe("pdf clean-work", () => {
       dryRun: true,
     });
     expect(dryRes.dryRun).toBe(true);
+    expect(dryRes.matchedSourceSha256s).toEqual([bookSha]);
     expect(dryRes.reclaimedBytes).toBe(4096 + 2048 + 1024);
     expect(dryRes.removed).toHaveLength(2);
     await expect(
@@ -570,6 +594,7 @@ describe("pdf clean-work", () => {
     ]);
     expect(cliRes.code).toBe(0);
     expect(cliRes.data.reclaimedBytes).toBe(7168);
+    expect(cliRes.data.matchedSourceSha256s).toEqual([bookSha]);
 
     await expect(fs.stat(path.join(workDir, "pages-view"))).rejects.toThrow();
     await expect(fs.stat(path.join(workDir, "_qa"))).rejects.toThrow();
@@ -583,5 +608,266 @@ describe("pdf clean-work", () => {
       fs.stat(path.join(workDir, "ledger.json")),
     ).resolves.toBeTruthy();
     await expect(fs.stat(goodAudit)).resolves.toBeTruthy();
+  });
+
+  it("blocks cross-book audit reuse, unidentified work dirs, mixed batch dirs, and active ledger locks", async () => {
+    const dir = await makeTempDir("qb-clean-cross-");
+    const shaA = "a".repeat(64);
+    const shaB = "b".repeat(64);
+
+    // Book A (completed) and Book B (still active in parallel)
+    const batchDir = path.join(dir, "batch");
+    const workA = path.join(batchDir, "book-001");
+    const workB = path.join(batchDir, "book-002");
+    await fs.mkdir(path.join(workA, "pages-view"), { recursive: true });
+    await fs.mkdir(path.join(workB, "pages-view"), { recursive: true });
+    await fs.writeFile(path.join(workA, "pages-view", "p0001.png"), "png-a");
+    await fs.writeFile(path.join(workB, "pages-view", "p0001.png"), "png-b");
+    await fs.writeFile(
+      path.join(workA, "spec.merged.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: "quillbind-pdf-spec",
+        source: { path: "/inbox/book-a.pdf", sha256: shaA },
+      }),
+    );
+    await fs.writeFile(
+      path.join(workB, "pages-view", "render-manifest.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: "quillbind-pdf-render-manifest",
+        sourcePath: "/inbox/book-b.pdf",
+        sourceSha256: shaB,
+      }),
+    );
+
+    const auditA = path.join(workA, "delivery-audit.json");
+    await fs.writeFile(
+      auditA,
+      JSON.stringify({
+        schemaVersion: 1,
+        operation: "delivery-audit",
+        ok: true,
+        status: "completed",
+        auditedSources: [{ path: "/inbox/book-a.pdf", sha256: shaA }],
+        issues: [],
+      }),
+    );
+
+    // 1. Cross-book mix-up: Book A's completed audit MUST NOT clean Book B's active workDir
+    await expect(
+      cleanPdfWorkDir(workB, { audit: auditA }),
+    ).rejects.toMatchObject({ code: "WORK_CLEAN_AUDIT_MISMATCH" });
+    await expect(
+      fs.stat(path.join(workB, "pages-view", "p0001.png")),
+    ).resolves.toBeTruthy();
+
+    // 2. Parent batch dir containing Book A + Book B MUST NOT be cleaned with Book A's audit
+    await expect(
+      cleanPdfWorkDir(batchDir, { audit: auditA }),
+    ).rejects.toMatchObject({ code: "WORK_CLEAN_AUDIT_MISMATCH" });
+    await expect(
+      fs.stat(path.join(workB, "pages-view", "p0001.png")),
+    ).resolves.toBeTruthy();
+
+    // 3. Mid-flight sibling dir with scratch files only (no identity artifact yet) MUST fail
+    const workMidFlight = path.join(dir, "mid-flight");
+    await fs.mkdir(path.join(workMidFlight, "pages-view"), { recursive: true });
+    await fs.writeFile(
+      path.join(workMidFlight, "pages-view", "p0001.png"),
+      "in-flight",
+    );
+    await expect(
+      cleanPdfWorkDir(workMidFlight, { audit: auditA }),
+    ).rejects.toMatchObject({ code: "WORK_CLEAN_UNIDENTIFIED" });
+    await expect(
+      fs.stat(path.join(workMidFlight, "pages-view", "p0001.png")),
+    ).resolves.toBeTruthy();
+
+    // 4. Parent batch dir containing finished Book A + unidentified mid-flight Book C MUST fail
+    const batchMixed = path.join(dir, "batch-mixed");
+    const doneBook = path.join(batchMixed, "book-001");
+    const inflightBook = path.join(batchMixed, "book-003");
+    await fs.mkdir(path.join(doneBook, "pages-view"), { recursive: true });
+    await fs.mkdir(path.join(inflightBook, "pages-view"), { recursive: true });
+    await fs.writeFile(path.join(doneBook, "pages-view", "p0001.png"), "done");
+    await fs.writeFile(
+      path.join(doneBook, "ledger.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: "quillbind-pdf-ledger",
+        sourceSha256: shaA,
+      }),
+    );
+    await fs.writeFile(
+      path.join(inflightBook, "pages-view", "p0001.png"),
+      "inflight-c",
+    );
+    await expect(
+      cleanPdfWorkDir(batchMixed, { audit: auditA }),
+    ).rejects.toMatchObject({ code: "WORK_CLEAN_UNIDENTIFIED" });
+    await expect(
+      fs.stat(path.join(inflightBook, "pages-view", "p0001.png")),
+    ).resolves.toBeTruthy();
+
+    // 5. Legacy / hand-written audit without auditedSources MUST fail
+    const legacyAudit = path.join(dir, "legacy-audit.json");
+    await fs.writeFile(
+      legacyAudit,
+      JSON.stringify({
+        schemaVersion: 1,
+        operation: "delivery-audit",
+        ok: true,
+        status: "completed",
+        issues: [],
+      }),
+    );
+    await expect(
+      cleanPdfWorkDir(workA, { audit: legacyAudit }),
+    ).rejects.toMatchObject({ code: "WORK_CLEAN_UNVERIFIED" });
+
+    const malformedAudit = path.join(dir, "malformed-audit.json");
+    await fs.writeFile(
+      malformedAudit,
+      JSON.stringify({
+        schemaVersion: 1,
+        operation: "delivery-audit",
+        ok: true,
+        status: "completed",
+        auditedSources: [{ path: "/inbox/a.pdf", sha256: "not-a-sha256" }],
+        issues: [],
+      }),
+    );
+    await expect(
+      cleanPdfWorkDir(workA, { audit: malformedAudit }),
+    ).rejects.toMatchObject({ code: "WORK_CLEAN_UNVERIFIED" });
+
+    // 6. Active fresh ledger lock in workA blocks cleanup
+    const lockPath = path.join(workA, "ledger.json.lock");
+    await fs.writeFile(
+      lockPath,
+      JSON.stringify({ pid: process.pid, startedAt: Date.now() }),
+    );
+    await expect(
+      cleanPdfWorkDir(workA, { audit: auditA }),
+    ).rejects.toMatchObject({ code: "WORK_CLEAN_ACTIVE_LOCK" });
+    await fs.unlink(lockPath);
+
+    // 7. Passing both --audit and --force is rejected
+    await expect(
+      cleanPdfWorkDir(workA, { audit: auditA, force: true }),
+    ).rejects.toMatchObject({ code: "ARGUMENT_CONFLICT" });
+
+    // 8. Merged batch audit covering BOTH Book A and Book B cleanly authorizes batch cleanup
+    const mergedAudit = path.join(batchDir, "delivery-audit.json");
+    await fs.writeFile(
+      mergedAudit,
+      JSON.stringify({
+        schemaVersion: 1,
+        operation: "delivery-audit",
+        ok: true,
+        status: "completed",
+        auditedSources: [
+          { path: "/inbox/book-a.pdf", sha256: shaA },
+          { path: "/inbox/book-b.pdf", sha256: shaB },
+        ],
+        issues: [],
+      }),
+    );
+    const cleanedBatch = await cleanPdfWorkDir(batchDir, {
+      audit: mergedAudit,
+    });
+    expect(cleanedBatch.matchedSourceSha256s).toEqual([shaA, shaB]);
+    expect(cleanedBatch.removed).toHaveLength(2);
+    await expect(fs.stat(path.join(workA, "pages-view"))).rejects.toThrow();
+    await expect(fs.stat(path.join(workB, "pages-view"))).rejects.toThrow();
+    await expect(
+      fs.stat(path.join(workA, "spec.merged.json")),
+    ).resolves.toBeTruthy();
+
+    // 9. Shard markdown frontmatter and report JSONs also identify book scope cleanly
+    const mdWork = path.join(dir, "md-only-work");
+    await fs.mkdir(path.join(mdWork, "shards", "shard-01"), {
+      recursive: true,
+    });
+    await fs.mkdir(path.join(mdWork, "pages-view"), { recursive: true });
+    await fs.writeFile(
+      path.join(mdWork, "shards", "shard-01", "p0001.md"),
+      `---\npage: 1\nsourceSha256: "${shaA}"\n---\nHello\n`,
+    );
+    await fs.writeFile(path.join(mdWork, "pages-view", "p0001.png"), "png");
+    const mdCleaned = await cleanPdfWorkDir(mdWork, { audit: auditA });
+    expect(mdCleaned.matchedSourceSha256s).toEqual([shaA]);
+    expect(mdCleaned.removed).toHaveLength(1);
+
+    // 10. End-to-end delivery-audit.ts -> pdf clean-work identity binding
+    const e2eDir = await makeTempDir("qb-clean-e2e-");
+    const srcA = path.join(e2eDir, "book-a.pdf");
+    const finalA = path.join(e2eDir, "book-a.epub");
+    const srcB = path.join(e2eDir, "book-b.pdf");
+    await fs.writeFile(srcA, "pdf-a-bytes");
+    await fs.writeFile(finalA, "epub-a-bytes");
+    await fs.writeFile(srcB, "pdf-b-bytes");
+    const realShaA = sha256(await fs.readFile(srcA));
+    const realShaB = sha256(await fs.readFile(srcB));
+    const finalShaA = sha256(await fs.readFile(finalA));
+
+    const e2eReportA = path.join(e2eDir, "report-a.json");
+    const e2eAuditA = path.join(e2eDir, "audit-a.json");
+    await fs.writeFile(
+      e2eReportA,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "narrow-request",
+        items: [
+          {
+            id: "book-a",
+            format: "pdf",
+            source: { path: srcA, sha256: realShaA },
+            final: { path: finalA, sha256: finalShaA },
+            originalDisposition: "preserved-by-user",
+          },
+        ],
+      }),
+    );
+    const deliveryScript = path.resolve(
+      import.meta.dirname,
+      "../../../skills/quillbind/scripts/delivery-audit.ts",
+    );
+    await execFileAsync(
+      process.execPath,
+      [deliveryScript, "audit", "--input", e2eReportA, "--output", e2eAuditA],
+      { timeout: 30000 },
+    );
+
+    const e2eWorkA = path.join(e2eDir, "work-a");
+    const e2eWorkB = path.join(e2eDir, "work-b");
+    await fs.mkdir(path.join(e2eWorkA, "pages-view"), { recursive: true });
+    await fs.mkdir(path.join(e2eWorkB, "pages-view"), { recursive: true });
+    await fs.writeFile(path.join(e2eWorkA, "pages-view", "p0001.png"), "img-a");
+    await fs.writeFile(path.join(e2eWorkB, "pages-view", "p0001.png"), "img-b");
+    await fs.writeFile(
+      path.join(e2eWorkA, "pdf-import-report.json"),
+      JSON.stringify({ operation: "pdf-to-epub", sourceSha256: realShaA }),
+    );
+    await fs.writeFile(
+      path.join(e2eWorkB, "pdf-repair-report.json"),
+      JSON.stringify({
+        operation: "pdf-repair-ocr",
+        source: { path: srcB, sha256: realShaB },
+      }),
+    );
+
+    await expect(
+      cleanPdfWorkDir(e2eWorkB, { audit: e2eAuditA }),
+    ).rejects.toMatchObject({ code: "WORK_CLEAN_AUDIT_MISMATCH" });
+    await expect(
+      fs.stat(path.join(e2eWorkB, "pages-view", "p0001.png")),
+    ).resolves.toBeTruthy();
+
+    const e2eCleanedA = await cleanPdfWorkDir(e2eWorkA, { audit: e2eAuditA });
+    expect(e2eCleanedA.matchedSourceSha256s).toEqual([realShaA]);
+    await expect(fs.stat(path.join(e2eWorkA, "pages-view"))).rejects.toThrow();
   });
 });

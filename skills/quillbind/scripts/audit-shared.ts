@@ -85,7 +85,7 @@ export async function writeExclusiveText(
   await fs.writeFile(resolved, payload, { flag: "wx" });
 }
 
-export async function lstatIfExists(filePath: string) {
+export function lstatIfExists(filePath: string) {
   return fs.lstat(filePath).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;

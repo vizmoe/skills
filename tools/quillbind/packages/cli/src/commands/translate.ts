@@ -47,6 +47,18 @@ export function isTranslateSubcommand(
   return subcommand !== undefined && TRANSLATE_SUBCOMMAND_SET.has(subcommand);
 }
 
+function parseTranslationMode(raw: string | undefined) {
+  if (raw === undefined) return undefined;
+  if (isTranslationMode(raw)) return raw;
+  fail("ARGUMENT_CONFLICT", "--mode must be bilingual or target-only");
+}
+
+function parseTranslationStyle(raw: string | undefined) {
+  if (raw === undefined) return undefined;
+  if (isTranslationStyle(raw)) return raw;
+  fail("ARGUMENT_CONFLICT", "--style must be paired or plain");
+}
+
 export async function runTranslateCommand(
   ctx: CliContext,
   subcommand: TranslateSubcommand,
@@ -55,15 +67,7 @@ export async function runTranslateCommand(
   const { values, signal } = ctx;
   switch (subcommand) {
     case "translate-plan": {
-      const parsedMode =
-        values.mode === undefined
-          ? undefined
-          : isTranslationMode(values.mode)
-            ? values.mode
-            : fail(
-                "ARGUMENT_CONFLICT",
-                "--mode must be bilingual or target-only",
-              );
+      const parsedMode = parseTranslationMode(values.mode);
       const budget = parsePositiveInt(values["token-budget"], "--token-budget");
       return {
         output: await createTranslationPlan(
@@ -121,12 +125,7 @@ export async function runTranslateCommand(
         }),
       };
     case "translate-build": {
-      const parsedStyle =
-        values.style === undefined
-          ? undefined
-          : isTranslationStyle(values.style)
-            ? values.style
-            : fail("ARGUMENT_CONFLICT", "--style must be paired or plain");
+      const parsedStyle = parseTranslationStyle(values.style);
       return {
         output: await buildBilingualEpub(
           file,

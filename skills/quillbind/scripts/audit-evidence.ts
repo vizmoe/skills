@@ -1,5 +1,5 @@
 import { object, strings } from "./tag-vocabulary.ts";
-import type { BilingualTranslationRules, PdfRules } from "./rules.ts";
+import type { PdfRules } from "./rules.ts";
 import {
   formatUnknownValue,
   readEvidenceJson,
@@ -58,6 +58,85 @@ function auditFrontmatterSpineOrder(
   return [];
 }
 
+const SHA256_RE = /^[a-f0-9]{64}$/u;
+
+function isValidSha256(value: unknown): value is string {
+  return typeof value === "string" && SHA256_RE.test(value);
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function trimmedString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function isValidPdfVerificationEnvelope(v: Record<string, unknown>): boolean {
+  return (
+    v.kind === "quillbind-pdf-verification" &&
+    typeof v.verifierId === "string" &&
+    Boolean(v.verifierId.trim()) &&
+    Array.isArray(v.pages)
+  );
+}
+
+function auditPdfVerificationPage(
+  rawPage: unknown,
+  label: string,
+  verifiedPages: Set<number>,
+): AuditIssue[] {
+  if (!object(rawPage) || typeof rawPage.page !== "number") {
+    return [
+      {
+        code: "PDF_EVIDENCE_INVALID",
+        item: label,
+        role: "verificationReport.pages",
+      },
+    ];
+  }
+  const issues: AuditIssue[] = [];
+  const pageNum = rawPage.page;
+  const tBy = trimmedString(rawPage.transcribedBy);
+  const vBy = trimmedString(rawPage.verifiedBy);
+  if (!tBy || !vBy || tBy === vBy) {
+    issues.push({
+      code: "PDF_SELF_APPROVAL_FORBIDDEN",
+      item: label,
+      page: pageNum,
+    });
+  }
+  if (
+    !isValidSha256(rawPage.renderSha256) ||
+    !isValidSha256(rawPage.contentSha256)
+  ) {
+    issues.push({
+      code: "PDF_VERIFICATION_HASH_INVALID",
+      item: label,
+      page: pageNum,
+    });
+  }
+  if (Array.isArray(rawPage.unresolved) && rawPage.unresolved.length > 0) {
+    issues.push({
+      code: "PDF_UNRESOLVED_ITEMS",
+      item: label,
+      page: pageNum,
+      count: rawPage.unresolved.length,
+    });
+  }
+  if (rawPage.status === "verified") {
+    verifiedPages.add(pageNum);
+  } else {
+    issues.push({
+      code: "PDF_PAGE_NOT_VERIFIED",
+      item: label,
+      page: pageNum,
+      status: rawPage.status,
+    });
+  }
+  return issues;
+}
+
 async function auditPdfVerificationEvidence(
   verPath: unknown,
   label: string,
@@ -91,12 +170,7 @@ async function auditPdfVerificationEvidence(
     });
   }
   const v = loaded.value;
-  if (
-    v.kind !== "quillbind-pdf-verification" ||
-    typeof v.verifierId !== "string" ||
-    !v.verifierId.trim() ||
-    !Array.isArray(v.pages)
-  ) {
+  if (!isValidPdfVerificationEnvelope(v)) {
     return [
       ...issues,
       invalidPdfEvidence(label, "verificationReport", verPath),
@@ -111,59 +185,8 @@ async function auditPdfVerificationEvidence(
     });
   }
   const verifiedPages = new Set<number>();
-  for (const rawPage of v.pages) {
-    if (!object(rawPage) || typeof rawPage.page !== "number") {
-      issues.push({
-        code: "PDF_EVIDENCE_INVALID",
-        item: label,
-        role: "verificationReport.pages",
-      });
-      continue;
-    }
-    const pageNum = rawPage.page;
-    const tBy =
-      typeof rawPage.transcribedBy === "string"
-        ? rawPage.transcribedBy.trim()
-        : "";
-    const vBy =
-      typeof rawPage.verifiedBy === "string" ? rawPage.verifiedBy.trim() : "";
-    if (!tBy || !vBy || tBy === vBy) {
-      issues.push({
-        code: "PDF_SELF_APPROVAL_FORBIDDEN",
-        item: label,
-        page: pageNum,
-      });
-    }
-    if (
-      typeof rawPage.renderSha256 !== "string" ||
-      !/^[a-f0-9]{64}$/u.test(rawPage.renderSha256) ||
-      typeof rawPage.contentSha256 !== "string" ||
-      !/^[a-f0-9]{64}$/u.test(rawPage.contentSha256)
-    ) {
-      issues.push({
-        code: "PDF_VERIFICATION_HASH_INVALID",
-        item: label,
-        page: pageNum,
-      });
-    }
-    if (Array.isArray(rawPage.unresolved) && rawPage.unresolved.length > 0) {
-      issues.push({
-        code: "PDF_UNRESOLVED_ITEMS",
-        item: label,
-        page: pageNum,
-        count: rawPage.unresolved.length,
-      });
-    }
-    if (rawPage.status === "verified") {
-      verifiedPages.add(pageNum);
-    } else {
-      issues.push({
-        code: "PDF_PAGE_NOT_VERIFIED",
-        item: label,
-        page: pageNum,
-        status: rawPage.status,
-      });
-    }
+  for (const rawPage of v.pages as unknown[]) {
+    issues.push(...auditPdfVerificationPage(rawPage, label, verifiedPages));
   }
   const missing = requiredPages.filter((p) => !verifiedPages.has(p));
   if (missing.length > 0) {
@@ -171,6 +194,90 @@ async function auditPdfVerificationEvidence(
       code: "PDF_VERIFICATION_INCOMPLETE",
       item: label,
       missingPages: missing,
+    });
+  }
+  return issues;
+}
+
+function auditEnhanceOperations(
+  operations: unknown,
+  repPath: string,
+  label: string,
+  pdfRules: PdfRules,
+): AuditIssue[] {
+  if (!Array.isArray(operations)) {
+    return [invalidPdfEvidence(label, "enhanceReports.operations", repPath)];
+  }
+  const issues: AuditIssue[] = [];
+  for (const rawOp of operations) {
+    if (typeof rawOp !== "string") {
+      issues.push({
+        code: "FORBIDDEN_IMAGE_OPERATION",
+        item: label,
+        operation: rawOp,
+        path: repPath,
+      });
+      continue;
+    }
+    const opKey = rawOp.split(":")[0];
+    if (!pdfRules.imageOperations[opKey]?.allowed) {
+      issues.push({
+        code: "FORBIDDEN_IMAGE_OPERATION",
+        item: label,
+        operation: rawOp,
+        ruleKey: opKey,
+        path: repPath,
+      });
+    }
+  }
+  return issues;
+}
+
+async function auditSingleEnhanceReport(
+  repPath: string,
+  label: string,
+  pdfRules: PdfRules,
+): Promise<AuditIssue[]> {
+  const loaded = await readEvidenceJson(repPath);
+  if (!loaded.ok) {
+    return [invalidPdfEvidence(label, "enhanceReports", repPath)];
+  }
+  const rep = loaded.value;
+  const issues: AuditIssue[] = [];
+  if (
+    rep.mode !== "non-destructive-restoration" ||
+    rep.generativeRedraw !== false
+  ) {
+    issues.push({
+      code: "GENERATIVE_REDRAW_FORBIDDEN",
+      item: label,
+      path: repPath,
+    });
+  }
+  issues.push(
+    ...auditEnhanceOperations(rep.operations, repPath, label, pdfRules),
+  );
+  const outObj = object(rep.output) ? rep.output : null;
+  const [outCheck, cmpCheck] = await Promise.all([
+    verifyDiskFileSha256(outObj?.path, outObj?.sha256),
+    verifyDiskFileSha256(rep.comparisonImage, rep.comparisonImageSha256),
+  ]);
+  if (outCheck !== "ok") {
+    issues.push({
+      code: "ENHANCE_OUTPUT_HASH_MISMATCH",
+      item: label,
+      path: outObj?.path ?? repPath,
+      reason: outCheck,
+    });
+  }
+  if (cmpCheck !== "ok") {
+    issues.push({
+      code:
+        cmpCheck === "missing"
+          ? "ENHANCE_COMPARISON_MISSING"
+          : "ENHANCE_COMPARISON_HASH_MISMATCH",
+      item: label,
+      path: rep.comparisonImage ?? repPath,
     });
   }
   return issues;
@@ -187,92 +294,238 @@ async function auditPdfEnhanceEvidence(
       { code: "PDF_EVIDENCE_INVALID", item: label, role: "enhanceReports" },
     ];
   }
+  const issueGroups = await Promise.all(
+    enhancePaths.map((repPath) =>
+      auditSingleEnhanceReport(repPath, label, pdfRules),
+    ),
+  );
+  return issueGroups.flat();
+}
+
+interface PdfReportHashCheck {
+  role: string;
+  label: string;
+  sourceSha: unknown;
+  outputPath: unknown;
+  outputSha: unknown;
+  expectedSourceSha: string | undefined;
+  expectedFinalSha: string | undefined;
+}
+
+async function auditPdfReportHashes(
+  hashCheck: PdfReportHashCheck,
+): Promise<AuditIssue[]> {
   const issues: AuditIssue[] = [];
-  for (const repPath of enhancePaths) {
-    const loaded = await readEvidenceJson(repPath);
-    if (!loaded.ok) {
-      issues.push(invalidPdfEvidence(label, "enhanceReports", repPath));
-      continue;
-    }
-    const rep = loaded.value;
-    if (
-      rep.mode !== "non-destructive-restoration" ||
-      rep.generativeRedraw !== false
-    ) {
-      issues.push({
-        code: "GENERATIVE_REDRAW_FORBIDDEN",
-        item: label,
-        path: repPath,
-      });
-    }
-    if (!Array.isArray(rep.operations)) {
-      issues.push(
-        invalidPdfEvidence(label, "enhanceReports.operations", repPath),
-      );
-    } else {
-      for (const rawOp of rep.operations) {
-        if (typeof rawOp !== "string") {
-          issues.push({
-            code: "FORBIDDEN_IMAGE_OPERATION",
-            item: label,
-            operation: rawOp,
-            path: repPath,
-          });
-          continue;
-        }
-        const opKey = rawOp.split(":")[0];
-        if (!pdfRules.imageOperations[opKey]?.allowed) {
-          issues.push({
-            code: "FORBIDDEN_IMAGE_OPERATION",
-            item: label,
-            operation: rawOp,
-            ruleKey: opKey,
-            path: repPath,
-          });
-        }
-      }
-    }
-    const outObj = object(rep.output) ? rep.output : null;
-    const outCheck = await verifyDiskFileSha256(outObj?.path, outObj?.sha256);
-    if (outCheck !== "ok") {
-      issues.push({
-        code: "ENHANCE_OUTPUT_HASH_MISMATCH",
-        item: label,
-        path: outObj?.path ?? repPath,
-        reason: outCheck,
-      });
-    }
-    const cmpCheck = await verifyDiskFileSha256(
-      rep.comparisonImage,
-      rep.comparisonImageSha256,
-    );
-    if (cmpCheck !== "ok") {
-      issues.push({
-        code:
-          cmpCheck === "missing"
-            ? "ENHANCE_COMPARISON_MISSING"
-            : "ENHANCE_COMPARISON_HASH_MISMATCH",
-        item: label,
-        path: rep.comparisonImage ?? repPath,
-      });
+  if (
+    hashCheck.expectedSourceSha &&
+    hashCheck.sourceSha !== hashCheck.expectedSourceSha
+  ) {
+    issues.push({
+      code: "PDF_REPORT_SOURCE_MISMATCH",
+      item: hashCheck.label,
+      role: hashCheck.role,
+    });
+  }
+  if (
+    hashCheck.expectedFinalSha &&
+    hashCheck.outputSha !== hashCheck.expectedFinalSha
+  ) {
+    issues.push({
+      code: "PDF_REPORT_OUTPUT_MISMATCH",
+      item: hashCheck.label,
+      role: hashCheck.role,
+    });
+  }
+  const outDisk = await verifyDiskFileSha256(
+    hashCheck.outputPath,
+    hashCheck.outputSha,
+  );
+  if (outDisk !== "ok") {
+    issues.push({
+      code: "PDF_REPORT_OUTPUT_MISMATCH",
+      item: hashCheck.label,
+      role: hashCheck.role,
+      reason: outDisk,
+    });
+  }
+  return issues;
+}
+
+function extractPdfVerificationMeta(rep: Record<string, unknown>): {
+  pages: number[];
+  fileSha: string | undefined;
+} {
+  const verObj = object(rep.verification) ? rep.verification : null;
+  if (!verObj) {
+    return { pages: [], fileSha: undefined };
+  }
+  const pages = Array.isArray(verObj.pagesRequiringVerification)
+    ? verObj.pagesRequiringVerification.filter(
+        (p): p is number => typeof p === "number",
+      )
+    : [];
+  return {
+    pages,
+    fileSha: optionalString(verObj.verificationFileSha256),
+  };
+}
+
+function auditFigureProvenance(raw: unknown, label: string): AuditIssue[] {
+  if (!Array.isArray(raw)) return [];
+  const issues: AuditIssue[] = [];
+  for (const prov of raw) {
+    if (object(prov) && prov.generativeRedraw !== false) {
+      issues.push({ code: "GENERATIVE_REDRAW_FORBIDDEN", item: label });
     }
   }
   return issues;
 }
 
-export async function auditItemPdfEvidence(
-  item: Record<string, unknown>,
-  sourceObj: Record<string, unknown>,
-  label: string,
+function auditPdfImportStructure(
+  rep: Record<string, unknown>,
   pdfRules: PdfRules,
-): Promise<AuditIssue[]> {
+  label: string,
+): AuditIssue[] {
   const issues: AuditIssue[] = [];
-  const expectedSourceSha =
-    typeof sourceObj.sha256 === "string" ? sourceObj.sha256 : undefined;
-  const finalObj = object(item.final) ? item.final : null;
-  const expectedFinalSha =
-    typeof finalObj?.sha256 === "string" ? finalObj.sha256 : undefined;
+  const valObj = object(rep.validation) ? rep.validation : null;
+  if (valObj?.status !== "pass") {
+    issues.push({ code: "PDF_EPUB_VALIDATION_FAILED", item: label });
+  }
+  issues.push(
+    ...auditFrontmatterSpineOrder(rep.frontmatterSpine, pdfRules, label),
+  );
+  const tocHrefs = Array.isArray(rep.tocHrefs) ? rep.tocHrefs : [];
+  const hasColophonInToc = tocHrefs.some(
+    (href) => typeof href === "string" && href.includes("colophon.xhtml"),
+  );
+  if (rep.colophonExcludedFromToc !== true || hasColophonInToc) {
+    issues.push({ code: "COLOPHON_IN_TOC", item: label });
+  }
+  issues.push(...auditFigureProvenance(rep.figureProvenance, label));
+  return issues;
+}
 
+async function auditPdfImportReport(
+  reportPath: string,
+  expectedSourceSha: string | undefined,
+  expectedFinalSha: string | undefined,
+  pdfRules: PdfRules,
+  label: string,
+): Promise<{
+  issues: AuditIssue[];
+  loadedImportRep: Record<string, unknown> | null;
+  requiredPages: number[];
+  verificationFileSha: string | undefined;
+}> {
+  const loaded = await readEvidenceJson(reportPath);
+  if (!loaded.ok) {
+    return {
+      issues: [invalidPdfEvidence(label, "pdfImportReport", reportPath)],
+      loadedImportRep: null,
+      requiredPages: [],
+      verificationFileSha: undefined,
+    };
+  }
+  const rep = loaded.value;
+  const issues: AuditIssue[] = [];
+  if (rep.operation !== "pdf-to-epub" || rep.status !== "pass") {
+    issues.push(invalidPdfEvidence(label, "pdfImportReport", reportPath));
+  }
+  if (
+    object(rep.qaEvidence) &&
+    typeof rep.qaEvidence.outputSha256 === "string" &&
+    typeof rep.outputSha256 === "string" &&
+    rep.qaEvidence.outputSha256 !== rep.outputSha256
+  ) {
+    issues.push({
+      code: "QA_REUSE_HASH_MISMATCH",
+      item: label,
+      expected: rep.outputSha256,
+      actual: rep.qaEvidence.outputSha256,
+    });
+  }
+  issues.push(
+    ...(await auditPdfReportHashes({
+      role: "pdfImportReport",
+      label,
+      sourceSha: rep.sourceSha256,
+      outputPath: rep.output,
+      outputSha: rep.outputSha256,
+      expectedSourceSha,
+      expectedFinalSha,
+    })),
+    ...auditPdfImportStructure(rep, pdfRules, label),
+  );
+  const verMeta = extractPdfVerificationMeta(rep);
+  return {
+    issues,
+    loadedImportRep: rep,
+    requiredPages: verMeta.pages,
+    verificationFileSha: verMeta.fileSha,
+  };
+}
+
+async function auditPdfRepairReport(
+  reportPath: string,
+  expectedSourceSha: string | undefined,
+  expectedFinalSha: string | undefined,
+  label: string,
+): Promise<{
+  issues: AuditIssue[];
+  requiredPages: number[];
+  verificationFileSha: string | undefined;
+}> {
+  const loaded = await readEvidenceJson(reportPath);
+  if (!loaded.ok) {
+    return {
+      issues: [invalidPdfEvidence(label, "pdfRepairReport", reportPath)],
+      requiredPages: [],
+      verificationFileSha: undefined,
+    };
+  }
+  const rep = loaded.value;
+  const issues: AuditIssue[] = [];
+  if (rep.operation !== "pdf-repair-ocr" || rep.status !== "pass") {
+    issues.push(invalidPdfEvidence(label, "pdfRepairReport", reportPath));
+  }
+  const repSrc = object(rep.source) ? rep.source : null;
+  const repOut = object(rep.output) ? rep.output : null;
+  issues.push(
+    ...(await auditPdfReportHashes({
+      role: "pdfRepairReport",
+      label,
+      sourceSha: repSrc?.sha256,
+      outputPath: repOut?.path,
+      outputSha: repOut?.sha256,
+      expectedSourceSha,
+      expectedFinalSha,
+    })),
+  );
+  if (rep.incrementalUpdate !== true) {
+    issues.push({ code: "PDF_REPAIR_NOT_INCREMENTAL", item: label });
+  }
+  if (rep.ocrLayerVerified !== true) {
+    issues.push({ code: "PDF_OCR_LAYER_UNVERIFIED", item: label });
+  }
+  const imgs = object(rep.preservedImageStreams)
+    ? rep.preservedImageStreams
+    : null;
+  if (imgs?.verifiedBitIdentical !== true) {
+    issues.push({ code: "PDF_IMAGE_STREAM_MUTATED", item: label });
+  }
+  const verMeta = extractPdfVerificationMeta(rep);
+  return {
+    issues,
+    requiredPages: verMeta.pages,
+    verificationFileSha: verMeta.fileSha,
+  };
+}
+
+function auditMissingPdfEvidenceReports(
+  item: Record<string, unknown>,
+  label: string,
+): AuditIssue[] {
+  const issues: AuditIssue[] = [];
   if (
     item.pdfConversion !== undefined &&
     typeof item.pdfImportReport !== "string"
@@ -293,169 +546,54 @@ export async function auditItemPdfEvidence(
       role: "pdfRepairReport",
     });
   }
+  return issues;
+}
+
+export async function auditItemPdfEvidence(
+  item: Record<string, unknown>,
+  sourceObj: Record<string, unknown>,
+  label: string,
+  pdfRules: PdfRules,
+): Promise<AuditIssue[]> {
+  const expectedSourceSha = optionalString(sourceObj.sha256);
+  const finalObj = object(item.final) ? item.final : null;
+  const expectedFinalSha = optionalString(finalObj?.sha256);
+  const issues = auditMissingPdfEvidenceReports(item, label);
 
   let requiredVerificationPages: number[] = [];
   let expectedVerificationFileSha: string | undefined;
   let loadedImportRep: Record<string, unknown> | null = null;
 
   if (typeof item.pdfImportReport === "string") {
-    const loaded = await readEvidenceJson(item.pdfImportReport);
-    if (!loaded.ok) {
-      issues.push(
-        invalidPdfEvidence(label, "pdfImportReport", item.pdfImportReport),
-      );
-    } else {
-      const rep = loaded.value;
-      loadedImportRep = rep;
-      if (rep.operation !== "pdf-to-epub" || rep.status !== "pass") {
-        issues.push(
-          invalidPdfEvidence(label, "pdfImportReport", item.pdfImportReport),
-        );
-      }
-      if (
-        object(rep.qaEvidence) &&
-        typeof rep.qaEvidence.outputSha256 === "string" &&
-        typeof rep.outputSha256 === "string" &&
-        rep.qaEvidence.outputSha256 !== rep.outputSha256
-      ) {
-        issues.push({
-          code: "QA_REUSE_HASH_MISMATCH",
-          item: label,
-          expected: rep.outputSha256,
-          actual: rep.qaEvidence.outputSha256,
-        });
-      }
-      if (expectedSourceSha && rep.sourceSha256 !== expectedSourceSha) {
-        issues.push({
-          code: "PDF_REPORT_SOURCE_MISMATCH",
-          item: label,
-          role: "pdfImportReport",
-        });
-      }
-      if (expectedFinalSha && rep.outputSha256 !== expectedFinalSha) {
-        issues.push({
-          code: "PDF_REPORT_OUTPUT_MISMATCH",
-          item: label,
-          role: "pdfImportReport",
-        });
-      }
-      const outDisk = await verifyDiskFileSha256(rep.output, rep.outputSha256);
-      if (outDisk !== "ok") {
-        issues.push({
-          code: "PDF_REPORT_OUTPUT_MISMATCH",
-          item: label,
-          role: "pdfImportReport",
-          reason: outDisk,
-        });
-      }
-      const valObj = object(rep.validation) ? rep.validation : null;
-      if (valObj?.status !== "pass") {
-        issues.push({ code: "PDF_EPUB_VALIDATION_FAILED", item: label });
-      }
-      issues.push(
-        ...auditFrontmatterSpineOrder(rep.frontmatterSpine, pdfRules, label),
-      );
-      const tocHrefs = Array.isArray(rep.tocHrefs) ? rep.tocHrefs : [];
-      if (
-        rep.colophonExcludedFromToc !== true ||
-        tocHrefs.some(
-          (href) => typeof href === "string" && href.includes("colophon.xhtml"),
-        )
-      ) {
-        issues.push({ code: "COLOPHON_IN_TOC", item: label });
-      }
-      if (Array.isArray(rep.figureProvenance)) {
-        for (const prov of rep.figureProvenance) {
-          if (object(prov) && prov.generativeRedraw !== false) {
-            issues.push({ code: "GENERATIVE_REDRAW_FORBIDDEN", item: label });
-          }
-        }
-      }
-      const verObj = object(rep.verification) ? rep.verification : null;
-      if (verObj && Array.isArray(verObj.pagesRequiringVerification)) {
-        requiredVerificationPages = [
-          ...new Set([
-            ...requiredVerificationPages,
-            ...verObj.pagesRequiringVerification.filter(
-              (p): p is number => typeof p === "number",
-            ),
-          ]),
-        ];
-      }
-      if (verObj && typeof verObj.verificationFileSha256 === "string") {
-        expectedVerificationFileSha = verObj.verificationFileSha256;
-      }
-    }
+    const importRes = await auditPdfImportReport(
+      item.pdfImportReport,
+      expectedSourceSha,
+      expectedFinalSha,
+      pdfRules,
+      label,
+    );
+    issues.push(...importRes.issues);
+    loadedImportRep = importRes.loadedImportRep;
+    requiredVerificationPages = [...new Set(importRes.requiredPages)];
+    expectedVerificationFileSha = importRes.verificationFileSha;
   }
 
   if (typeof item.pdfRepairReport === "string") {
-    const loaded = await readEvidenceJson(item.pdfRepairReport);
-    if (!loaded.ok) {
-      issues.push(
-        invalidPdfEvidence(label, "pdfRepairReport", item.pdfRepairReport),
-      );
-    } else {
-      const rep = loaded.value;
-      if (rep.operation !== "pdf-repair-ocr" || rep.status !== "pass") {
-        issues.push(
-          invalidPdfEvidence(label, "pdfRepairReport", item.pdfRepairReport),
-        );
-      }
-      const repSrc = object(rep.source) ? rep.source : null;
-      const repOut = object(rep.output) ? rep.output : null;
-      if (expectedSourceSha && repSrc?.sha256 !== expectedSourceSha) {
-        issues.push({
-          code: "PDF_REPORT_SOURCE_MISMATCH",
-          item: label,
-          role: "pdfRepairReport",
-        });
-      }
-      if (expectedFinalSha && repOut?.sha256 !== expectedFinalSha) {
-        issues.push({
-          code: "PDF_REPORT_OUTPUT_MISMATCH",
-          item: label,
-          role: "pdfRepairReport",
-        });
-      }
-      const outDisk = await verifyDiskFileSha256(repOut?.path, repOut?.sha256);
-      if (outDisk !== "ok") {
-        issues.push({
-          code: "PDF_REPORT_OUTPUT_MISMATCH",
-          item: label,
-          role: "pdfRepairReport",
-          reason: outDisk,
-        });
-      }
-      if (rep.incrementalUpdate !== true) {
-        issues.push({ code: "PDF_REPAIR_NOT_INCREMENTAL", item: label });
-      }
-      if (rep.ocrLayerVerified !== true) {
-        issues.push({ code: "PDF_OCR_LAYER_UNVERIFIED", item: label });
-      }
-      const imgs = object(rep.preservedImageStreams)
-        ? rep.preservedImageStreams
-        : null;
-      if (imgs?.verifiedBitIdentical !== true) {
-        issues.push({ code: "PDF_IMAGE_STREAM_MUTATED", item: label });
-      }
-      const verObj = object(rep.verification) ? rep.verification : null;
-      if (verObj && Array.isArray(verObj.pagesRequiringVerification)) {
-        requiredVerificationPages = [
-          ...new Set([
-            ...requiredVerificationPages,
-            ...verObj.pagesRequiringVerification.filter(
-              (p): p is number => typeof p === "number",
-            ),
-          ]),
-        ];
-      }
-      if (
-        !expectedVerificationFileSha &&
-        verObj &&
-        typeof verObj.verificationFileSha256 === "string"
-      ) {
-        expectedVerificationFileSha = verObj.verificationFileSha256;
-      }
+    const repairRes = await auditPdfRepairReport(
+      item.pdfRepairReport,
+      expectedSourceSha,
+      expectedFinalSha,
+      label,
+    );
+    issues.push(...repairRes.issues);
+    requiredVerificationPages = [
+      ...new Set([...requiredVerificationPages, ...repairRes.requiredPages]),
+    ];
+    if (
+      !expectedVerificationFileSha &&
+      repairRes.verificationFileSha !== undefined
+    ) {
+      expectedVerificationFileSha = repairRes.verificationFileSha;
     }
   }
 
@@ -482,210 +620,5 @@ export async function auditItemPdfEvidence(
       label,
     )),
   );
-  return issues;
-}
-
-async function auditTranslationVerificationEvidence(
-  verPath: unknown,
-  label: string,
-  expectedSourceSha: string | undefined,
-  expectedPlanSha: string | undefined,
-  expectedVerSha: string | undefined,
-): Promise<AuditIssue[]> {
-  if (typeof verPath !== "string") {
-    return [{ code: "TRANSLATION_VERIFICATION_MISSING", item: label }];
-  }
-  const loaded = await readEvidenceJson(verPath);
-  if (!loaded.ok) {
-    return [
-      {
-        code: "TRANSLATION_VERIFICATION_INVALID",
-        item: label,
-        path: verPath,
-      },
-    ];
-  }
-  const issues: AuditIssue[] = [];
-  if (expectedVerSha && loaded.sha256 !== expectedVerSha) {
-    issues.push({
-      code: "TRANSLATION_VERIFICATION_HASH_MISMATCH",
-      item: label,
-      path: verPath,
-    });
-  }
-  const ver = loaded.value;
-  if (
-    ver.kind !== "quillbind-translation-verification" ||
-    typeof ver.verifierId !== "string" ||
-    !ver.verifierId.trim() ||
-    !Array.isArray(ver.shards) ||
-    ver.shards.length === 0
-  ) {
-    issues.push({
-      code: "TRANSLATION_VERIFICATION_INVALID",
-      item: label,
-      path: verPath,
-    });
-    return issues;
-  }
-  if (expectedSourceSha && ver.sourceSha256 !== expectedSourceSha) {
-    issues.push({
-      code: "TRANSLATION_VERIFICATION_SOURCE_MISMATCH",
-      item: label,
-      path: verPath,
-    });
-  }
-  if (expectedPlanSha && ver.planSha256 !== expectedPlanSha) {
-    issues.push({
-      code: "TRANSLATION_VERIFICATION_PLAN_MISMATCH",
-      item: label,
-      path: verPath,
-    });
-  }
-  for (const rawShard of ver.shards) {
-    if (!object(rawShard)) {
-      issues.push({
-        code: "TRANSLATION_VERIFICATION_INVALID",
-        item: label,
-        path: verPath,
-      });
-      continue;
-    }
-    const shardId =
-      typeof rawShard.shardId === "string" ? rawShard.shardId : "unknown";
-    if (
-      typeof rawShard.translatedBy === "string" &&
-      (rawShard.verifiedBy === rawShard.translatedBy ||
-        ver.verifierId === rawShard.translatedBy)
-    ) {
-      issues.push({
-        code: "TRANSLATION_SELF_APPROVAL_FORBIDDEN",
-        item: label,
-        shardId,
-      });
-    }
-    if (rawShard.status !== "verified") {
-      issues.push({
-        code: "TRANSLATION_SHARD_UNVERIFIED",
-        item: label,
-        shardId,
-      });
-    }
-    if (Array.isArray(rawShard.unresolved) && rawShard.unresolved.length > 0) {
-      issues.push({
-        code: "TRANSLATION_UNRESOLVED_ITEMS",
-        item: label,
-        shardId,
-      });
-    }
-  }
-  return issues;
-}
-
-export async function auditItemTranslationEvidence(
-  item: Record<string, unknown>,
-  sourceObj: Record<string, unknown>,
-  label: string,
-  translationRules: BilingualTranslationRules,
-): Promise<AuditIssue[]> {
-  const issues: AuditIssue[] = [];
-  const expectedSourceSha =
-    typeof sourceObj.sha256 === "string" ? sourceObj.sha256 : undefined;
-  const finalObj = object(item.final) ? item.final : null;
-  const expectedFinalSha =
-    typeof finalObj?.sha256 === "string" ? finalObj.sha256 : undefined;
-
-  if (
-    item.bilingualTranslation !== undefined &&
-    typeof item.translationReport !== "string"
-  ) {
-    issues.push({
-      code: "TRANSLATION_EVIDENCE_REPORT_MISSING",
-      item: label,
-      role: "translationReport",
-    });
-  }
-  if (typeof item.translationReport !== "string") {
-    if (item.translationVerificationReport !== undefined) {
-      issues.push(
-        ...(await auditTranslationVerificationEvidence(
-          item.translationVerificationReport,
-          label,
-          expectedSourceSha,
-          undefined,
-          undefined,
-        )),
-      );
-    }
-    return issues;
-  }
-
-  const loaded = await readEvidenceJson(item.translationReport);
-  if (!loaded.ok) {
-    issues.push({
-      code: "TRANSLATION_EVIDENCE_INVALID",
-      item: label,
-      path: item.translationReport,
-    });
-    return issues;
-  }
-  const rep = loaded.value;
-  if (rep.operation !== "epub-translate-build" || rep.status !== "pass") {
-    issues.push({
-      code: "TRANSLATION_EVIDENCE_INVALID",
-      item: label,
-      path: item.translationReport,
-    });
-  }
-  if (expectedSourceSha && rep.sourceSha256 !== expectedSourceSha) {
-    issues.push({
-      code: "TRANSLATION_REPORT_SOURCE_MISMATCH",
-      item: label,
-      path: item.translationReport,
-    });
-  }
-  if (expectedFinalSha && rep.outputSha256 !== expectedFinalSha) {
-    issues.push({
-      code: "TRANSLATION_REPORT_OUTPUT_MISMATCH",
-      item: label,
-      path: item.translationReport,
-    });
-  }
-  const outDisk = await verifyDiskFileSha256(rep.output, rep.outputSha256);
-  if (outDisk !== "ok") {
-    issues.push({
-      code: "TRANSLATION_REPORT_OUTPUT_MISMATCH",
-      item: label,
-      path: item.translationReport,
-      reason: outDisk,
-    });
-  }
-  if (rep.reproducible !== true) {
-    issues.push({ code: "TRANSLATION_NOT_REPRODUCIBLE", item: label });
-  }
-  const valObj = object(rep.validation) ? rep.validation : null;
-  if (valObj?.status !== "pass") {
-    issues.push({ code: "TRANSLATION_VALIDATION_FAILED", item: label });
-  }
-  const verObj = object(rep.verification) ? rep.verification : null;
-  const expectedVerSha =
-    verObj && typeof verObj.verificationFileSha256 === "string"
-      ? verObj.verificationFileSha256
-      : undefined;
-  const expectedPlanSha =
-    typeof rep.planSha256 === "string" ? rep.planSha256 : undefined;
-  if (
-    translationRules.rules["independent-verification"] === "verifier-required"
-  ) {
-    issues.push(
-      ...(await auditTranslationVerificationEvidence(
-        item.translationVerificationReport,
-        label,
-        expectedSourceSha,
-        expectedPlanSha,
-        expectedVerSha,
-      )),
-    );
-  }
   return issues;
 }

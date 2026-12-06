@@ -24,7 +24,7 @@ export const sha256 = (bytes: Uint8Array): string =>
 export const readJson = async <T>(file: string): Promise<T> =>
   JSON.parse(await fs.readFile(file, "utf8")) as T;
 
-export const json = async (file: string, value: unknown): Promise<void> =>
+export const json = (file: string, value: unknown): Promise<void> =>
   fs.writeFile(file, JSON.stringify(value, null, 2) + "\n");
 
 export interface TraceEntry {

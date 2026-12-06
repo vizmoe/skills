@@ -21,6 +21,12 @@ interface InstalledRecord {
 
 const RECORD = "installed.json";
 
+function compareCodeUnit(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 async function readRecord(directory: string): Promise<InstalledRecord> {
   return readJson<InstalledRecord>(path.join(directory, RECORD)).catch(
     () => ({}),
@@ -142,7 +148,7 @@ export async function installPinnedTools(options: {
 
   const pruned = (await fs.readdir(directory))
     .filter((name) => isStale(name, lock))
-    .sort();
+    .sort(compareCodeUnit);
   await Promise.all(
     pruned.map((name) =>
       fs.rm(path.join(directory, name), { recursive: true, force: true }),
@@ -237,7 +243,7 @@ export async function ensurePinnedBrowser(options: {
   if (options.pruneBrowsers && (await exists(options.browsersDir))) {
     const entries = (await fs.readdir(options.browsersDir))
       .filter((name) => isStaleBrowserDir(name, spec.revision, spec.onlyShell))
-      .sort();
+      .sort(compareCodeUnit);
     await Promise.all(
       entries.map((name) =>
         fs.rm(path.join(options.browsersDir, name), {

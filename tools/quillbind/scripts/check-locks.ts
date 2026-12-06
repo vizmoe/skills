@@ -207,11 +207,14 @@ for (const entry of registry.sources) {
   }
   registeredUrls.add(entry.url);
 }
-for (const codeFile of [
+const citedFiles = [
   "packages/core/src/standards.ts",
   "packages/core/src/compatibility.ts",
-]) {
-  const source = await read(codeFile);
+];
+const citedSources = await Promise.all(
+  citedFiles.map(async (codeFile) => [codeFile, await read(codeFile)] as const),
+);
+for (const [codeFile, source] of citedSources) {
   for (const match of source.matchAll(/https:\/\/[^\s"'`]+/gu)) {
     assert.ok(
       registeredUrls.has(match[0]),

@@ -80,38 +80,47 @@ function compactPayload(value: unknown): unknown {
   return out;
 }
 
+async function runFastInspect(ctx: CliContext): Promise<CommandResult> {
+  const { command, subcommand, third, values } = ctx;
+  const file = command === "inspect" ? subcommand : third;
+  if (!file) fail("ARGUMENT_REQUIRED", "Missing EPUB file");
+  const [{ inspectEpub }, { formatInspection, inspectionSummary }] =
+    await Promise.all([
+      import("@quillbind/core/validate"),
+      import("@quillbind/core/inspection"),
+    ]);
+  const inspection = await inspectEpub(file);
+  return {
+    output:
+      values.summary || values.compact
+        ? inspectionSummary(inspection)
+        : inspection,
+    humanOutput: formatInspection(inspection),
+  };
+}
+
+async function runFastValidate(ctx: CliContext): Promise<CommandResult> {
+  if (!ctx.subcommand) fail("ARGUMENT_REQUIRED", "Missing EPUB file");
+  const { validateEpub } = await import("@quillbind/core/validate");
+  return {
+    output: await validateEpub(ctx.subcommand, {
+      reports: ctx.values.reports,
+      signal: ctx.signal,
+    }),
+  };
+}
+
 async function dispatch(ctx: CliContext): Promise<CommandResult> {
-  const { command, subcommand, third, values, signal } = ctx;
+  const { command, subcommand } = ctx;
   // Fast lightweight paths that avoid importing heavy Playwright/Shiki/Sharp/MathJax bundles.
   if (
     command === "inspect" ||
     (command === "epub" && subcommand === "inspect")
   ) {
-    const file = command === "inspect" ? subcommand : third;
-    if (!file) fail("ARGUMENT_REQUIRED", "Missing EPUB file");
-    const [{ inspectEpub }, { formatInspection, inspectionSummary }] =
-      await Promise.all([
-        import("@quillbind/core/validate"),
-        import("@quillbind/core/inspection"),
-      ]);
-    const inspection = await inspectEpub(file);
-    return {
-      output:
-        values.summary || values.compact
-          ? inspectionSummary(inspection)
-          : inspection,
-      humanOutput: formatInspection(inspection),
-    };
+    return runFastInspect(ctx);
   }
   if (command === "validate") {
-    if (!subcommand) fail("ARGUMENT_REQUIRED", "Missing EPUB file");
-    const { validateEpub } = await import("@quillbind/core/validate");
-    return {
-      output: await validateEpub(subcommand, {
-        reports: values.reports,
-        signal,
-      }),
-    };
+    return runFastValidate(ctx);
   }
   if (command && AUTHORING_COMMANDS.has(command)) {
     const { isAuthoringCommand, runAuthoringCommand } =

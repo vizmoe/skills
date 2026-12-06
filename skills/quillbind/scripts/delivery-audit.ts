@@ -26,16 +26,16 @@ import {
   writeExclusiveText,
   type AuditIssue,
   type CodedError,
+  type WriteJsonOptions,
 } from "./audit-shared.ts";
 import {
   auditCalibreSidecars,
   snapshotSidecars,
   verifyNamingPlan,
 } from "./audit-sidecars.ts";
-import {
-  auditItemPdfEvidence,
-  auditItemTranslationEvidence,
-} from "./audit-evidence.ts";
+import { auditItemPdfEvidence } from "./audit-evidence.ts";
+import { formatDeliveryMarkdown } from "./audit-markdown.ts";
+import { auditItemTranslationEvidence } from "./audit-translation.ts";
 import { auditItemImageLayoutEvidence } from "./audit-layout.ts";
 import {
   auditItemAuthorAndZhCnPolicy,
@@ -151,55 +151,47 @@ function auditItemWriteInvariants(
   return issues;
 }
 
-async function auditItemFileChain(
+interface DeliveryAuditContext {
+  reportWorkflow: string | undefined;
+  reportStatus: string;
+  statusRule: DeliveryStatusRule | undefined;
+  originalDispositions: Record<string, string>;
+  bibRules: BibliographyRules;
+  pdfRules: PdfRules;
+  translationRules: BilingualTranslationRules;
+  imageLayoutRules: ImageLayoutRules;
+  orgRules: OrganizationRules;
+}
+
+function asObjectOrNull(value: unknown): Record<string, unknown> | null {
+  return object(value) ? value : null;
+}
+
+function auditOriginalDispositionPreconditions(
   item: Record<string, unknown>,
-  sourceObj: Record<string, unknown>,
-  sourcePath: string,
+  hasValidFinalOutput: boolean,
   label: string,
   reportStatus: string,
-  statusRule: DeliveryStatusRule | undefined,
   originalDispositions: Record<string, string>,
-): Promise<AuditIssue[]> {
-  const finalObj = object(item.final) ? item.final : null;
-  const finalOutputsArr = Array.isArray(item.finalOutputs)
-    ? item.finalOutputs
-    : null;
-  const hasFinalOutput =
-    Boolean(item.final) ||
-    (finalOutputsArr !== null && finalOutputsArr.length > 0);
-  const backupObj = object(item.backup) ? item.backup : null;
-  const stagedObj = object(item.staged) ? item.staged : null;
-  const inPlace =
-    finalObj !== null &&
-    typeof finalObj.path === "string" &&
-    path.resolve(finalObj.path) === path.resolve(sourcePath);
-
-  const rawDisposition = item.originalDisposition;
+): { issues: AuditIssue[]; deletedAfterVerification: boolean } {
   const issues: AuditIssue[] = [];
+  const rawDisposition = item.originalDisposition;
   if (
-    item.finalOutputs !== undefined &&
-    (!finalOutputsArr || finalOutputsArr.length === 0)
+    rawDisposition !== undefined &&
+    (typeof rawDisposition !== "string" ||
+      !Object.hasOwn(originalDispositions, rawDisposition))
   ) {
-    issues.push({ code: "INVALID_FINAL_OUTPUTS", item: label });
-  }
-  if (rawDisposition !== undefined) {
-    if (
-      typeof rawDisposition !== "string" ||
-      !Object.hasOwn(originalDispositions, rawDisposition)
-    ) {
-      issues.push({
-        code: "UNKNOWN_ORIGINAL_DISPOSITION",
-        item: label,
-        disposition: formatUnknownValue(rawDisposition),
-      });
-    }
+    issues.push({
+      code: "UNKNOWN_ORIGINAL_DISPOSITION",
+      item: label,
+      disposition: formatUnknownValue(rawDisposition),
+    });
   }
   const deletedAfterVerification =
     rawDisposition === "deleted-after-verification";
   if (
     deletedAfterVerification &&
-    (reportStatus !== "completed" ||
-      (!finalObj && !(finalOutputsArr && finalOutputsArr.length > 0)))
+    (reportStatus !== "completed" || !hasValidFinalOutput)
   ) {
     issues.push({
       code: "ORIGINAL_DELETE_REQUIRES_COMPLETED",
@@ -207,7 +199,15 @@ async function auditItemFileChain(
       status: reportStatus,
     });
   }
+  return { issues, deletedAfterVerification };
+}
 
+function collectFileHashChecks(
+  item: Record<string, unknown>,
+  finalOutputsArr: unknown[] | null,
+  inPlace: boolean,
+  deletedAfterVerification: boolean,
+): Array<[string, unknown]> {
   const hashChecks: Array<[string, unknown]> = [];
   if (!inPlace && !deletedAfterVerification) {
     hashChecks.push(["source", item.source]);
@@ -222,7 +222,108 @@ async function auditItemFileChain(
       hashChecks.push([`finalOutputs[${i}]`, finalOutputsArr[i]]);
     }
   }
+  return hashChecks;
+}
 
+async function auditOrphanedConversionLocks(
+  resolvedSource: string,
+  label: string,
+): Promise<AuditIssue[]> {
+  const sourceDir = path.dirname(resolvedSource);
+  const lockPrefix = `${path.basename(resolvedSource)}.`;
+  const siblings = await fs.readdir(sourceDir).catch(() => []);
+  return siblings
+    .filter(
+      (entry) =>
+        entry.startsWith(lockPrefix) && entry.endsWith(".conversion.lock.json"),
+    )
+    .map((entry) => ({
+      code: "ORPHANED_CONVERSION_LOCK",
+      item: label,
+      path: path.join(sourceDir, entry),
+    }));
+}
+
+async function auditDeletedAfterVerification(
+  sourceObj: Record<string, unknown>,
+  sourcePath: string,
+  backupObj: Record<string, unknown> | null,
+  inPlace: boolean,
+  label: string,
+): Promise<AuditIssue[]> {
+  const issues: AuditIssue[] = [];
+  if (
+    typeof sourceObj.sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/u.test(sourceObj.sha256)
+  ) {
+    issues.push({ code: "INVALID_FILE_REF", item: label, role: "source" });
+  }
+  if (!inPlace) {
+    const resolvedSource = path.resolve(sourcePath);
+    if (await lstatIfExists(resolvedSource)) {
+      issues.push({
+        code: "ORIGINAL_NOT_DELETED",
+        item: label,
+        path: sourcePath,
+      });
+    }
+    issues.push(...(await auditOrphanedConversionLocks(resolvedSource, label)));
+    return issues;
+  }
+  if (
+    backupObj &&
+    typeof backupObj.path === "string" &&
+    (await lstatIfExists(path.resolve(backupObj.path)))
+  ) {
+    issues.push({
+      code: "BACKUP_NOT_DELETED",
+      item: label,
+      path: backupObj.path,
+    });
+  }
+  return issues;
+}
+
+async function auditItemFileChain(
+  item: Record<string, unknown>,
+  sourceObj: Record<string, unknown>,
+  sourcePath: string,
+  label: string,
+  context: DeliveryAuditContext,
+): Promise<AuditIssue[]> {
+  const finalObj = asObjectOrNull(item.final);
+  const finalOutputsArr = Array.isArray(item.finalOutputs)
+    ? item.finalOutputs
+    : null;
+  const hasFinalOutputs =
+    finalOutputsArr !== null && finalOutputsArr.length > 0;
+  const hasFinalOutput = Boolean(item.final) || hasFinalOutputs;
+  const backupObj = asObjectOrNull(item.backup);
+  const stagedObj = asObjectOrNull(item.staged);
+  const inPlace =
+    finalObj !== null &&
+    typeof finalObj.path === "string" &&
+    path.resolve(finalObj.path) === path.resolve(sourcePath);
+
+  const issues: AuditIssue[] = [];
+  if (item.finalOutputs !== undefined && !hasFinalOutputs) {
+    issues.push({ code: "INVALID_FINAL_OUTPUTS", item: label });
+  }
+  const dispositionCheck = auditOriginalDispositionPreconditions(
+    item,
+    finalObj !== null || hasFinalOutputs,
+    label,
+    context.reportStatus,
+    context.originalDispositions,
+  );
+  issues.push(...dispositionCheck.issues);
+
+  const hashChecks = collectFileHashChecks(
+    item,
+    finalOutputsArr,
+    inPlace,
+    dispositionCheck.deletedAfterVerification,
+  );
   const hashResults = await Promise.all(
     hashChecks.map(([role, ref]) => verifyFileRefHash(label, role, ref)),
   );
@@ -230,46 +331,16 @@ async function auditItemFileChain(
     ...hashResults.filter((issue): issue is AuditIssue => issue !== null),
   );
 
-  if (deletedAfterVerification) {
-    if (
-      typeof sourceObj.sha256 !== "string" ||
-      !/^[a-f0-9]{64}$/u.test(sourceObj.sha256)
-    ) {
-      issues.push({ code: "INVALID_FILE_REF", item: label, role: "source" });
-    }
-    if (!inPlace) {
-      const resolvedSource = path.resolve(sourcePath);
-      if (await lstatIfExists(resolvedSource)) {
-        issues.push({
-          code: "ORIGINAL_NOT_DELETED",
-          item: label,
-          path: sourcePath,
-        });
-      }
-      const sourceDir = path.dirname(resolvedSource);
-      const lockPrefix = `${path.basename(resolvedSource)}.`;
-      const siblings = await fs.readdir(sourceDir).catch(() => []);
-      for (const entry of siblings) {
-        if (
-          entry.startsWith(lockPrefix) &&
-          entry.endsWith(".conversion.lock.json")
-        ) {
-          issues.push({
-            code: "ORPHANED_CONVERSION_LOCK",
-            item: label,
-            path: path.join(sourceDir, entry),
-          });
-        }
-      }
-    } else if (backupObj && typeof backupObj.path === "string") {
-      if (await lstatIfExists(path.resolve(backupObj.path))) {
-        issues.push({
-          code: "BACKUP_NOT_DELETED",
-          item: label,
-          path: backupObj.path,
-        });
-      }
-    }
+  if (dispositionCheck.deletedAfterVerification) {
+    issues.push(
+      ...(await auditDeletedAfterVerification(
+        sourceObj,
+        sourcePath,
+        backupObj,
+        inPlace,
+        label,
+      )),
+    );
   }
 
   issues.push(
@@ -282,8 +353,8 @@ async function auditItemFileChain(
       stagedObj,
       inPlace,
       label,
-      reportStatus,
-      statusRule,
+      reportStatus: context.reportStatus,
+      statusRule: context.statusRule,
     }),
   );
   return issues;
@@ -292,15 +363,7 @@ async function auditItemFileChain(
 async function auditDeliveryItem(
   rawItem: unknown,
   index: number,
-  reportWorkflow: string | undefined,
-  reportStatus: string,
-  statusRule: DeliveryStatusRule | undefined,
-  originalDispositions: Record<string, string>,
-  bibRules: BibliographyRules,
-  pdfRules: PdfRules,
-  translationRules: BilingualTranslationRules,
-  imageLayoutRules: ImageLayoutRules,
-  orgRules: OrganizationRules,
+  context: DeliveryAuditContext,
 ): Promise<AuditIssue[]> {
   const sourceObj =
     object(rawItem) && object(rawItem.source) ? rawItem.source : null;
@@ -316,35 +379,38 @@ async function auditDeliveryItem(
     sourceObj,
     sourcePath,
     label,
-    reportStatus,
-    statusRule,
-    originalDispositions,
+    context,
   );
   issues.push(
-    ...auditItemIsbn(rawItem.isbn, format, label, bibRules),
-    ...auditItemEditionClass(rawItem, label, bibRules),
+    ...auditItemIsbn(rawItem.isbn, format, label, context.bibRules),
+    ...auditItemEditionClass(rawItem, label, context.bibRules),
     ...auditItemSynopsis(rawItem, label),
-    ...(await auditItemAuthorAndZhCnPolicy(rawItem, label, bibRules)),
-    ...(await auditItemPdfEvidence(rawItem, sourceObj, label, pdfRules)),
+    ...(await auditItemAuthorAndZhCnPolicy(rawItem, label, context.bibRules)),
+    ...(await auditItemPdfEvidence(
+      rawItem,
+      sourceObj,
+      label,
+      context.pdfRules,
+    )),
     ...(await auditItemTranslationEvidence(
       rawItem,
       sourceObj,
       label,
-      translationRules,
+      context.translationRules,
     )),
     ...auditItemImageLayoutEvidence(
       rawItem,
-      reportStatus,
+      context.reportStatus,
       label,
-      imageLayoutRules,
+      context.imageLayoutRules,
     ),
     ...auditItemAnthologyScreening(
       rawItem,
       format,
       label,
-      reportWorkflow,
-      reportStatus,
-      orgRules,
+      context.reportWorkflow,
+      context.reportStatus,
+      context.orgRules,
     ),
     ...auditItemScriptAndLayoutConversion(rawItem, label),
   );
@@ -386,21 +452,20 @@ async function auditDelivery(reportPath: string, beforePath?: string) {
   if (beforePath) {
     issues.push(...(await auditCalibreSidecars(beforePath)));
   }
+  const auditContext: DeliveryAuditContext = {
+    reportWorkflow,
+    reportStatus,
+    statusRule,
+    originalDispositions: deliveryRules.originalDispositions,
+    bibRules,
+    pdfRules,
+    translationRules,
+    imageLayoutRules,
+    orgRules,
+  };
   const itemIssueGroups = await Promise.all(
     report.items.map((rawItem, index) =>
-      auditDeliveryItem(
-        rawItem,
-        index,
-        reportWorkflow,
-        reportStatus,
-        statusRule,
-        deliveryRules.originalDispositions,
-        bibRules,
-        pdfRules,
-        translationRules,
-        imageLayoutRules,
-        orgRules,
-      ),
+      auditDeliveryItem(rawItem, index, auditContext),
     ),
   );
   issues.push(...itemIssueGroups.flat());
@@ -415,86 +480,136 @@ async function auditDelivery(reportPath: string, beforePath?: string) {
   };
 }
 
-function formatDeliveryMarkdown(
-  result: {
-    ok: boolean;
-    status: string;
-    report: { path: string; sha256: string };
-    issues: AuditIssue[];
-  },
-  rawReport: Record<string, unknown>,
-): string {
-  const esc = (v: unknown) =>
-    formatUnknownValue(v)
-      .replace(/[\r\n]+/g, " ")
-      .replace(/\|/g, "\\|");
-  const badge = result.ok ? "✅ PASS" : "❌ FAIL";
-  const items = Array.isArray(rawReport.items) ? rawReport.items : [];
-  const workflow =
-    typeof rawReport.workflow === "string" ? rawReport.workflow : "standard";
-  const itemRows = items.map((raw, idx) => {
-    const item = object(raw) ? raw : {};
-    const id = typeof item.id === "string" ? item.id : `item-${idx + 1}`;
-    const format = typeof item.format === "string" ? item.format : "—";
-    const isbn =
-      object(item.isbn) && typeof item.isbn.disposition === "string"
-        ? item.isbn.disposition
-        : typeof item.isbnDisposition === "string"
-          ? item.isbnDisposition
-          : "—";
-    const anthology =
-      object(item.anthologyScreening) &&
-      typeof item.anthologyScreening.disposition === "string"
-        ? item.anthologyScreening.disposition
-        : "—";
-    const cleanup =
-      typeof item.originalDisposition === "string"
-        ? item.originalDisposition
-        : "—";
-    const outputs = Array.isArray(item.finalOutputs)
-      ? `${item.finalOutputs.length} outputs`
-      : object(item.final) && typeof item.final.path === "string"
-        ? `\`${path.basename(item.final.path)}\``
-        : "—";
-    return `| \`${esc(id)}\` | ${esc(format)} | ${esc(anthology)} | ${esc(isbn)} | ${esc(cleanup)} | ${outputs} |`;
+interface CliValues {
+  input?: string[];
+  "input-dir"?: string;
+  "work-dir"?: string;
+  "run-id"?: string;
+  "max-workers"?: string;
+  snapshot?: string;
+  plan?: string;
+  before?: string;
+  directory?: string;
+  output?: string;
+  "report-md"?: string;
+  path?: string[];
+  compact?: boolean;
+  quiet?: boolean;
+  schema?: boolean;
+  help?: boolean;
+}
+
+const HELP_TEXT = [
+  "delivery-audit.ts snapshot --path FILE_OR_DIR [--path ...] [--output SNAPSHOT.json] [--compact] [--quiet]",
+  "delivery-audit.ts partition --input-dir INBOX_DIR --work-dir WORK_DIR [--run-id ID] [--max-workers N] [--snapshot SNAPSHOT.json] [--output PLAN.json] [--compact] [--quiet]",
+  "delivery-audit.ts merge --input WORKER_1.json --input WORKER_2.json [...] [--output MERGED.json] [--compact] [--quiet]",
+  "delivery-audit.ts verify-naming --plan NAMING_PLAN.json [--directory TARGET_DIR] [--output AUDIT.json] [--compact] [--quiet]",
+  "delivery-audit.ts audit --input REPORT.json [--before SNAPSHOT.json] [--output AUDIT.json] [--report-md REPORT.md] [--compact] [--quiet]",
+  "delivery-audit.ts --schema",
+  "Read-only verification & multi-book parallel planning helper; never opens a Calibre database or modifies ebooks.",
+  "",
+].join("\n");
+
+async function runSnapshotCommand(
+  values: CliValues,
+  writeOpts: WriteJsonOptions,
+): Promise<void> {
+  const paths = values.path ?? [];
+  check(paths.length > 0, "Supply at least one --path to snapshot");
+  const entries = await snapshotSidecars(
+    paths,
+    DELIVERY_RULES.protectedSidecars,
+  );
+  await writeExclusiveJson(
+    values.output,
+    {
+      schemaVersion: 1,
+      operation: "calibre-sidecar-snapshot",
+      entries,
+    },
+    writeOpts,
+  );
+}
+
+async function runPartitionCommand(
+  values: CliValues,
+  writeOpts: WriteJsonOptions,
+): Promise<void> {
+  check(Boolean(values["input-dir"]), "Supply --input-dir INBOX_DIR");
+  check(Boolean(values["work-dir"]), "Supply --work-dir WORK_DIR");
+  let maxWorkers: number | undefined;
+  if (values["max-workers"] !== undefined) {
+    check(
+      /^[1-9]\d*$/u.test(values["max-workers"]),
+      "Expected --max-workers to be a positive integer",
+    );
+    maxWorkers = Number.parseInt(values["max-workers"], 10);
+  }
+  const plan = await partitionBooks({
+    inputDir: values["input-dir"]!,
+    workDir: values["work-dir"]!,
+    runId: values["run-id"],
+    snapshotPath: values.snapshot,
+    maxWorkers,
+    compact: writeOpts.compact,
   });
-  const issueLines = result.issues.length
-    ? result.issues.map((issue) => {
-        const { code, item, ...rest } = issue;
-        const itemLabel = typeof item === "string" ? ` (\`${esc(item)}\`)` : "";
-        const detail = Object.keys(rest).length
-          ? ` — ${esc(JSON.stringify(rest))}`
-          : "";
-        return `- **${esc(code)}**${itemLabel}${detail}`;
-      })
-    : ["None."];
-  return [
-    `# ${badge} · Quillbind Delivery Audit`,
-    "",
-    "| Field | Value |",
-    "| --- | --- |",
-    `| Audit Result | ${badge} |`,
-    `| Delivery Status | \`${esc(result.status)}\` |`,
-    `| Workflow | \`${esc(workflow)}\` |`,
-    `| Items | ${items.length} |`,
-    `| Issues | ${result.issues.length} |`,
-    `| Report Input | \`${esc(result.report.path)}\` (\`${result.report.sha256.slice(0, 12)}\`) |`,
-    "",
-    ...(itemRows.length
-      ? [
-          "## Delivered Items",
-          "",
-          "| Item | Format | Anthology | ISBN | Original Cleanup | Output |",
-          "| --- | --- | --- | --- | --- | --- |",
-          ...itemRows,
-          "",
-        ]
-      : []),
-    `## Audit Findings (${result.issues.length})`,
-    "",
-    ...issueLines,
-    "",
-  ].join("\n");
+  await writeExclusiveJson(values.output, plan, writeOpts);
+}
+
+async function runMergeCommand(
+  values: CliValues,
+  writeOpts: WriteJsonOptions,
+): Promise<void> {
+  const inputs = values.input ?? [];
+  check(inputs.length > 0, "Supply one or more --input WORKER_REPORT.json");
+  const merged = await mergeDeliveryReports(inputs);
+  if (!merged.ok) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          operation: "delivery-merge",
+          ok: false,
+          issues: merged.issues,
+        },
+        null,
+        writeOpts.compact ? undefined : 2,
+      ) + "\n",
+    );
+    process.exitCode = 1;
+    return;
+  }
+  await writeExclusiveJson(values.output, merged.report, writeOpts);
+}
+
+async function runVerifyNamingCommand(
+  values: CliValues,
+  writeOpts: WriteJsonOptions,
+): Promise<void> {
+  check(Boolean(values.plan), "Supply --plan NAMING_PLAN.json");
+  const result = await verifyNamingPlan(values.plan!, values.directory);
+  await writeExclusiveJson(values.output, result, writeOpts);
+  if (!result.ok) process.exitCode = 1;
+}
+
+async function runAuditCommand(
+  values: CliValues,
+  writeOpts: WriteJsonOptions,
+): Promise<void> {
+  const inputs = values.input ?? [];
+  check(inputs.length === 1, "Supply --input REPORT.json");
+  const reportPath = inputs[0]!;
+  const result = await auditDelivery(reportPath, values.before);
+  if (values["report-md"]) {
+    const rawInput = await readInput(reportPath);
+    const rawReport = object(rawInput.value) ? rawInput.value : {};
+    await writeExclusiveText(
+      values["report-md"],
+      formatDeliveryMarkdown(result, rawReport),
+    );
+  }
+  await writeExclusiveJson(values.output, result, writeOpts);
+  if (!result.ok) process.exitCode = 1;
 }
 
 async function run(): Promise<void> {
@@ -519,7 +634,7 @@ async function run(): Promise<void> {
       help: { type: "boolean" },
     },
   });
-  const writeOpts = {
+  const writeOpts: WriteJsonOptions = {
     compact: Boolean(values.compact),
     quiet: Boolean(values.quiet),
   };
@@ -528,102 +643,30 @@ async function run(): Promise<void> {
     return;
   }
   if (values.help || !positionals.length) {
-    process.stdout.write(
-      [
-        "delivery-audit.ts snapshot --path FILE_OR_DIR [--path ...] [--output SNAPSHOT.json] [--compact] [--quiet]",
-        "delivery-audit.ts partition --input-dir INBOX_DIR --work-dir WORK_DIR [--run-id ID] [--max-workers N] [--snapshot SNAPSHOT.json] [--output PLAN.json] [--compact] [--quiet]",
-        "delivery-audit.ts merge --input WORKER_1.json --input WORKER_2.json [...] [--output MERGED.json] [--compact] [--quiet]",
-        "delivery-audit.ts verify-naming --plan NAMING_PLAN.json [--directory TARGET_DIR] [--output AUDIT.json] [--compact] [--quiet]",
-        "delivery-audit.ts audit --input REPORT.json [--before SNAPSHOT.json] [--output AUDIT.json] [--report-md REPORT.md] [--compact] [--quiet]",
-        "delivery-audit.ts --schema",
-        "Read-only verification & multi-book parallel planning helper; never opens a Calibre database or modifies ebooks.",
-        "",
-      ].join("\n"),
-    );
+    process.stdout.write(HELP_TEXT);
     return;
   }
-  if (positionals[0] === "snapshot") {
-    const paths = values.path ?? [];
-    check(paths.length > 0, "Supply at least one --path to snapshot");
-    const entries = await snapshotSidecars(
-      paths,
-      DELIVERY_RULES.protectedSidecars,
-    );
-    await writeExclusiveJson(
-      values.output,
-      {
-        schemaVersion: 1,
-        operation: "calibre-sidecar-snapshot",
-        entries,
-      },
-      writeOpts,
-    );
-  } else if (positionals[0] === "partition") {
-    check(Boolean(values["input-dir"]), "Supply --input-dir INBOX_DIR");
-    check(Boolean(values["work-dir"]), "Supply --work-dir WORK_DIR");
-    let maxWorkers: number | undefined;
-    if (values["max-workers"] !== undefined) {
+  switch (positionals[0]) {
+    case "snapshot":
+      await runSnapshotCommand(values, writeOpts);
+      break;
+    case "partition":
+      await runPartitionCommand(values, writeOpts);
+      break;
+    case "merge":
+      await runMergeCommand(values, writeOpts);
+      break;
+    case "verify-naming":
+      await runVerifyNamingCommand(values, writeOpts);
+      break;
+    case "audit":
+      await runAuditCommand(values, writeOpts);
+      break;
+    default:
       check(
-        /^[1-9]\d*$/u.test(values["max-workers"]),
-        "Expected --max-workers to be a positive integer",
+        false,
+        "Choose snapshot, partition, merge, verify-naming, or audit; see --help",
       );
-      maxWorkers = Number.parseInt(values["max-workers"], 10);
-    }
-    const plan = await partitionBooks({
-      inputDir: values["input-dir"]!,
-      workDir: values["work-dir"]!,
-      runId: values["run-id"],
-      snapshotPath: values.snapshot,
-      maxWorkers,
-      compact: writeOpts.compact,
-    });
-    await writeExclusiveJson(values.output, plan, writeOpts);
-  } else if (positionals[0] === "merge") {
-    const inputs = values.input ?? [];
-    check(inputs.length > 0, "Supply one or more --input WORKER_REPORT.json");
-    const merged = await mergeDeliveryReports(inputs);
-    if (!merged.ok) {
-      process.stdout.write(
-        JSON.stringify(
-          {
-            schemaVersion: 1,
-            operation: "delivery-merge",
-            ok: false,
-            issues: merged.issues,
-          },
-          null,
-          writeOpts.compact ? undefined : 2,
-        ) + "\n",
-      );
-      process.exitCode = 1;
-      return;
-    }
-    await writeExclusiveJson(values.output, merged.report, writeOpts);
-  } else if (positionals[0] === "verify-naming") {
-    check(Boolean(values.plan), "Supply --plan NAMING_PLAN.json");
-    const result = await verifyNamingPlan(values.plan!, values.directory);
-    await writeExclusiveJson(values.output, result, writeOpts);
-    if (!result.ok) process.exitCode = 1;
-  } else if (positionals[0] === "audit") {
-    const inputs = values.input ?? [];
-    check(inputs.length === 1, "Supply --input REPORT.json");
-    const reportPath = inputs[0]!;
-    const result = await auditDelivery(reportPath, values.before);
-    if (values["report-md"]) {
-      const rawInput = await readInput(reportPath);
-      const rawReport = object(rawInput.value) ? rawInput.value : {};
-      await writeExclusiveText(
-        values["report-md"],
-        formatDeliveryMarkdown(result, rawReport),
-      );
-    }
-    await writeExclusiveJson(values.output, result, writeOpts);
-    if (!result.ok) process.exitCode = 1;
-  } else {
-    check(
-      false,
-      "Choose snapshot, partition, merge, verify-naming, or audit; see --help",
-    );
   }
 }
 

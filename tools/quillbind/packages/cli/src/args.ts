@@ -163,236 +163,280 @@ export function assertOnlyOptions(
   }
 }
 
+type CliOptionKey = keyof CliValues;
+
+interface CrossCommandRule {
+  readonly keys: readonly CliOptionKey[];
+  readonly match: "truthy" | "defined";
+  readonly allowCommands?: readonly string[];
+  readonly allowSubcommands?: Readonly<Record<string, readonly string[]>>;
+  readonly allowEpubTranslate?: boolean;
+  readonly message: string;
+}
+
+const PRE_THEME_CROSS_COMMAND_RULES: readonly CrossCommandRule[] = [
+  {
+    keys: ["image"],
+    match: "truthy",
+    allowSubcommands: { metadata: ["cover-audit", "cover-adopt"] },
+    message: "--image is supported by metadata cover-audit/cover-adopt only",
+  },
+  {
+    keys: ["page"],
+    match: "truthy",
+    allowSubcommands: { metadata: ["edition"] },
+    message: "--page is supported by metadata edition only",
+  },
+  {
+    keys: ["lock"],
+    match: "truthy",
+    allowSubcommands: { metadata: ["cover-fetch"], epub: ["convert"] },
+    message:
+      "--lock is supported by metadata cover-fetch and epub convert only",
+  },
+  {
+    keys: ["vocabulary"],
+    match: "truthy",
+    allowSubcommands: { metadata: ["tags-audit", "tags-apply"] },
+    message: "--vocabulary is supported by metadata tags-audit/tags-apply only",
+  },
+  {
+    keys: ["decisions"],
+    match: "truthy",
+    allowSubcommands: { metadata: ["tags-audit"] },
+    message: "--decisions is supported by metadata tags-audit only",
+  },
+  {
+    keys: [
+      "volumes",
+      "split-volumes",
+      "prepare-only",
+      "delay",
+      "title",
+      "author",
+      "description",
+      "language",
+    ],
+    match: "defined",
+    allowCommands: ["novel"],
+    message: "Novel options are supported by novel inspect/fetch only",
+  },
+  {
+    keys: ["to"],
+    match: "truthy",
+    allowCommands: ["build", "preview"],
+    allowSubcommands: {
+      epub: ["convert"],
+      pdf: ["build-epub"],
+      metadata: ["zhconvert"],
+    },
+    message:
+      "--to is supported by build, preview, epub convert, pdf build-epub and metadata zhconvert",
+  },
+  {
+    keys: ["spec"],
+    match: "truthy",
+    allowSubcommands: {
+      epub: ["convert"],
+      pdf: ["repair-ocr", "ledger"],
+    },
+    message:
+      "--spec is supported by epub convert, pdf repair-ocr and pdf ledger only",
+  },
+  {
+    keys: ["glossary"],
+    match: "defined",
+    allowEpubTranslate: true,
+    allowCommands: ["build", "preview"],
+    allowSubcommands: {
+      epub: ["convert"],
+      pdf: ["build-epub"],
+      metadata: ["zhconvert"],
+    },
+    message:
+      "--glossary is supported by epub translate-*, build, preview, epub convert, pdf build-epub and metadata zhconvert only",
+  },
+  {
+    keys: ["keep-vertical"],
+    match: "defined",
+    allowSubcommands: { epub: ["convert"] },
+    message: "--keep-vertical is supported by epub convert only",
+  },
+  {
+    keys: [
+      "target-lang",
+      "mode",
+      "exclude-tags",
+      "only-docs",
+      "exclude-docs",
+      "auto-classify",
+      "translations",
+      "style",
+    ],
+    match: "defined",
+    allowEpubTranslate: true,
+    message:
+      "Translation options are supported by epub translate-* commands only",
+  },
+  {
+    keys: ["verification", "render-manifest"],
+    match: "defined",
+    allowCommands: ["pdf"],
+    allowSubcommands: { epub: ["convert"] },
+    allowEpubTranslate: true,
+    message:
+      "--verification and --render-manifest are supported by pdf commands, epub convert and epub translate-* only",
+  },
+  {
+    keys: ["token-budget", "format", "shards", "release"],
+    match: "defined",
+    allowCommands: ["pdf"],
+    allowEpubTranslate: true,
+    message:
+      "--token-budget, --format, --shards and --release are supported by pdf and epub translate-* commands only",
+  },
+  {
+    keys: [
+      "pages",
+      "shard-size",
+      "render-dir",
+      "dpi",
+      "tiles",
+      "tile-mode",
+      "preview-format",
+      "force-render",
+      "include-ocr-draft",
+      "assets-dir",
+      "deskew",
+      "denoise",
+      "sharpen",
+      "normalize",
+      "upscale",
+      "verify-against",
+      "backup",
+      "chapter",
+      "qa",
+      "audit",
+      "force",
+      "blocked-pages",
+    ],
+    match: "defined",
+    allowCommands: ["pdf"],
+    message: "PDF options are supported by pdf commands only",
+  },
+  {
+    keys: ["bookwalker"],
+    match: "truthy",
+    allowSubcommands: { epub: ["enrich"], manga: ["package"] },
+    message: "--bookwalker is supported by epub enrich and manga package",
+  },
+  {
+    keys: ["page-order", "reading-direction"],
+    match: "truthy",
+    allowSubcommands: { manga: ["package"] },
+    message: "Manga page options are supported by manga package only",
+  },
+  {
+    keys: ["theme"],
+    match: "defined",
+    allowCommands: ["init"],
+    allowSubcommands: {
+      epub: ["convert"],
+      pdf: ["init-spec", "build-epub", "check-chapter"],
+    },
+    message:
+      "--theme is supported by init, epub convert (PDF/Kindle), pdf init-spec, pdf build-epub and pdf check-chapter",
+  },
+];
+
+const POST_THEME_CROSS_COMMAND_RULES: readonly CrossCommandRule[] = [
+  {
+    keys: ["dry-run"],
+    match: "truthy",
+    allowSubcommands: { epub: ["link-notes"], pdf: ["clean-work"] },
+    message:
+      "--dry-run is supported by epub link-notes and pdf clean-work only",
+  },
+  {
+    keys: ["execute-scripts", "cases"],
+    match: "truthy",
+    allowSubcommands: { epub: ["check-notes"] },
+    message:
+      "--execute-scripts and --cases are supported by epub check-notes only",
+  },
+  {
+    keys: ["qa-coverage"],
+    match: "truthy",
+    allowCommands: ["preflight", "preview", "build", "qa"],
+    allowSubcommands: { novel: ["fetch"] },
+    message:
+      "--qa-coverage is supported by preflight, preview, build, qa and novel fetch",
+  },
+];
+
+function hasMatchingFlag(values: CliValues, rule: CrossCommandRule): boolean {
+  if (rule.match === "defined") {
+    return rule.keys.some((key) => values[key] !== undefined);
+  }
+  return rule.keys.some((key) => Boolean(values[key]));
+}
+
+function isRuleAllowed(
+  rule: CrossCommandRule,
+  command: string | undefined,
+  subcommand: string | undefined,
+): boolean {
+  if (command === undefined) return false;
+  if (rule.allowCommands?.includes(command)) return true;
+  if (
+    rule.allowEpubTranslate &&
+    command === "epub" &&
+    subcommand?.startsWith("translate-")
+  ) {
+    return true;
+  }
+  const subcommands = rule.allowSubcommands;
+  if (!subcommands || !Object.hasOwn(subcommands, command)) return false;
+  return (
+    subcommand !== undefined &&
+    Boolean(subcommands[command]?.includes(subcommand))
+  );
+}
+
+function assertCrossCommandRules(
+  rules: readonly CrossCommandRule[],
+  values: CliValues,
+  command: string | undefined,
+  subcommand: string | undefined,
+): void {
+  for (const rule of rules) {
+    if (
+      hasMatchingFlag(values, rule) &&
+      !isRuleAllowed(rule, command, subcommand)
+    ) {
+      fail("ARGUMENT_CONFLICT", rule.message);
+    }
+  }
+}
+
 export function validateCrossCommandFlags(
   values: CliValues,
   command: string | undefined,
   subcommand: string | undefined,
 ): BookTheme | undefined {
-  if (
-    values.image &&
-    !(
-      command === "metadata" &&
-      ["cover-audit", "cover-adopt"].includes(subcommand ?? "")
-    )
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--image is supported by metadata cover-audit/cover-adopt only",
-    );
-  if (values.page && !(command === "metadata" && subcommand === "edition"))
-    fail("ARGUMENT_CONFLICT", "--page is supported by metadata edition only");
-  if (
-    values.lock &&
-    !(command === "metadata" && subcommand === "cover-fetch") &&
-    !(command === "epub" && subcommand === "convert")
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--lock is supported by metadata cover-fetch and epub convert only",
-    );
-  if (
-    values.vocabulary &&
-    !(
-      command === "metadata" &&
-      ["tags-audit", "tags-apply"].includes(subcommand ?? "")
-    )
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--vocabulary is supported by metadata tags-audit/tags-apply only",
-    );
-  if (
-    values.decisions &&
-    !(command === "metadata" && subcommand === "tags-audit")
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--decisions is supported by metadata tags-audit only",
-    );
-  if (
-    command !== "novel" &&
-    [
-      values.volumes,
-      values["split-volumes"],
-      values["prepare-only"],
-      values.delay,
-      values.title,
-      values.author,
-      values.description,
-      values.language,
-    ].some((value) => value !== undefined)
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "Novel options are supported by novel inspect/fetch only",
-    );
-  if (
-    values.to &&
-    command !== "build" &&
-    command !== "preview" &&
-    !(command === "epub" && subcommand === "convert") &&
-    !(command === "pdf" && subcommand === "build-epub") &&
-    !(command === "metadata" && subcommand === "zhconvert")
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--to is supported by build, preview, epub convert, pdf build-epub and metadata zhconvert",
-    );
-  if (
-    values.spec &&
-    !(command === "epub" && subcommand === "convert") &&
-    !(command === "pdf" && ["repair-ocr", "ledger"].includes(subcommand ?? ""))
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--spec is supported by epub convert, pdf repair-ocr and pdf ledger only",
-    );
-  const isEpubTranslate =
-    command === "epub" && (subcommand ?? "").startsWith("translate-");
-  const supportsZhconvertGlossary =
-    isEpubTranslate ||
-    command === "build" ||
-    command === "preview" ||
-    (command === "epub" && subcommand === "convert") ||
-    (command === "pdf" && subcommand === "build-epub") ||
-    (command === "metadata" && subcommand === "zhconvert");
-  if (values.glossary !== undefined && !supportsZhconvertGlossary)
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--glossary is supported by epub translate-*, build, preview, epub convert, pdf build-epub and metadata zhconvert only",
-    );
-  if (
-    values["keep-vertical"] !== undefined &&
-    !(command === "epub" && subcommand === "convert")
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--keep-vertical is supported by epub convert only",
-    );
-  if (
-    !isEpubTranslate &&
-    [
-      values["target-lang"],
-      values.mode,
-      values["exclude-tags"],
-      values["only-docs"],
-      values["exclude-docs"],
-      values["auto-classify"],
-      values.translations,
-      values.style,
-    ].some((value) => value !== undefined)
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "Translation options are supported by epub translate-* commands only",
-    );
-  if (
-    command !== "pdf" &&
-    !(command === "epub" && subcommand === "convert") &&
-    !isEpubTranslate &&
-    (values.verification !== undefined ||
-      values["render-manifest"] !== undefined)
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--verification and --render-manifest are supported by pdf commands, epub convert and epub translate-* only",
-    );
-  if (
-    command !== "pdf" &&
-    !isEpubTranslate &&
-    [values["token-budget"], values.format, values.shards, values.release].some(
-      (value) => value !== undefined,
-    )
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--token-budget, --format, --shards and --release are supported by pdf and epub translate-* commands only",
-    );
-  if (
-    command !== "pdf" &&
-    [
-      values.pages,
-      values["shard-size"],
-      values["render-dir"],
-      values.dpi,
-      values.tiles,
-      values["tile-mode"],
-      values["preview-format"],
-      values["force-render"],
-      values["include-ocr-draft"],
-      values["assets-dir"],
-      values.deskew,
-      values.denoise,
-      values.sharpen,
-      values.normalize,
-      values.upscale,
-      values["verify-against"],
-      values.backup,
-      values.chapter,
-      values.qa,
-      values.audit,
-      values.force,
-      values["blocked-pages"],
-    ].some((value) => value !== undefined)
-  )
-    fail("ARGUMENT_CONFLICT", "PDF options are supported by pdf commands only");
-  if (
-    values.bookwalker &&
-    !(command === "epub" && subcommand === "enrich") &&
-    !(command === "manga" && subcommand === "package")
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--bookwalker is supported by epub enrich and manga package",
-    );
-  if (
-    (values["page-order"] || values["reading-direction"]) &&
-    !(command === "manga" && subcommand === "package")
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "Manga page options are supported by manga package only",
-    );
-  if (
-    values.theme !== undefined &&
-    command !== "init" &&
-    !(command === "epub" && subcommand === "convert") &&
-    !(
-      command === "pdf" &&
-      ["init-spec", "build-epub", "check-chapter"].includes(subcommand ?? "")
-    )
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--theme is supported by init, epub convert (PDF/Kindle), pdf init-spec, pdf build-epub and pdf check-chapter",
-    );
+  assertCrossCommandRules(
+    PRE_THEME_CROSS_COMMAND_RULES,
+    values,
+    command,
+    subcommand,
+  );
   const parsedTheme = parseTheme(values.theme);
-  if (
-    values["dry-run"] &&
-    !(command === "epub" && subcommand === "link-notes") &&
-    !(command === "pdf" && subcommand === "clean-work")
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--dry-run is supported by epub link-notes and pdf clean-work only",
-    );
-  if (
-    (values["execute-scripts"] || values.cases) &&
-    !(command === "epub" && subcommand === "check-notes")
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--execute-scripts and --cases are supported by epub check-notes only",
-    );
-  if (
-    values["qa-coverage"] &&
-    !["preflight", "preview", "build", "qa"].includes(command ?? "") &&
-    !(command === "novel" && subcommand === "fetch")
-  )
-    fail(
-      "ARGUMENT_CONFLICT",
-      "--qa-coverage is supported by preflight, preview, build, qa and novel fetch",
-    );
+  assertCrossCommandRules(
+    POST_THEME_CROSS_COMMAND_RULES,
+    values,
+    command,
+    subcommand,
+  );
   return parsedTheme;
 }
 

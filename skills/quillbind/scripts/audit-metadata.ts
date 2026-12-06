@@ -187,6 +187,109 @@ export function auditItemSynopsis(
   return issues;
 }
 
+function hasNonZhAuthorScriptMismatch(target: string, name: string): boolean {
+  if (target === "en") return cjkScript.test(name);
+  if (target === "ja") return !cjkScript.test(name);
+  return false;
+}
+
+function auditZhCnAuthor(
+  rawAuthor: Record<string, unknown>,
+  name: string,
+  origin: string,
+  rule: { target: string; exception: string },
+  label: string,
+): { issues: AuditIssue[]; needsZhconvertLock: boolean } {
+  if (
+    rawAuthor.foreignPenName === true &&
+    rule.exception === "foreign-pen-name"
+  ) {
+    return { issues: [], needsZhconvertLock: false };
+  }
+  const issues: AuditIssue[] = [];
+  if (!hanScript.test(name)) {
+    issues.push({
+      code: "AUTHOR_NAME_SCRIPT_MISMATCH",
+      item: label,
+      author: name,
+      origin,
+      expected: rule.target,
+    });
+  }
+  if (typeof rawAuthor.script === "string" && !isZhCnTag(rawAuthor.script)) {
+    issues.push({
+      code: "CHINESE_METADATA_NOT_ZH_CN",
+      item: label,
+      field: "author",
+      author: name,
+      script: rawAuthor.script,
+    });
+  }
+  return {
+    issues,
+    needsZhconvertLock: rawAuthor.sourceScript === "zh-Hant",
+  };
+}
+
+function auditSingleAuthor(
+  rawAuthor: unknown,
+  label: string,
+  bibRules: BibliographyRules,
+): {
+  issues: AuditIssue[];
+  needsZhconvertLock: boolean;
+  nonChineseAuthor?: string;
+} {
+  if (
+    !object(rawAuthor) ||
+    typeof rawAuthor.name !== "string" ||
+    !rawAuthor.name.trim() ||
+    typeof rawAuthor.origin !== "string"
+  ) {
+    return {
+      issues: [{ code: "INVALID_AUTHOR_RECORD", item: label }],
+      needsZhconvertLock: false,
+    };
+  }
+  const origin = rawAuthor.origin;
+  const rule = Object.hasOwn(bibRules.authorNaming, origin)
+    ? bibRules.authorNaming[origin]
+    : undefined;
+  if (!rule) {
+    return {
+      issues: [
+        {
+          code: "UNKNOWN_AUTHOR_ORIGIN",
+          item: label,
+          origin: formatUnknownValue(origin),
+        },
+      ],
+      needsZhconvertLock: false,
+    };
+  }
+  const name = rawAuthor.name.trim();
+  const nonChineseAuthor =
+    rule.target !== "zh-cn" || rawAuthor.foreignPenName === true
+      ? name.normalize("NFC")
+      : undefined;
+  if (rule.target === "zh-cn") {
+    const zhResult = auditZhCnAuthor(rawAuthor, name, origin, rule, label);
+    return { ...zhResult, nonChineseAuthor };
+  }
+  const issues: AuditIssue[] = hasNonZhAuthorScriptMismatch(rule.target, name)
+    ? [
+        {
+          code: "AUTHOR_NAME_SCRIPT_MISMATCH",
+          item: label,
+          author: name,
+          origin,
+          expected: rule.target,
+        },
+      ]
+    : [];
+  return { issues, needsZhconvertLock: false, nonChineseAuthor };
+}
+
 function auditItemAuthors(
   item: Record<string, unknown>,
   label: string,
@@ -211,74 +314,11 @@ function auditItemAuthors(
   const nonChineseAuthors: string[] = [];
 
   for (const rawAuthor of item.authors) {
-    if (
-      !object(rawAuthor) ||
-      typeof rawAuthor.name !== "string" ||
-      !rawAuthor.name.trim() ||
-      typeof rawAuthor.origin !== "string"
-    ) {
-      issues.push({ code: "INVALID_AUTHOR_RECORD", item: label });
-      continue;
-    }
-    const origin = rawAuthor.origin;
-    const rule = Object.hasOwn(bibRules.authorNaming, origin)
-      ? bibRules.authorNaming[origin]
-      : undefined;
-    if (!rule) {
-      issues.push({
-        code: "UNKNOWN_AUTHOR_ORIGIN",
-        item: label,
-        origin: formatUnknownValue(origin),
-      });
-      continue;
-    }
-    const name = rawAuthor.name.trim();
-    const hasForeignPenName = rawAuthor.foreignPenName === true;
-    if (rule.target !== "zh-cn" || hasForeignPenName) {
-      nonChineseAuthors.push(name.normalize("NFC"));
-    }
-    if (rule.target === "en" && cjkScript.test(name)) {
-      issues.push({
-        code: "AUTHOR_NAME_SCRIPT_MISMATCH",
-        item: label,
-        author: name,
-        origin,
-        expected: rule.target,
-      });
-    } else if (rule.target === "ja" && !cjkScript.test(name)) {
-      issues.push({
-        code: "AUTHOR_NAME_SCRIPT_MISMATCH",
-        item: label,
-        author: name,
-        origin,
-        expected: rule.target,
-      });
-    } else if (rule.target === "zh-cn") {
-      if (hasForeignPenName && rule.exception === "foreign-pen-name") continue;
-      if (!hanScript.test(name)) {
-        issues.push({
-          code: "AUTHOR_NAME_SCRIPT_MISMATCH",
-          item: label,
-          author: name,
-          origin,
-          expected: rule.target,
-        });
-      }
-      if (
-        typeof rawAuthor.script === "string" &&
-        !isZhCnTag(rawAuthor.script)
-      ) {
-        issues.push({
-          code: "CHINESE_METADATA_NOT_ZH_CN",
-          item: label,
-          field: "author",
-          author: name,
-          script: rawAuthor.script,
-        });
-      }
-      if (rawAuthor.sourceScript === "zh-Hant") {
-        needsZhconvertLock = true;
-      }
+    const res = auditSingleAuthor(rawAuthor, label, bibRules);
+    issues.push(...res.issues);
+    if (res.needsZhconvertLock) needsZhconvertLock = true;
+    if (res.nonChineseAuthor !== undefined) {
+      nonChineseAuthors.push(res.nonChineseAuthor);
     }
   }
   return { issues, needsZhconvertLock, nonChineseAuthors };
@@ -287,6 +327,62 @@ function auditItemAuthors(
 const AUTHOR_FIELD_KEY_RE = /^(?:authors?|creators?)(?:[_\-.]|\d|$)/iu;
 const ANY_KANA_RE = /[\u3040-\u309f\u30a0-\u30ff]/u;
 
+function isValidZhconvertLockEnvelope(lock: Record<string, unknown>): boolean {
+  return (
+    lock.kind === "quillbind-metadata-zhconvert" &&
+    lock.provider === "https://zhconvert.org/" &&
+    object(lock.fields) &&
+    Array.isArray(lock.entries) &&
+    typeof lock.digest === "string" &&
+    /^[a-f0-9]{64}$/u.test(lock.digest)
+  );
+}
+
+function isValidZhconvertEntry(entry: unknown): boolean {
+  return (
+    object(entry) &&
+    typeof entry.text === "string" &&
+    typeof entry.outputSha256 === "string" &&
+    digest(Buffer.from(entry.text, "utf8")) === entry.outputSha256
+  );
+}
+
+function isNonChineseAuthorField(
+  fieldKey: string,
+  val: string,
+  blockedAuthors: Set<string>,
+): boolean {
+  if (blockedAuthors.has(val)) return true;
+  if (!AUTHOR_FIELD_KEY_RE.test(fieldKey)) return false;
+  return ANY_KANA_RE.test(val) || !hanScript.test(val);
+}
+
+function auditZhconvertFieldMap(
+  fieldMap: Record<string, unknown>,
+  blockedAuthors: Set<string>,
+  reportedAuthorKeys: Set<string>,
+  lockPath: string,
+  label: string,
+): AuditIssue[] {
+  const issues: AuditIssue[] = [];
+  for (const [fieldKey, rawVal] of Object.entries(fieldMap)) {
+    if (typeof rawVal !== "string") continue;
+    const val = rawVal.normalize("NFC").trim();
+    if (!val || reportedAuthorKeys.has(fieldKey)) continue;
+    if (isNonChineseAuthorField(fieldKey, val, blockedAuthors)) {
+      reportedAuthorKeys.add(fieldKey);
+      issues.push({
+        code: "ZHCONVERT_NON_CHINESE_AUTHOR",
+        item: label,
+        path: lockPath,
+        field: fieldKey,
+        author: val,
+      });
+    }
+  }
+  return issues;
+}
+
 async function auditZhconvertLock(
   lockPath: string,
   label: string,
@@ -294,25 +390,13 @@ async function auditZhconvertLock(
   nonChineseAuthors: string[],
 ): Promise<AuditIssue[]> {
   const loaded = await readEvidenceJson(lockPath);
-  if (!loaded.ok) {
+  if (!loaded.ok || !isValidZhconvertLockEnvelope(loaded.value)) {
     return [
       { code: "ZHCONVERT_EVIDENCE_INVALID", item: label, path: lockPath },
     ];
   }
   const lock = loaded.value;
   const issues: AuditIssue[] = [];
-  if (
-    lock.kind !== "quillbind-metadata-zhconvert" ||
-    lock.provider !== "https://zhconvert.org/" ||
-    !object(lock.fields) ||
-    !Array.isArray(lock.entries) ||
-    typeof lock.digest !== "string" ||
-    !/^[a-f0-9]{64}$/u.test(lock.digest)
-  ) {
-    return [
-      { code: "ZHCONVERT_EVIDENCE_INVALID", item: label, path: lockPath },
-    ];
-  }
   const expectedTarget =
     bibRules.chineseMetadataScript.title?.converter.split(":")[1] ?? "china";
   if (
@@ -328,8 +412,9 @@ async function auditZhconvertLock(
       actualTarget: lock.target,
     });
   }
+  const entries = lock.entries as unknown[];
   if (
-    lock.entries.length > 0 &&
+    entries.length > 0 &&
     (typeof lock.revision !== "string" || !lock.revision.trim())
   ) {
     issues.push({
@@ -338,45 +423,34 @@ async function auditZhconvertLock(
       path: lockPath,
     });
   }
-  for (const entry of lock.entries) {
-    if (
-      !object(entry) ||
-      typeof entry.text !== "string" ||
-      typeof entry.outputSha256 !== "string" ||
-      digest(Buffer.from(entry.text, "utf8")) !== entry.outputSha256
-    ) {
-      issues.push({
-        code: "ZHCONVERT_EVIDENCE_INVALID",
-        item: label,
-        path: lockPath,
-      });
-      break;
-    }
+  if (!entries.every((entry) => isValidZhconvertEntry(entry))) {
+    issues.push({
+      code: "ZHCONVERT_EVIDENCE_INVALID",
+      item: label,
+      path: lockPath,
+    });
   }
   const blockedAuthors = new Set(nonChineseAuthors);
-  const fieldMaps: Record<string, unknown>[] = [lock.fields];
-  if (object(lock.sourceFields)) fieldMaps.push(lock.sourceFields);
   const reportedAuthorKeys = new Set<string>();
-  for (const fieldMap of fieldMaps) {
-    for (const [fieldKey, rawVal] of Object.entries(fieldMap)) {
-      if (typeof rawVal !== "string") continue;
-      const val = rawVal.normalize("NFC").trim();
-      if (!val || reportedAuthorKeys.has(fieldKey)) continue;
-      const matchesBlocked = blockedAuthors.has(val);
-      const looksNonChineseAuthor =
-        AUTHOR_FIELD_KEY_RE.test(fieldKey) &&
-        (ANY_KANA_RE.test(val) || !hanScript.test(val));
-      if (matchesBlocked || looksNonChineseAuthor) {
-        reportedAuthorKeys.add(fieldKey);
-        issues.push({
-          code: "ZHCONVERT_NON_CHINESE_AUTHOR",
-          item: label,
-          path: lockPath,
-          field: fieldKey,
-          author: val,
-        });
-      }
-    }
+  issues.push(
+    ...auditZhconvertFieldMap(
+      lock.fields as Record<string, unknown>,
+      blockedAuthors,
+      reportedAuthorKeys,
+      lockPath,
+      label,
+    ),
+  );
+  if (object(lock.sourceFields)) {
+    issues.push(
+      ...auditZhconvertFieldMap(
+        lock.sourceFields,
+        blockedAuthors,
+        reportedAuthorKeys,
+        lockPath,
+        label,
+      ),
+    );
   }
   return issues;
 }

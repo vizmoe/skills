@@ -103,21 +103,10 @@ function appendOperationDetails(
   }
 }
 
-function appendSubjectAndFormatLists(
-  command: string,
+function appendWorkflowSummary(
   item: Record<string, unknown>,
   lines: string[],
 ): void {
-  for (const [key, label] of [
-    ["inputs", "Inputs"],
-    ["outputs", "Outputs"],
-    ["epubInputModes", "EPUB maintenance"],
-    ["pdfInputModes", "PDF tools"],
-  ]) {
-    if (Array.isArray(item[key])) {
-      lines.push(`${label}: ${item[key].join(", ")}`);
-    }
-  }
   if (
     typeof item.classification === "string" &&
     typeof item.pageCount === "number"
@@ -146,6 +135,24 @@ function appendSubjectAndFormatLists(
       `Pages requiring verification: ${item.unverifiedPages.join(", ")}`,
     );
   }
+}
+
+function appendSubjectAndFormatLists(
+  command: string,
+  item: Record<string, unknown>,
+  lines: string[],
+): void {
+  for (const [key, label] of [
+    ["inputs", "Inputs"],
+    ["outputs", "Outputs"],
+    ["epubInputModes", "EPUB maintenance"],
+    ["pdfInputModes", "PDF tools"],
+  ]) {
+    if (Array.isArray(item[key])) {
+      lines.push(`${label}: ${item[key].join(", ")}`);
+    }
+  }
+  appendWorkflowSummary(item, lines);
   if (Array.isArray(item.subjects)) {
     for (const subject of item.subjects) {
       const tag = record(subject);

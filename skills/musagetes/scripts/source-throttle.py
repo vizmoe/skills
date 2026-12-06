@@ -67,6 +67,47 @@ def _validate_policy_settings(hosts, outcomes, settings):
 _POLICY_CACHE = {}
 
 
+def _parse_policy_hosts(raw):
+    raw_hosts = raw.get('hosts')
+    if not isinstance(raw_hosts, list) or not raw_hosts:
+        raise ValueError('request_policy.hosts must be a nonempty list.')
+    hosts = {}
+    for entry in raw_hosts:
+        if not isinstance(entry, dict) or not isinstance(entry.get('aliases'), list) or not entry['aliases']:
+            raise ValueError('Malformed host entry in request policy.')
+        floor = number(entry.get('min_interval'), 'source interval', positive=True)
+        aliases = [str(a).strip() for a in entry['aliases']]
+        for host in aliases:
+            if not host or host in hosts:
+                raise ValueError('Duplicate or empty source in request policy.')
+            hosts[host] = (aliases[0], float(floor))
+    return hosts
+
+
+def _register_policy_outcome(outcomes, category, specs):
+    if category not in {'success', 'throttle', 'transient', 'block', 'stop'}:
+        raise ValueError('Unknown response category in request policy.')
+    if not isinstance(specs, list) or not specs:
+        raise ValueError('Outcome specifications must be nonempty lists.')
+    for item in specs:
+        if not isinstance(item, str):
+            raise ValueError('Outcome spec must be a string.')
+        for key in _expand_response_keys(item.strip()):
+            if key in outcomes:
+                raise ValueError('Duplicate response in request policy.')
+            outcomes[key] = category
+
+
+def _parse_policy_outcomes(raw):
+    raw_outcomes = raw.get('outcomes')
+    if not isinstance(raw_outcomes, dict) or not raw_outcomes:
+        raise ValueError('request_policy.outcomes must be a nonempty object.')
+    outcomes = {}
+    for category, specs in raw_outcomes.items():
+        _register_policy_outcome(outcomes, category, specs)
+    return outcomes
+
+
 def read_policy(path=None):
     """Read service floors, response classes and tuning from policies.json (cached by stat)."""
     target = (path or Path(__file__).resolve().with_name('policies.json')).resolve()
@@ -78,34 +119,8 @@ def read_policy(path=None):
     raw = raw_root.get('request_policy') if isinstance(raw_root, dict) else None
     if not isinstance(raw, dict):
         raise ValueError('Missing request_policy object in policies.json.')
-    hosts, outcomes = {}, {}
-    raw_hosts = raw.get('hosts')
-    if not isinstance(raw_hosts, list) or not raw_hosts:
-        raise ValueError('request_policy.hosts must be a nonempty list.')
-    for entry in raw_hosts:
-        if not isinstance(entry, dict) or not isinstance(entry.get('aliases'), list) or not entry['aliases']:
-            raise ValueError('Malformed host entry in request policy.')
-        floor = number(entry.get('min_interval'), 'source interval', positive=True)
-        aliases = [str(a).strip() for a in entry['aliases']]
-        for host in aliases:
-            if not host or host in hosts:
-                raise ValueError('Duplicate or empty source in request policy.')
-            hosts[host] = (aliases[0], float(floor))
-    raw_outcomes = raw.get('outcomes')
-    if not isinstance(raw_outcomes, dict) or not raw_outcomes:
-        raise ValueError('request_policy.outcomes must be a nonempty object.')
-    for category, specs in raw_outcomes.items():
-        if category not in {'success', 'throttle', 'transient', 'block', 'stop'}:
-            raise ValueError('Unknown response category in request policy.')
-        if not isinstance(specs, list) or not specs:
-            raise ValueError('Outcome specifications must be nonempty lists.')
-        for item in specs:
-            if not isinstance(item, str):
-                raise ValueError('Outcome spec must be a string.')
-            for key in _expand_response_keys(item.strip()):
-                if key in outcomes:
-                    raise ValueError('Duplicate response in request policy.')
-                outcomes[key] = category
+    hosts = _parse_policy_hosts(raw)
+    outcomes = _parse_policy_outcomes(raw)
     raw_settings = raw.get('settings')
     if not isinstance(raw_settings, dict):
         raise ValueError('request_policy.settings must be an object.')

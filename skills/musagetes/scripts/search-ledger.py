@@ -34,23 +34,27 @@ def _expand_response_keys(item):
     return [item]
 
 
+def _register_outcome_category(outcomes, category, specs):
+    if category not in {'success', 'throttle', 'transient', 'block', 'stop'}:
+        raise ValueError('Unknown response category in request policy.')
+    if not isinstance(specs, list) or not specs:
+        raise ValueError('Outcome specifications must be nonempty lists.')
+    for item in specs:
+        if not isinstance(item, str):
+            raise ValueError('Outcome spec must be a string.')
+        for key in _expand_response_keys(item.strip()):
+            if key in outcomes:
+                raise ValueError('Duplicate response in request policy.')
+            outcomes[key] = category
+
+
 def request_outcomes(path=None):
     raw_outcomes = (_load_policies(path).get('request_policy') or {}).get('outcomes')
     if not isinstance(raw_outcomes, dict) or not raw_outcomes:
         raise ValueError('Missing request_policy.outcomes in policies.json.')
     outcomes = {}
     for category, specs in raw_outcomes.items():
-        if category not in {'success', 'throttle', 'transient', 'block', 'stop'}:
-            raise ValueError('Unknown response category in request policy.')
-        if not isinstance(specs, list) or not specs:
-            raise ValueError('Outcome specifications must be nonempty lists.')
-        for item in specs:
-            if not isinstance(item, str):
-                raise ValueError('Outcome spec must be a string.')
-            for key in _expand_response_keys(item.strip()):
-                if key in outcomes:
-                    raise ValueError('Duplicate response in request policy.')
-                outcomes[key] = category
+        _register_outcome_category(outcomes, category, specs)
     return outcomes
 
 

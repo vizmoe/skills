@@ -240,6 +240,8 @@ def audit(root: Path, manifest: dict, state_dirs=None) -> dict:
             'removed_ids': sorted(r['id'] for r in results if r['action'] == 'COMPLETE')}
 
 
+_HEX64 = '<64-hex>'
+
 SCHEMA = {
     'schema_version': 1,
     'script': 'cleanup-audit.py',
@@ -247,16 +249,16 @@ SCHEMA = {
     'input': {
         'schema_version': 1,
         'original_policy': 'delete-after-verification|preserve',
-        'originals': [{'path': 'rel/file', 'sha256': '<64-hex>'}],
+        'originals': [{'path': 'rel/file', 'sha256': _HEX64}],
         'entries': [{
             'id': 'unique id',
             'role': 'original|working|review',
-            'source': {'path': 'rel/source', 'sha256': '<64-hex>'},
+            'source': {'path': 'rel/source', 'sha256': _HEX64},
             'quarantine': '.musagetes/quarantine/...',
-            'outputs': [{'path': 'rel/output', 'sha256': '<64-hex>'}],
+            'outputs': [{'path': 'rel/output', 'sha256': _HEX64}],
             'reason': 'nonempty reason',
             'stage': 'prepared|quarantined|audited|remove-intent|removed',
-            'equivalence': {'method': 'bytes|pcm|packets', 'evidence': {'path': 'rel/evidence.json', 'sha256': '<64-hex>'}},
+            'equivalence': {'method': 'bytes|pcm|packets', 'evidence': {'path': 'rel/evidence.json', 'sha256': _HEX64}},
             'audit': {'binding': '<sha256-of-plan>', 'snapshot': {'path': '...', 'sha256': '...'}, 'report': {'path': '...', 'sha256': '...'}},
         }],
     },

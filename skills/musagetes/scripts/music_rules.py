@@ -84,6 +84,22 @@ def _cached_policy_read(kind: str, path: Path | None, builder):
     return value
 
 
+def _parse_sidecar_rule(category: object, entry: object) -> tuple[str, SidecarRule]:
+    if not isinstance(category, str) or not category.strip() or not isinstance(entry, dict):
+        raise RuleError("INVALID_SIDECAR_POLICY", f"Malformed sidecar policy entry: {category}")
+    raw_exts = entry.get("extensions")
+    if not isinstance(raw_exts, list) or not raw_exts or any(not isinstance(item, str) for item in raw_exts):
+        raise RuleError("INVALID_SIDECAR_POLICY", f"Invalid sidecar extensions for {category}")
+    parts = [item.strip().lower() for item in raw_exts]
+    if any(not EXTENSION_PATTERN.fullmatch(item) for item in parts) or len(parts) != len(set(parts)):
+        raise RuleError("INVALID_SIDECAR_POLICY", f"Invalid or duplicate sidecar extensions for {category}")
+    when_verified = entry.get("when_online_verified")
+    when_incomplete = entry.get("when_online_incomplete")
+    if when_verified not in SIDECAR_ACTIONS or when_incomplete not in SIDECAR_ACTIONS:
+        raise RuleError("INVALID_SIDECAR_POLICY", f"Unsupported sidecar action for {category}")
+    return category, SidecarRule(category, frozenset(parts), when_verified, when_incomplete)
+
+
 def read_sidecar_policy(path: Path | None = None) -> SidecarPolicy:
     """Read conditional sidecar cleanup rules from policies.json."""
     def _build(target: Path) -> SidecarPolicy:
@@ -93,24 +109,12 @@ def read_sidecar_policy(path: Path | None = None) -> SidecarPolicy:
         rules_map: dict[str, SidecarRule] = {}
         ext_index: dict[str, SidecarRule] = {}
         for category, entry in raw.items():
-            if not isinstance(category, str) or not category.strip() or not isinstance(entry, dict):
-                raise RuleError("INVALID_SIDECAR_POLICY", f"Malformed sidecar policy entry: {category}")
-            raw_exts = entry.get("extensions")
-            if not isinstance(raw_exts, list) or not raw_exts or any(not isinstance(item, str) for item in raw_exts):
-                raise RuleError("INVALID_SIDECAR_POLICY", f"Invalid sidecar extensions for {category}")
-            parts = [item.strip().lower() for item in raw_exts]
-            if any(not EXTENSION_PATTERN.fullmatch(item) for item in parts) or len(parts) != len(set(parts)):
-                raise RuleError("INVALID_SIDECAR_POLICY", f"Invalid or duplicate sidecar extensions for {category}")
-            when_verified = entry.get("when_online_verified")
-            when_incomplete = entry.get("when_online_incomplete")
-            if when_verified not in SIDECAR_ACTIONS or when_incomplete not in SIDECAR_ACTIONS:
-                raise RuleError("INVALID_SIDECAR_POLICY", f"Unsupported sidecar action for {category}")
-            rule = SidecarRule(category, frozenset(parts), when_verified, when_incomplete)
-            for ext in parts:
+            cat_name, rule = _parse_sidecar_rule(category, entry)
+            for ext in rule.extensions:
                 if ext in ext_index:
                     raise RuleError("INVALID_SIDECAR_POLICY", f"Overlapping sidecar extension: {ext}")
                 ext_index[ext] = rule
-            rules_map[category] = rule
+            rules_map[cat_name] = rule
         missing = REQUIRED_SIDECAR_CATEGORIES - set(rules_map)
         if missing:
             raise RuleError("INVALID_SIDECAR_POLICY", f"Sidecar policy is missing categories: {', '.join(sorted(missing))}")
@@ -146,6 +150,21 @@ BRANCHED_ON = {"phases": ("PLANNED", "FINALIZED"),
                "match": ("FULL", "PARTIAL_MATCH", "UNCONFIRMED")}
 
 
+def _parse_status_dimension(raw: dict, dimension: str, seen_statuses: set[str]) -> frozenset[str]:
+    items = raw.get(dimension)
+    if not isinstance(items, list) or not items:
+        raise RuleError("INVALID_STATUS_TABLE", f"Policy must declare status dimension: {dimension}")
+    parsed: set[str] = set()
+    for value in items:
+        if not isinstance(value, str) or not STATUS_VALUE_PATTERN.fullmatch(value):
+            raise RuleError("INVALID_STATUS_TABLE", f"Invalid status value: {value}")
+        if value in seen_statuses:
+            raise RuleError("INVALID_STATUS_TABLE", f"Duplicate status declaration: {value}")
+        seen_statuses.add(value)
+        parsed.add(value)
+    return frozenset(parsed)
+
+
 def read_vocabulary(path: Path | None = None) -> Vocabulary:
     """Read transaction phases and status values from policies.json."""
     def _build(target: Path) -> Vocabulary:
@@ -159,23 +178,13 @@ def read_vocabulary(path: Path | None = None) -> Vocabulary:
             raise RuleError("INVALID_STATUS_TABLE", "Policy must declare valid transaction phases.")
         if len(raw_phases) != len(set(raw_phases)):
             raise RuleError("INVALID_STATUS_TABLE", "Transaction phases must be unique.")
-        groups: dict[str, set[str]] = {}
         seen_statuses: set[str] = set()
-        for dimension in ("execution", "match", "disposition"):
-            items = raw.get(dimension)
-            if not isinstance(items, list) or not items:
-                raise RuleError("INVALID_STATUS_TABLE", f"Policy must declare status dimension: {dimension}")
-            parsed: set[str] = set()
-            for value in items:
-                if not isinstance(value, str) or not STATUS_VALUE_PATTERN.fullmatch(value):
-                    raise RuleError("INVALID_STATUS_TABLE", f"Invalid status value: {value}")
-                if value in seen_statuses:
-                    raise RuleError("INVALID_STATUS_TABLE", f"Duplicate status declaration: {value}")
-                seen_statuses.add(value)
-                parsed.add(value)
-            groups[dimension] = parsed
-        vocabulary = Vocabulary(tuple(raw_phases), frozenset(groups["execution"]),
-                                frozenset(groups["match"]), frozenset(groups["disposition"]))
+        vocabulary = Vocabulary(
+            tuple(raw_phases),
+            _parse_status_dimension(raw, "execution", seen_statuses),
+            _parse_status_dimension(raw, "match", seen_statuses),
+            _parse_status_dimension(raw, "disposition", seen_statuses),
+        )
         for name, expected in BRANCHED_ON.items():
             declared = getattr(vocabulary, name)
             if not declared or not set(expected) <= set(declared):
@@ -239,13 +248,47 @@ NUMBER_PAIRS = (("TRACKNUMBER", "TRACKTOTAL"), ("DISCNUMBER", "DISCTOTAL"), ("MO
 DATE_PATTERN = re.compile(r"\d{4}(?:-\d{2}(?:-\d{2})?)?", re.ASCII)
 POSITIVE_INT_PATTERN = re.compile(r"\d+", re.ASCII)
 FEATURING_PATTERN = re.compile(r"(?i)(?:^|[\s(（])(?:feat\.|ft\.|featuring\b|feat\s|ft\s)")
-APPLE_SUFFIX_PATTERN = re.compile(r"\s+-\s+(?:Single|EP)$")
-PERFORMER_PATTERN = re.compile(r"^(.+?)\s*\(([^()]+)\)$")
-PERSONNEL_PATTERN = re.compile(r"^(.+?)\s+-\s+(.+)$")
-CV_PATTERN = re.compile(r"\(CV:\s*([^()]+?)\)")
-CJK_INTERNAL_SPACE_PATTERN = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff][\s\u3000\u00a0]+[\u4e00-\u9fff\u3040-\u30ff]")
+CV_PATTERN = re.compile(r"\(CV:\s*([^()\s][^()]*)\)")
+CJK_INTERNAL_SPACE_PATTERN = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff]\s+[\u4e00-\u9fff\u3040-\u30ff]")
 PERSON_NAME_FIELDS = ("ARTIST", "ALBUMARTIST", "COMPOSER", "LYRICIST", "ARRANGER", "CONDUCTOR")
 PERFORMANCE_PERSONNEL_ROLES = frozenset({"vocals", "featured artist", "voice synthesizer", "orchestra"})
+
+
+def _has_apple_release_suffix(value: str) -> bool:
+    head, sep, tail = value.rpartition("-")
+    return bool(
+        sep
+        and head
+        and head[-1].isspace()
+        and tail
+        and tail[0].isspace()
+        and tail.lstrip() in ("Single", "EP")
+    )
+
+
+def _parse_performer_entry(value: str) -> tuple[str, str] | None:
+    text = value.strip()
+    if not text.endswith(")"):
+        return None
+    open_idx = text.rfind("(")
+    if open_idx <= 0:
+        return None
+    role = text[open_idx + 1:-1]
+    if not role or "(" in role or ")" in role:
+        return None
+    name = text[:open_idx].strip()
+    return (name, role.strip()) if name else None
+
+
+def _parse_personnel_entry(value: str) -> tuple[str, str] | None:
+    text = value.strip()
+    for idx, ch in enumerate(text):
+        if ch == "-" and 0 < idx < len(text) - 1 and text[idx - 1].isspace() and text[idx + 1].isspace():
+            name = text[:idx].strip()
+            role = text[idx + 1:].strip()
+            if name and role:
+                return name, role
+    return None
 
 
 def valid_date(value: str) -> bool:
@@ -281,73 +324,109 @@ def _number_pair_issues(tags: dict, pair: tuple[str, str]) -> list[dict]:
     return issues
 
 
+def _collect_credit_entries(
+    tags: dict,
+    field: str,
+    parser,
+    invalid_code: str,
+    issues: list[dict],
+) -> set[tuple[str, str]]:
+    parsed: set[tuple[str, str]] = set()
+    if not _has_usable_values(tags, field):
+        return parsed
+    for value in tags[field]:
+        pair = parser(value)
+        if pair is None:
+            issues.append({"code": invalid_code, "field": field, "value": value})
+            continue
+        parsed.add((pair[0], pair[1].casefold()))
+    return parsed
+
+
+def _check_cv_credits(tags: dict, performers: set[tuple[str, str]], personnel: set[tuple[str, str]]) -> list[dict]:
+    if not _has_usable_values(tags, "ARTIST"):
+        return []
+    issues: list[dict] = []
+    for artist in tags["ARTIST"]:
+        for cv_match in CV_PATTERN.finditer(artist):
+            actor = cv_match.group(1).strip()
+            if (actor, "vocals") not in performers or (actor, "vocals") not in personnel:
+                issues.append({"code": "UNPAIRED_CV_CREDIT", "field": "ARTIST", "value": artist, "actor": actor})
+    return issues
+
+
 def _credit_pair_issues(tags: dict) -> list[dict]:
     issues: list[dict] = []
-    performers: set[tuple[str, str]] = set()
-    personnel: set[tuple[str, str]] = set()
-    if _has_usable_values(tags, "PERFORMER"):
-        for value in tags["PERFORMER"]:
-            match = PERFORMER_PATTERN.fullmatch(value.strip())
-            if not match:
-                issues.append({"code": "INVALID_PERFORMER_FORMAT", "field": "PERFORMER", "value": value})
-                continue
-            performers.add((match.group(1).strip(), match.group(2).strip().casefold()))
-    if _has_usable_values(tags, "PERSONNEL"):
-        for value in tags["PERSONNEL"]:
-            match = PERSONNEL_PATTERN.fullmatch(value.strip())
-            if not match:
-                issues.append({"code": "INVALID_PERSONNEL_FORMAT", "field": "PERSONNEL", "value": value})
-                continue
-            personnel.add((match.group(1).strip(), match.group(2).strip().casefold()))
+    performers = _collect_credit_entries(tags, "PERFORMER", _parse_performer_entry, "INVALID_PERFORMER_FORMAT", issues)
+    personnel = _collect_credit_entries(tags, "PERSONNEL", _parse_personnel_entry, "INVALID_PERSONNEL_FORMAT", issues)
     for name, role in sorted(performers):
         if (name, role) not in personnel:
             issues.append({"code": "UNPAIRED_PERFORMER", "field": "PERFORMER", "value": f"{name} ({role})"})
     for name, role in sorted(personnel):
         if role in PERFORMANCE_PERSONNEL_ROLES and (name, role) not in performers:
             issues.append({"code": "UNPAIRED_PERFORMANCE_PERSONNEL", "field": "PERSONNEL", "value": f"{name} - {role}"})
+    issues.extend(_check_cv_credits(tags, performers, personnel))
+    return issues
+
+
+def _cjk_name_space_issues(tags: dict) -> list[dict]:
+    issues: list[dict] = []
+    for key in PERSON_NAME_FIELDS:
+        if _has_usable_values(tags, key):
+            issues.extend(
+                {"code": "CJK_NAME_INTERNAL_SPACE", "field": key, "value": value}
+                for value in tags[key]
+                if CJK_INTERNAL_SPACE_PATTERN.search(value)
+            )
+    for key, parser in (("PERFORMER", _parse_performer_entry), ("PERSONNEL", _parse_personnel_entry)):
+        if not _has_usable_values(tags, key):
+            continue
+        for value in tags[key]:
+            pair = parser(value)
+            if pair is not None and CJK_INTERNAL_SPACE_PATTERN.search(pair[0]):
+                issues.append({"code": "CJK_NAME_INTERNAL_SPACE", "field": key, "value": value})
+    return issues
+
+
+def _release_and_genre_issues(tags: dict, allowed_genres: frozenset[str] | None) -> list[dict]:
+    issues: list[dict] = []
     if _has_usable_values(tags, "ARTIST"):
-        for artist in tags["ARTIST"]:
-            for cv_match in CV_PATTERN.finditer(artist):
-                actor = cv_match.group(1).strip()
-                if (actor, "vocals") not in performers or (actor, "vocals") not in personnel:
-                    issues.append({"code": "UNPAIRED_CV_CREDIT", "field": "ARTIST", "value": artist, "actor": actor})
+        issues.extend(
+            {"code": "FEATURING_IN_ARTIST", "field": "ARTIST", "value": value}
+            for value in tags["ARTIST"]
+            if FEATURING_PATTERN.search(value)
+        )
+    if _has_usable_values(tags, "ALBUM"):
+        issues.extend(
+            {"code": "APPLE_RELEASE_SUFFIX", "field": "ALBUM", "value": value}
+            for value in tags["ALBUM"]
+            if _has_apple_release_suffix(value)
+        )
+    if allowed_genres is not None and _has_usable_values(tags, "GENRE"):
+        issues.extend(
+            {"code": "INVALID_GENRE", "field": "GENRE", "value": value}
+            for value in tags["GENRE"]
+            if value not in allowed_genres
+        )
     return issues
 
 
 def value_issues(tags: dict, allowed_genres: frozenset[str] | None = None) -> list[dict]:
     """Value rules shared by check-tags and render-paths, so a passing check always renders."""
-    issues = []
-    for key in SINGLE_VALUED:
-        if _has_usable_values(tags, key) and len(tags[key]) != 1:
-            issues.append({"code": "MULTIPLE_VALUES", "field": key})
-    for key in ("DATE", "ORIGINALRELEASEDATE"):
-        if _has_usable_values(tags, key) and len(tags[key]) == 1 and not valid_date(tags[key][0]):
-            issues.append({"code": "INVALID_DATE", "field": key})
+    issues = [
+        {"code": "MULTIPLE_VALUES", "field": key}
+        for key in SINGLE_VALUED
+        if _has_usable_values(tags, key) and len(tags[key]) != 1
+    ]
+    issues.extend(
+        {"code": "INVALID_DATE", "field": key}
+        for key in ("DATE", "ORIGINALRELEASEDATE")
+        if _has_usable_values(tags, key) and len(tags[key]) == 1 and not valid_date(tags[key][0])
+    )
     for pair in NUMBER_PAIRS:
         issues.extend(_number_pair_issues(tags, pair))
-    for key in PERSON_NAME_FIELDS:
-        if _has_usable_values(tags, key):
-            for value in tags[key]:
-                if CJK_INTERNAL_SPACE_PATTERN.search(value):
-                    issues.append({"code": "CJK_NAME_INTERNAL_SPACE", "field": key, "value": value})
-    for key, pattern in (("PERFORMER", PERFORMER_PATTERN), ("PERSONNEL", PERSONNEL_PATTERN)):
-        if _has_usable_values(tags, key):
-            for value in tags[key]:
-                match = pattern.fullmatch(value.strip())
-                if match and CJK_INTERNAL_SPACE_PATTERN.search(match.group(1)):
-                    issues.append({"code": "CJK_NAME_INTERNAL_SPACE", "field": key, "value": value})
-    if _has_usable_values(tags, "ARTIST"):
-        for value in tags["ARTIST"]:
-            if FEATURING_PATTERN.search(value):
-                issues.append({"code": "FEATURING_IN_ARTIST", "field": "ARTIST", "value": value})
-    if _has_usable_values(tags, "ALBUM"):
-        for value in tags["ALBUM"]:
-            if APPLE_SUFFIX_PATTERN.search(value):
-                issues.append({"code": "APPLE_RELEASE_SUFFIX", "field": "ALBUM", "value": value})
-    if allowed_genres is not None and _has_usable_values(tags, "GENRE"):
-        for value in tags["GENRE"]:
-            if value not in allowed_genres:
-                issues.append({"code": "INVALID_GENRE", "field": "GENRE", "value": value})
+    issues.extend(_cjk_name_space_issues(tags))
+    issues.extend(_release_and_genre_issues(tags, allowed_genres))
     issues.extend(_credit_pair_issues(tags))
     return issues
 

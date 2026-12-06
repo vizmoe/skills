@@ -32,7 +32,7 @@ DATA_SUFFIXES = {".json", ".yaml", ".yml"}
 FRONTMATTER_ORDER = ("name", "description", "license", "compatibility", "metadata", "allowed-tools")
 HYPHENATED_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+)*$")
 PYTHON_NAME = re.compile(r"^(?:__init__|[a-z][a-z0-9_]*|[a-z0-9]+(?:-[a-z0-9]+)*)\.py$")
-REQ_SPEC = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(==|>=)\s*([0-9][A-Za-z0-9._+-]*)$")
+REQ_SPEC = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(==|>=)\s*(\d[A-Za-z0-9._+-]*)$")
 PEP723_SCRIPT_BLOCK = re.compile(r"(?m)^# /// script\s*$\n(?P<body>(?:#[^\n]*\n)*)# ///\s*$")
 
 
@@ -93,6 +93,51 @@ def _extract_pep723_dependencies(py_file: Path) -> list[str]:
     return [a or b for a, b in re.findall(r'"([^"]+)"|\'([^\']+)\'', block.group(1))] if block else []
 
 
+def _validate_skill_pins(
+    req_file: Path,
+    skill_reqs: dict[str, tuple[str, str, str]],
+    pins: dict[str, tuple[str, str, str]],
+) -> None:
+    for norm, (name, op, version) in skill_reqs.items():
+        if norm not in pins:
+            raise ValueError(
+                f"Skill requirement {name} missing from requirements-skill.txt ({req_file})"
+            )
+        _, pin_op, pin_ver = pins[norm]
+        if pin_op != "==":
+            raise ValueError(
+                f"Root requirements-skill.txt must pin {name} with == (got {pin_op}{pin_ver})"
+            )
+        cmp = _compare_versions(pin_ver, version)
+        if (op == ">=" and cmp < 0) or (op == "==" and cmp != 0):
+            raise ValueError(
+                f"Pinned {name}=={pin_ver} in requirements-skill.txt does not satisfy "
+                f"{name}{op}{version} in {req_file}"
+            )
+
+
+def _validate_skill_pep723(
+    skill: Path,
+    req_file: Path,
+    skill_reqs: dict[str, tuple[str, str, str]],
+) -> None:
+    for py_file in sorted(skill.rglob("*.py")):
+        deps = _extract_pep723_dependencies(py_file)
+        if not deps:
+            continue
+        if not req_file.is_file():
+            raise ValueError(
+                f"PEP 723 dependencies in {py_file} require a matching {req_file}"
+            )
+        for raw_dep in deps:
+            norm, _, op, version = _parse_req_spec(raw_dep, py_file)
+            declared = skill_reqs.get(norm)
+            if declared is None or (declared[1], declared[2]) != (op, version):
+                raise ValueError(
+                    f"PEP 723 dependency {raw_dep!r} in {py_file} does not match {req_file}"
+                )
+
+
 def validate_python_requirements(root: Path, skills: list[Path]) -> None:
     """Verify skills/*/requirements.txt and PEP 723 script headers align with root requirements-skill.txt."""
     root = root.resolve()
@@ -102,37 +147,8 @@ def validate_python_requirements(root: Path, skills: list[Path]) -> None:
         req_file = skill / "requirements.txt"
         skill_reqs = _parse_requirements_file(req_file) if req_file.is_file() else {}
         if pins is not None:
-            for norm, (name, op, version) in skill_reqs.items():
-                if norm not in pins:
-                    raise ValueError(
-                        f"Skill requirement {name} missing from requirements-skill.txt ({req_file})"
-                    )
-                _, pin_op, pin_ver = pins[norm]
-                if pin_op != "==":
-                    raise ValueError(
-                        f"Root requirements-skill.txt must pin {name} with == (got {pin_op}{pin_ver})"
-                    )
-                cmp = _compare_versions(pin_ver, version)
-                if (op == ">=" and cmp < 0) or (op == "==" and cmp != 0):
-                    raise ValueError(
-                        f"Pinned {name}=={pin_ver} in requirements-skill.txt does not satisfy "
-                        f"{name}{op}{version} in {req_file}"
-                    )
-        for py_file in sorted(skill.rglob("*.py")):
-            deps = _extract_pep723_dependencies(py_file)
-            if not deps:
-                continue
-            if not req_file.is_file():
-                raise ValueError(
-                    f"PEP 723 dependencies in {py_file} require a matching {req_file}"
-                )
-            for raw_dep in deps:
-                norm, name, op, version = _parse_req_spec(raw_dep, py_file)
-                declared = skill_reqs.get(norm)
-                if declared is None or (declared[1], declared[2]) != (op, version):
-                    raise ValueError(
-                        f"PEP 723 dependency {raw_dep!r} in {py_file} does not match {req_file}"
-                    )
+            _validate_skill_pins(req_file, skill_reqs, pins)
+        _validate_skill_pep723(skill, req_file, skill_reqs)
 
 
 def validate_frontmatter_order(skill: Path) -> None:
@@ -313,36 +329,41 @@ def _reachable_documents(graph: dict[Path, set[Path]], entrypoint: Path) -> set[
     return reached
 
 
+def _python_import_targets(source: Path, roots: list[Path], node: ast.AST) -> list[tuple[list[Path], str]]:
+    if isinstance(node, ast.Import):
+        return [(roots, alias.name) for alias in node.names]
+    if not isinstance(node, ast.ImportFrom):
+        return []
+    if node.level:
+        directory = source.parent
+        for _ in range(node.level - 1):
+            directory = directory.parent
+        return [([directory], node.module or "")]
+    return [(roots, node.module)] if node.module else []
+
+
+def _resolve_python_import(skill: Path, search_roots: list[Path], name: str) -> set[Path]:
+    if not name or name.split(".")[0] in sys.stdlib_module_names:
+        return set()
+    resolved: set[Path] = set()
+    for directory in search_roots:
+        target = directory.joinpath(*name.split("."))
+        module = target.with_suffix(".py")
+        init = target / "__init__.py"
+        if module.resolve().is_relative_to(skill) and module.is_file():
+            resolved.add(module.resolve())
+        elif init.resolve().is_relative_to(skill) and init.is_file():
+            resolved.add(init.resolve())
+    return resolved
+
+
 def _python_imported_files(skill: Path, source: Path) -> set[Path]:
     resolved: set[Path] = set()
     roots = _python_roots(skill, source)
     tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
     for node in ast.walk(tree):
-        names: list[tuple[list[Path], str]] = []
-        if isinstance(node, ast.Import):
-            names.extend((roots, alias.name) for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                directory = source.parent
-                for _ in range(node.level - 1):
-                    directory = directory.parent
-                names.append(([directory], node.module or ""))
-            elif node.module:
-                names.append((roots, node.module))
-        for search_roots, name in names:
-            if not name:
-                continue
-            top = name.split(".")[0]
-            if top in sys.stdlib_module_names:
-                continue
-            for directory in search_roots:
-                target = directory.joinpath(*name.split("."))
-                module = target.with_suffix(".py")
-                init = target / "__init__.py"
-                if module.resolve().is_relative_to(skill) and module.is_file():
-                    resolved.add(module.resolve())
-                elif init.resolve().is_relative_to(skill) and init.is_file():
-                    resolved.add(init.resolve())
+        for search_roots, name in _python_import_targets(source, roots, node):
+            resolved.update(_resolve_python_import(skill, search_roots, name))
     return resolved
 
 
@@ -358,11 +379,13 @@ def _js_imported_files(skill: Path, source: Path) -> set[Path]:
     return resolved
 
 
-def _validate_resource_mentions(skill: Path, graph: dict[Path, set[Path]], reached: set[Path]) -> None:
-    # Scripts and data are often named inside fenced commands, so match mentions in reachable docs,
-    # then expand transitively through local script imports and script-referenced bundled data files.
-    mentions = "\n".join(document.read_text(encoding="utf-8") for document in sorted(graph))
-    all_files = sorted(path.resolve() for path in skill.rglob("*") if path.is_file())
+def _is_script_file(path: Path) -> bool:
+    return path.suffix == ".py" or path.suffix in SCRIPT_SUFFIXES
+
+
+def _seed_mentioned_resources(
+    skill: Path, all_files: list[Path], reached: set[Path], mentions: str
+) -> set[Path]:
     reachable: set[Path] = set(reached)
     for resource in all_files:
         if resource.parent == skill and resource.name in ROOT_MANIFESTS:
@@ -371,26 +394,38 @@ def _validate_resource_mentions(skill: Path, graph: dict[Path, set[Path]], reach
         relative = resource.relative_to(skill).as_posix()
         if relative in mentions or resource.name in mentions:
             reachable.add(resource)
+    return reachable
 
-    pending = [path for path in reachable if path.suffix == ".py" or path.suffix in SCRIPT_SUFFIXES]
+
+def _script_references(skill: Path, all_files: list[Path], script: Path) -> set[Path]:
+    imported = _python_imported_files(skill, script) if script.suffix == ".py" else _js_imported_files(skill, script)
+    script_text = script.read_text(encoding="utf-8")
+    for resource in all_files:
+        if resource.suffix in DATA_SUFFIXES and (
+            resource.relative_to(skill).as_posix() in script_text or resource.name in script_text
+        ):
+            imported.add(resource)
+    return imported
+
+
+def _validate_resource_mentions(skill: Path, graph: dict[Path, set[Path]], reached: set[Path]) -> None:
+    # Scripts and data are often named inside fenced commands, so match mentions in reachable docs,
+    # then expand transitively through local script imports and script-referenced bundled data files.
+    mentions = "\n".join(document.read_text(encoding="utf-8") for document in sorted(graph))
+    all_files = sorted(path.resolve() for path in skill.rglob("*") if path.is_file())
+    reachable = _seed_mentioned_resources(skill, all_files, reached, mentions)
+
+    pending = [path for path in reachable if _is_script_file(path)]
     visited_scripts: set[Path] = set()
     while pending:
         script = pending.pop()
         if script in visited_scripts:
             continue
         visited_scripts.add(script)
-        imported = _python_imported_files(skill, script) if script.suffix == ".py" else _js_imported_files(skill, script)
-        script_text = script.read_text(encoding="utf-8")
-        for resource in all_files:
-            if resource.suffix in DATA_SUFFIXES and (
-                resource.relative_to(skill).as_posix() in script_text or resource.name in script_text
-            ):
-                imported.add(resource)
-        for target in imported:
-            if target not in reachable:
-                reachable.add(target)
-                if target.suffix == ".py" or target.suffix in SCRIPT_SUFFIXES:
-                    pending.append(target)
+        for target in _script_references(skill, all_files, script) - reachable:
+            reachable.add(target)
+            if _is_script_file(target):
+                pending.append(target)
 
     for resource in all_files:
         if resource not in reachable:

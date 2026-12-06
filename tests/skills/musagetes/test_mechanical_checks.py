@@ -273,8 +273,9 @@ class GuardNewSubcommandsTests(unittest.TestCase):
                 ]
             }
 
+        req_with_video = make_req("3")
         with self.assertRaises(guard.GuardError) as ctx:
-            guard.render_paths(self.root, make_req("3"))
+            guard.render_paths(self.root, req_with_video)
         self.assertEqual(ctx.exception.issue["code"], "VIDEO_BONUS_COUNTED_IN_DISCTOTAL")
 
         fixed = guard.render_paths(self.root, make_req("2"))

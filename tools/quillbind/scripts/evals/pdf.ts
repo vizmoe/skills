@@ -361,21 +361,43 @@ unresolved: []
   const workDir = path.join(ctx.root, "clean-work-demo");
   await fs.mkdir(path.join(workDir, "pages-view"), { recursive: true });
   await fs.writeFile(path.join(workDir, "pages-view", "p0001.png"), "png-data");
-  await fs.writeFile(path.join(workDir, "spec.merged.json"), "{}");
+  await json(path.join(workDir, "spec.merged.json"), {
+    schemaVersion: 1,
+    kind: "quillbind-pdf-spec",
+    source: { path: pdfPath, sha256: sourceBefore },
+  });
+  const wrongAudit = path.join(workDir, "wrong-book-audit.json");
+  await json(wrongAudit, {
+    schemaVersion: 1,
+    operation: "delivery-audit",
+    ok: true,
+    status: "completed",
+    auditedSources: [{ path: "/other.pdf", sha256: "f".repeat(64) }],
+    issues: [],
+  });
+  const wrongClean = await ctx.invoke<{ code: string }>(
+    ["pdf", "clean-work", workDir, "--audit", wrongAudit],
+    1,
+  );
+  assert.equal(wrongClean.code, "WORK_CLEAN_AUDIT_MISMATCH");
+
   const cleanAudit = path.join(workDir, "delivery-audit.json");
   await json(cleanAudit, {
     schemaVersion: 1,
     operation: "delivery-audit",
     ok: true,
     status: "completed",
+    auditedSources: [{ path: pdfPath, sha256: sourceBefore }],
     issues: [],
   });
   const cleaned = await ctx.invoke<{
     reclaimedBytes: number;
     retainedCount: number;
+    matchedSourceSha256s: string[];
   }>(["pdf", "clean-work", workDir, "--audit", cleanAudit]);
   assert.ok(cleaned.reclaimedBytes > 0);
   assert.ok(cleaned.retainedCount >= 2);
+  assert.deepEqual(cleaned.matchedSourceSha256s, [sourceBefore]);
 
   ctx.evidence.push(
     "Unverified scanned PDF rejected with PDF_OCR_VERIFICATION_REQUIRED",

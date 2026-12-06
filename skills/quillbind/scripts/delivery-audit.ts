@@ -417,6 +417,37 @@ async function auditDeliveryItem(
   return issues;
 }
 
+const SHA256_RE = /^[a-f0-9]{64}$/u;
+
+function extractAuditedSources(
+  items: unknown[],
+): { path: string; sha256: string }[] {
+  const byKey = new Map<string, { path: string; sha256: string }>();
+  for (const rawItem of items) {
+    if (!object(rawItem) || !object(rawItem.source)) continue;
+    const rawPath = rawItem.source.path;
+    const rawSha = rawItem.source.sha256;
+    if (
+      typeof rawPath !== "string" ||
+      !rawPath.trim() ||
+      typeof rawSha !== "string" ||
+      !SHA256_RE.test(rawSha)
+    ) {
+      continue;
+    }
+    const resolvedPath = path.resolve(rawPath);
+    const key = `${rawSha}\0${resolvedPath}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, { path: resolvedPath, sha256: rawSha });
+    }
+  }
+  return [...byKey.values()].sort(
+    (a, b) =>
+      a.sha256.localeCompare(b.sha256, "en") ||
+      a.path.localeCompare(b.path, "en"),
+  );
+}
+
 async function auditDelivery(reportPath: string, beforePath?: string) {
   const bibRules = BIBLIOGRAPHY_RULES;
   const deliveryRules = DELIVERY_RULES;
@@ -476,6 +507,7 @@ async function auditDelivery(reportPath: string, beforePath?: string) {
     ok: issues.length === 0,
     status: reportStatus,
     report: reportInput.source,
+    auditedSources: extractAuditedSources(report.items),
     issues,
   };
 }

@@ -187,7 +187,8 @@ function renderSingleInlineRun(
   if (run.kind === "math-inline") {
     ctx.hasMath = true;
     const mml = validateOrCompileMath(ctx.compileMath, run, false);
-    return `<span class="math-inline" tabindex="0">${mml}</span>`;
+    const label = run.alt?.trim() || run.tex?.trim() || "formula";
+    return `<span class="math-inline" tabindex="0" role="math" aria-label="${e(label)}">${mml}</span>`;
   }
   return renderNoteRefInlineRun(run, pageNum, ctx);
 }

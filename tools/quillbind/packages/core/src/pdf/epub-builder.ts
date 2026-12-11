@@ -66,6 +66,13 @@ export const PDF_LAYOUT_CSS = [
   "  width: auto;",
   "  max-height: 34em;",
   "}",
+  "/* Prevent wide inline MathML expressions from overflowing narrow viewports. */",
+  ".math-inline {",
+  "  display: inline-block;",
+  "  max-width: 100%;",
+  "  overflow-x: auto;",
+  "  vertical-align: middle;",
+  "}",
   "",
 ].join("\n");
 

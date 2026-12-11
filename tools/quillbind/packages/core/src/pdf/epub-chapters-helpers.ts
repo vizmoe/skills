@@ -69,6 +69,36 @@ export interface ChapterRenderContext {
   subHeadingIndex: number;
   prevBlockKind: string | undefined;
   noteRefSeq: number;
+  usedRegionLabels: Set<string>;
+}
+
+function uniqueRegionLabel(
+  ctx: ChapterRenderContext,
+  rawLabel: string,
+): string {
+  const base = rawLabel.trim() || "Region";
+  if (!ctx.usedRegionLabels.has(base)) {
+    ctx.usedRegionLabels.add(base);
+    return base;
+  }
+  let n = 2;
+  let candidate = `${base} (${n})`;
+  while (ctx.usedRegionLabels.has(candidate)) {
+    n++;
+    candidate = `${base} (${n})`;
+  }
+  ctx.usedRegionLabels.add(candidate);
+  return candidate;
+}
+
+function cellHasVisibleContent(cell: PdfTableCell): boolean {
+  if ((cell.text ?? "").trim().length > 0) return true;
+  if (!cell.inlines || cell.inlines.length === 0) return false;
+  return cell.inlines.some((r) => {
+    if (r.kind === "text") return r.text.trim().length > 0;
+    if (r.kind === "ruby") return r.base.trim().length > 0;
+    return true;
+  });
 }
 
 export function headingPlainTitle(
@@ -178,7 +208,8 @@ function renderTableCell(
   pageNum: number,
   ctx: ChapterRenderContext,
 ): string {
-  const isHeader = cell.header ?? defaultHeader;
+  const isHeader =
+    (cell.header ?? defaultHeader) && cellHasVisibleContent(cell);
   const tag = isHeader ? "th" : "td";
   const scopeAttr = isHeader ? ` scope="${e(cell.scope ?? "col")}"` : "";
   const rsAttr =
@@ -304,8 +335,9 @@ function renderTableBlock(
   const tfoot = b.foot?.length
     ? renderTableSection("tfoot", b.foot, false, page, ctx)
     : "";
+  const regionLabel = uniqueRegionLabel(ctx, captionText);
   ctx.htmlParts.push(
-    `<div class="table-container" tabindex="0" role="region" aria-label="${e(captionText)}"><table><caption>${e(captionText)}</caption>${thead}${tbody}${tfoot}</table></div>`,
+    `<div class="table-container" tabindex="0" role="region" aria-label="${e(regionLabel)}"><table><caption>${e(captionText)}</caption>${thead}${tbody}${tfoot}</table></div>`,
   );
 }
 
@@ -370,8 +402,12 @@ export async function renderBucketEntry(
     case "math-block": {
       ctx.hasMath = true;
       const mml = validateOrCompileMath(ctx.compileMath, b, true);
+      const mathLabel = uniqueRegionLabel(
+        ctx,
+        b.alt || "Mathematical expression",
+      );
       ctx.htmlParts.push(
-        `<div class="math-display" tabindex="0" role="region" aria-label="${e(b.alt || "Mathematical expression")}">${mml}</div>`,
+        `<div class="math-display" tabindex="0" role="region" aria-label="${e(mathLabel)}">${mml}</div>`,
       );
       break;
     }

@@ -146,6 +146,7 @@ export function deliveryAuditSchema() {
           type: "object",
           properties: {
             id: { type: "string" },
+            unitId: { type: "string" },
             format: { type: "string" },
             original: { type: "object" },
             final: { type: "object" },

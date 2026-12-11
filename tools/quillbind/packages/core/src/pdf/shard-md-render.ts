@@ -39,12 +39,12 @@ function appendRenderFrontmatter(
   const renderPath = manifestPage?.path ?? page.render?.path;
   const renderSha = manifestPage?.sha256 ?? page.render?.sha256;
   const dpi = manifestPage?.dpi ?? page.render?.dpi;
-  if (renderPath) fmLines.push(`renderPath: "${renderPath}"`);
-  if (renderSha) fmLines.push(`renderSha256: "${renderSha}"`);
-  if (dpi) fmLines.push(`dpi: ${dpi}`);
   if (manifestPage?.previewPath) {
     fmLines.push(`previewPath: "${manifestPage.previewPath}"`);
   }
+  if (renderPath) fmLines.push(`renderPath: "${renderPath}"`);
+  if (renderSha) fmLines.push(`renderSha256: "${renderSha}"`);
+  if (dpi) fmLines.push(`dpi: ${dpi}`);
   if (manifestPage?.complexityTier) {
     fmLines.push(`complexityTier: "${manifestPage.complexityTier}"`);
   }

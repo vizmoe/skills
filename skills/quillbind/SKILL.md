@@ -4,7 +4,7 @@ description: Organize ebook folders/inboxes end-to-end (split multi-book antholo
 license: MIT
 compatibility: Standalone helpers (scripts/tags.ts, naming.ts, delivery-audit.ts) need Node.js. Runtime CLI (scripts/quillbind.ts) uses tools/quillbind via QUILLBIND_ROOT or quillbind on PATH (Java, EPUBCheck 5.4.0, Chromium, Poppler, xmllint, libjxl as needed).
 metadata:
-  version: "0.13.0"
+  version: "0.14.0"
 ---
 
 # Quillbind
@@ -28,4 +28,5 @@ All workflows, stage ordering, taxonomy, naming, and delivery invariants are enf
 - **Narrow request**: Restrict writes strictly to the requested files and fields.
 - **Opt-in-only workflows** (run ONLY when explicitly asked): non-China ZhConvert targets, bilingual translation, Chromium `--execute-scripts`, Markdown/novel authoring, in-place PDF OCR repair, and preserving replaced originals (`preserved-by-user`).
 - **Multi-book parallel execution**: For multi-book folders/inboxes, run `delivery-audit.ts partition --input-dir <inbox> --work-dir <work> --snapshot <snap.json>` once, dispatch disjoint per-book worker subagents (using isolated `--reports`/`--lock` from the partition plan and `--compact` CLI JSON), then run `delivery-audit.ts merge` and `audit --before <snap.json> --report-md <summary.md>`.
+- **Scanned PDF conversion**: Render with `--preview-format webp` (`--tile-mode none` when single-column pages fit ≤2048 px; `--tile-mode adaptive` for dense/multi-column pages), inspect `previewPath` (never raw `.png`), finish books depth-first from text-heaviest to image-heaviest in 16-page shards (author → fresh independent verifier), and sign/merge `verification.json` via `pdf sign-verification` with `--compact` CLI JSON.
 - **Honest handoff**: Report EPUBCheck, Ace, rendered QA, and platform compatibility separately; never claim store acceptance or WCAG conformance. 本程式使用了[繁化姬](https://zhconvert.org/)的 API 服務；繁化姬商用必須付費。

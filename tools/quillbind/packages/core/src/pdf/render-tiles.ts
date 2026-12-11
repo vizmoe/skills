@@ -301,6 +301,30 @@ async function generateReadingPreview(
   };
 }
 
+async function encodeTileBuffer(
+  bytes: Buffer,
+  crop: { left: number; top: number; width: number; height: number },
+  format: PdfPreviewFormat,
+): Promise<{ ext: string; buffer: Buffer }> {
+  const extracted = sharp(bytes).extract(crop);
+  if (format === "webp") {
+    return {
+      ext: ".webp",
+      buffer: await extracted.webp({ quality: 82 }).toBuffer(),
+    };
+  }
+  if (format === "jpeg") {
+    return {
+      ext: ".jpg",
+      buffer: await extracted.jpeg({ quality: 85, mozjpeg: true }).toBuffer(),
+    };
+  }
+  return {
+    ext: ".png",
+    buffer: await extracted.png({ compressionLevel: 9 }).toBuffer(),
+  };
+}
+
 /**
  * Slice a rendered page PNG into adaptive or full overlapping bands.
  * Redundant header/footer tiles are pruned: standard adaptive pages emit 2 overlapping bands;
@@ -313,6 +337,7 @@ export async function sliceRenderedPageTiles(
   options: {
     tileMode?: PdfTileMode;
     complexityTier?: PdfVisualComplexity;
+    previewFormat?: PdfPreviewFormat;
     pngBytes?: Buffer;
   } = {},
 ): Promise<{
@@ -385,19 +410,21 @@ export async function sliceRenderedPageTiles(
     });
   }
 
+  const tileFormat: PdfPreviewFormat = options.previewFormat ?? "png";
   const tiles = await Promise.all(
     specs.map(async (s): Promise<PdfRenderTile> => {
-      const outPath = path.join(tilesDir, `${s.id}.png`);
-      const tileBuf = await sharp(bytes)
-        .extract({ left: s.x, top: s.y, width: s.width, height: s.height })
-        .png({ compressionLevel: 9 })
-        .toBuffer();
-      await fs.writeFile(outPath, tileBuf);
+      const encoded = await encodeTileBuffer(
+        bytes,
+        { left: s.x, top: s.y, width: s.width, height: s.height },
+        tileFormat,
+      );
+      const outPath = path.join(tilesDir, `${s.id}${encoded.ext}`);
+      await fs.writeFile(outPath, encoded.buffer);
       return {
         id: s.id,
         kind: s.kind,
         path: outPath,
-        sha256: sha256(tileBuf),
+        sha256: sha256(encoded.buffer),
         x: s.x,
         y: s.y,
         width: s.width,
@@ -483,6 +510,7 @@ async function processRenderedPage(
     ? await sliceRenderedPageTiles(page, outFile, ctx.tilesDir, {
         tileMode: ctx.effectiveTileMode,
         complexityTier: complexity.tier,
+        previewFormat: ctx.resolvedPreviewFormat,
         pngBytes,
       })
     : undefined;

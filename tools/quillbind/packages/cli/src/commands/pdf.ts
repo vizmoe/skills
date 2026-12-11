@@ -14,6 +14,7 @@ import {
   mergePdfShards,
   readZhconvertGlossaryFile,
   repairScannedPdf,
+  signPdfVerification,
   syncPdfLedger,
   validatePdfShard,
   type PdfPreviewFormat,
@@ -23,6 +24,7 @@ import { fail } from "@quillbind/core/errors";
 import {
   parsePositiveInt,
   required,
+  splitCsv,
   type CliContext,
   type CommandResult,
 } from "../args.js";
@@ -35,6 +37,7 @@ export const PDF_HELP = [
   "quillbind pdf check-spec <spec.json> [--pages RANGE] [--render-manifest MANIFEST.json] [--verification VERIFICATION.json]",
   "quillbind pdf check-chapter <spec.json> [--chapter N | --pages RANGE] [--theme literature|technical] [--qa] [--reports DIR]",
   "quillbind pdf merge-shards <base-spec.json> --shards PATHS --output MERGED.json",
+  "quillbind pdf sign-verification <spec-or-shard-or-dir> --verifier ID --output VERIFICATION.json [--pages RANGE] [--render-manifest MANIFEST.json] [--tiles-reviewed IDS|all] [--notes TEXT] [--merge PATHS] [--force]",
   "quillbind pdf ledger <init|sync|status> <spec-or-ledger.json> [--output LEDGER.json] [--shards PATHS] [--spec SPEC.json] [--verification VER.json] [--render-manifest MANIFEST.json] [--blocked-pages RANGE]",
   "quillbind pdf crop-figures <crop-plan.json> --output DIR [--render-manifest MANIFEST.json]",
   "quillbind pdf enhance-image <input> --output <enhanced> [--deskew DEG] [--denoise] [--sharpen] [--normalize] [--upscale 1|2] [--verify-against SOURCE] [--reports DIR]",
@@ -243,6 +246,19 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
           required(values.output, "--output"),
         ),
       };
+    case "sign-verification":
+      return {
+        output: await signPdfVerification(target, {
+          verifierId: required(values.verifier, "--verifier"),
+          outputPath: required(values.output, "--output"),
+          pages: values.pages,
+          renderManifest: values["render-manifest"],
+          tilesReviewed: values["tiles-reviewed"],
+          notes: values.notes,
+          mergePaths: splitCsv(values.merge),
+          force: values.force,
+        }),
+      };
     case "ledger":
       return runPdfLedger(ctx, target);
     case "crop-figures":
@@ -304,7 +320,7 @@ export async function runPdfCommand(ctx: CliContext): Promise<CommandResult> {
     default:
       fail(
         "COMMAND_UNKNOWN",
-        "Use pdf inspect, init-spec, shard-init, validate-shard, check-spec, check-chapter, merge-shards, ledger, crop-figures, enhance-image, build-epub, repair-ocr or clean-work",
+        "Use pdf inspect, init-spec, shard-init, validate-shard, check-spec, check-chapter, merge-shards, sign-verification, ledger, crop-figures, enhance-image, build-epub, repair-ocr or clean-work",
       );
   }
 }

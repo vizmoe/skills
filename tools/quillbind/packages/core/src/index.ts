@@ -103,6 +103,7 @@ export {
   summarizePdfLedger,
   syncPdfLedger,
   cleanPdfWorkDir,
+  signPdfVerification,
 } from "./pdf-shard.js";
 export type {
   CleanPdfWorkResult,
@@ -113,6 +114,8 @@ export type {
   PdfLedgerPageState,
   PdfLedgerSummary,
   RemovedScratchDir,
+  SignPdfVerificationOptions,
+  SignPdfVerificationResult,
 } from "./pdf-shard.js";
 export {
   cropPdfFigures,

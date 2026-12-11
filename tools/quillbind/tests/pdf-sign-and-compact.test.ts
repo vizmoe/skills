@@ -453,6 +453,17 @@ describe("WebP/JPEG tile encoding, previewPath ordering, and compact PDF payload
                 { kind: "math-inline", tex: wideTex, alt: "efficiency" },
               ],
             },
+            {
+              kind: "paragraph",
+              text: "M = 1/2 W(x - x^2/L)",
+              inlines: [
+                {
+                  kind: "math-inline",
+                  tex: String.raw`M = \frac{1}{2}W\left(x - \frac{x^2}{L}\right)`,
+                  alt: "bending moment",
+                },
+              ],
+            },
           ],
           footnotes: [],
         },

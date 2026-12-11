@@ -264,6 +264,10 @@ function renderParagraphBlock(
   if (gapClass) classes.push(gapClass);
   const alignClass = paragraphAlignClass(b.align);
   if (alignClass) classes.push(alignClass);
+  const firstRun = b.inlines?.find(
+    (r) => r.kind !== "text" || r.text.trim().length > 0,
+  );
+  if (firstRun?.kind === "math-inline") classes.push("no-indent");
   const clsAttr = classes.length ? ` class="${classes.join(" ")}"` : "";
   const bodyHtml = renderInlineRuns(b.inlines, b.text, page, ctx);
   if (b.voice === "quote") {

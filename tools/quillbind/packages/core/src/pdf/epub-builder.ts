@@ -72,6 +72,7 @@ export const PDF_LAYOUT_CSS = [
   "  max-width: 100%;",
   "  overflow-x: auto;",
   "  vertical-align: middle;",
+  "  text-indent: 0;",
   "}",
   "",
 ].join("\n");

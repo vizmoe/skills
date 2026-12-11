@@ -493,6 +493,7 @@ export async function renderChapterBucket(args: {
     subHeadingIndex: 0,
     prevBlockKind: "heading",
     noteRefSeq: 0,
+    usedRegionLabels: new Set(),
   };
 
   ctx.htmlParts.push(

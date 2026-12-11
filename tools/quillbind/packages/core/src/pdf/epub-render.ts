@@ -263,7 +263,7 @@ function renderColophonDocument(args: FrontmatterRenderArgs): void {
   const colophonXhtml = shell(
     labels.colophon,
     lang,
-    `<main epub:type="frontmatter"><section epub:type="colophon" class="colophon-box">${colLines.join("")}</section></main>`,
+    `<main epub:type="frontmatter"><section epub:type="colophon" role="doc-colophon" class="colophon-box">${colLines.join("")}</section></main>`,
     frontStyles,
     ' class="single-column" dir="ltr"',
   );
@@ -444,12 +444,22 @@ export function writePackageOpfAndContainer(args: {
     m.properties?.includes("mathml"),
   );
 
+  const pageSourceId = cleanIsbn
+    ? `urn:isbn:${cleanIsbn}`
+    : `urn:sha256:${spec.source.sha256}`;
+
   const metaXml = [
     `<dc:identifier id="publication-id">${e(primaryId)}</dc:identifier>`,
     ...(cleanIsbn
       ? [
           `<dc:identifier id="isbn-id">${e(cleanIsbn)}</dc:identifier>`,
           `<meta refines="#isbn-id" property="identifier-type" scheme="onix:codelist5">15</meta>`,
+        ]
+      : []),
+    ...(hasPageList
+      ? [
+          `<dc:source id="pagebreak-source">${e(pageSourceId)}</dc:source>`,
+          `<meta refines="#pagebreak-source" property="source-of">pagination</meta>`,
         ]
       : []),
     `<dc:title>${e(spec.metadata.title)}</dc:title>`,

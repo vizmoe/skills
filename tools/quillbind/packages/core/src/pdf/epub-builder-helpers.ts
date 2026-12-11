@@ -1,5 +1,6 @@
 import path from "node:path";
 import sharp from "sharp";
+import { runAce } from "../ace.js";
 import type { inspectBytes } from "../epub.js";
 import { fail } from "../errors.js";
 import { readSourceFile } from "../files.js";
@@ -269,8 +270,9 @@ export async function runDirectValidationAndQa(args: {
 }) {
   const { candidate, inspected, reports, release, signal } = args;
   const qaReportsDir = path.join(reports, "qa");
-  const [validation, qaOutcome] = await Promise.all([
+  const [validation, ace, qaOutcome] = await Promise.all([
     checkEpubConformance(candidate, { reports, signal }),
+    release ? runAce(candidate, reports, signal) : Promise.resolve(undefined),
     runCandidateQa({ candidate, inspected, qaReportsDir, release, signal }),
   ]);
   if (validation.status !== "pass") {
@@ -280,11 +282,18 @@ export async function runDirectValidationAndQa(args: {
       validation,
     );
   }
+  if (ace && ace.status !== "pass") {
+    fail(
+      "PDF_EPUB_ACCESSIBILITY",
+      "Generated EPUB failed Ace accessibility checks",
+      ace,
+    );
+  }
   const evaluated = await evaluateDirectQaOutcome({
     qaOutcome,
     inspected,
     qaReportsDir,
     release,
   });
-  return { validation, ...evaluated };
+  return { validation, ace, ...evaluated };
 }

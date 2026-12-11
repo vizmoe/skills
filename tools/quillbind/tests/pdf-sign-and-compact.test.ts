@@ -476,4 +476,84 @@ describe("WebP/JPEG tile encoding, previewPath ordering, and compact PDF payload
     });
     expect(built.status).toBe("pass");
   }, 60000);
+
+  it("passes DAISY Ace 1.4.6 in pdf build-epub --release with colophon, pagebreaks, repeated region labels, and empty table headers", async () => {
+    const root = await makeTempDir();
+    const specPath = path.join(root, "ace-spec.json");
+    const outEpub = path.join(root, "ace-check.epub");
+    const reportsDir = path.join(root, "reports");
+    const spec: PdfSpec = {
+      schemaVersion: PDF_SPEC_SCHEMA_VERSION,
+      kind: "quillbind-pdf-spec",
+      theme: "technical",
+      source: {
+        path: "/tmp/ace-check.pdf",
+        sha256: SRC_SHA,
+        pdfVersion: "1.7",
+        pageCount: 1,
+        classification: "digital",
+      },
+      metadata: {
+        title: "Ace Compliance Regression",
+        authors: ["Test Author"],
+        language: "zh-Hans-CN",
+        description: "Verify DAISY Ace compliance on PDF-to-EPUB release.",
+        publisher: "Test Press",
+        isbn: "978-7-115-46080-6",
+        tags: [],
+        modified: "2026-01-01T00:00:00Z",
+      },
+      frontmatter: { includeTitlepage: true, includeColophon: true },
+      outline: [{ title: "Chapter 1", page: 1, children: [] }],
+      shards: [{ id: "s1", pageStart: 1, pageEnd: 1 }],
+      pages: [
+        {
+          page: 1,
+          widthPt: 400,
+          heightPt: 600,
+          rotate: 0,
+          classification: "digital",
+          ocrTrust: "digital-native",
+          blocks: [
+            { kind: "heading", level: 1, text: "Chapter 1" },
+            {
+              kind: "table",
+              caption: "运动分析",
+              head: [
+                [
+                  { text: "", header: true },
+                  { text: "关节", header: true },
+                ],
+              ],
+              body: [[{ text: "动作" }, { text: "髋关节" }]],
+            },
+            {
+              kind: "table",
+              caption: "运动分析",
+              head: [
+                [
+                  { text: "指标", header: true },
+                  { text: "数值", header: true },
+                ],
+              ],
+              body: [[{ text: "负荷" }, { text: "10 kg" }]],
+            },
+            { kind: "math-block", tex: "F = ma", alt: "公式" },
+            { kind: "math-block", tex: "E = mc^2", alt: "公式" },
+          ],
+          footnotes: [],
+        },
+      ],
+    };
+    await fs.writeFile(specPath, JSON.stringify(spec, null, 2));
+    const built = await buildEpubFromPdfSpec(specPath, outEpub, {
+      reports: reportsDir,
+      release: true,
+    });
+    expect(built.status).toBe("pass");
+    expect((built as Record<string, unknown>).ace).toMatchObject({
+      status: "pass",
+      failures: 0,
+    });
+  }, 60000);
 });

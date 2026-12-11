@@ -439,7 +439,7 @@ export async function buildEpubFromPdfSpec(
       });
     }
 
-    const { validation, qaStatus, qaReport, qaReportPath, platformLint } =
+    const { validation, ace, qaStatus, qaReport, qaReportPath, platformLint } =
       await runDirectValidationAndQa({
         candidate,
         inspected,
@@ -476,6 +476,7 @@ export async function buildEpubFromPdfSpec(
       warnings: firstBuild.warnings,
       metadata: spec.metadata,
       validation,
+      ...(ace ? { ace } : {}),
       qa: qaReport ?? qaStatus,
       qaEvidence,
       ...(platformLint ? { platformLint } : {}),

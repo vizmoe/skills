@@ -534,7 +534,7 @@ interface CliValues {
 const HELP_TEXT = [
   "delivery-audit.ts snapshot --path FILE_OR_DIR [--path ...] [--output SNAPSHOT.json] [--compact] [--quiet]",
   "delivery-audit.ts partition --input-dir INBOX_DIR --work-dir WORK_DIR [--run-id ID] [--max-workers N] [--snapshot SNAPSHOT.json] [--output PLAN.json] [--compact] [--quiet]",
-  "delivery-audit.ts merge --input WORKER_1.json --input WORKER_2.json [...] [--output MERGED.json] [--compact] [--quiet]",
+  "delivery-audit.ts merge --plan PLAN.json --input WORKER_1.json --input WORKER_2.json [...] [--output MERGED.json] [--compact] [--quiet]",
   "delivery-audit.ts verify-naming --plan NAMING_PLAN.json [--directory TARGET_DIR] [--output AUDIT.json] [--compact] [--quiet]",
   "delivery-audit.ts audit --input REPORT.json [--before SNAPSHOT.json] [--output AUDIT.json] [--report-md REPORT.md] [--compact] [--quiet]",
   "delivery-audit.ts --schema",
@@ -592,9 +592,10 @@ async function runMergeCommand(
   values: CliValues,
   writeOpts: WriteJsonOptions,
 ): Promise<void> {
+  check(Boolean(values.plan), "Supply --plan PARTITION_PLAN.json");
   const inputs = values.input ?? [];
   check(inputs.length > 0, "Supply one or more --input WORKER_REPORT.json");
-  const merged = await mergeDeliveryReports(inputs);
+  const merged = await mergeDeliveryReports(inputs, { planPath: values.plan! });
   if (!merged.ok) {
     process.stdout.write(
       JSON.stringify(

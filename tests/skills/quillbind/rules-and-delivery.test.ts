@@ -1968,6 +1968,8 @@ describe("installed standalone delivery-audit helper", () => {
     const mergedPath = path.join(work, "merged.json");
     const merged = await runDeliveryCli([
       "merge",
+      "--plan",
+      planPath,
       "--input",
       workerReportB,
       "--input",
@@ -2021,6 +2023,8 @@ describe("installed standalone delivery-audit helper", () => {
     const badOut = path.join(work, "should-not-exist.json");
     const conflict = await runDeliveryCli([
       "merge",
+      "--plan",
+      planPath,
       "--input",
       workerReportA,
       "--input",
@@ -2036,6 +2040,480 @@ describe("installed standalone delivery-audit helper", () => {
     expect(codes.has("FINAL_OUTPUT_COLLISION")).toBe(true);
     expect(codes.has("WORKFLOW_MISMATCH")).toBe(true);
     await expect(fs.stat(badOut)).rejects.toThrow();
+  });
+
+  it("requires --plan on merge and rejects missing/empty shards, plan drift, while preserving case-sensitive source identity and 1-to-N outputs", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-merge-cov-"),
+    );
+    tempDirs.push(root);
+    const inbox = path.join(root, "inbox");
+    const work = path.join(root, "work");
+    const outDir = path.join(root, "out");
+    await fs.mkdir(inbox, { recursive: true });
+    await fs.mkdir(work, { recursive: true });
+    await fs.mkdir(outDir, { recursive: true });
+
+    await fs.writeFile(path.join(inbox, "alpha.epub"), "alpha-v1");
+    await fs.writeFile(path.join(inbox, "beta.epub"), "beta-v1");
+
+    const planPath = path.join(work, "partition.json");
+    const part = await runDeliveryCli([
+      "partition",
+      "--input-dir",
+      inbox,
+      "--work-dir",
+      work,
+      "--run-id",
+      "run-cov",
+      "--output",
+      planPath,
+    ]);
+    expect(part.rc).toBe(0);
+    const plan = JSON.parse(await fs.readFile(planPath, "utf8")) as {
+      runId: string;
+      units: Array<{
+        unitId: string;
+        source: { path: string; sha256: string };
+      }>;
+    };
+    const [unitA, unitB] = plan.units;
+
+    const reportA = path.join(work, "worker-a.json");
+    const reportB = path.join(work, "worker-b.json");
+    const emptyReport = path.join(work, "worker-empty.json");
+
+    await fs.writeFile(
+      reportA,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "general-organization",
+        items: [
+          {
+            id: "alpha",
+            unitId: unitA.unitId,
+            format: "epub",
+            source: unitA.source,
+            final: {
+              path: path.join(outDir, "alpha.clean.epub"),
+              sha256: sha256("alpha-out"),
+            },
+          },
+        ],
+      }),
+    );
+    await fs.writeFile(
+      reportB,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "general-organization",
+        items: [
+          {
+            id: "beta",
+            unitId: unitB.unitId,
+            format: "epub",
+            source: unitB.source,
+            final: {
+              path: path.join(outDir, "beta.clean.epub"),
+              sha256: sha256("beta-out"),
+            },
+          },
+        ],
+      }),
+    );
+    await fs.writeFile(
+      emptyReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "general-organization",
+        items: [],
+      }),
+    );
+
+    // 1. Missing --plan is rejected.
+    const noPlan = await runDeliveryCli([
+      "merge",
+      "--input",
+      reportA,
+      "--input",
+      reportB,
+    ]);
+    expect(noPlan.rc).toBe(2);
+
+    // 2. Missing shard (only reportA supplied for a 2-unit plan).
+    const missingShard = await runDeliveryCli([
+      "merge",
+      "--plan",
+      planPath,
+      "--input",
+      reportA,
+    ]);
+    expect(missingShard.rc).toBe(1);
+    expect(
+      (
+        missingShard.payload.issues as Array<{ code: string; unitId?: string }>
+      ).some(
+        (i) => i.code === "MISSING_PLANNED_UNIT" && i.unitId === unitB.unitId,
+      ),
+    ).toBe(true);
+
+    // 3. Empty shard cannot merge as completed.
+    const withEmpty = await runDeliveryCli([
+      "merge",
+      "--plan",
+      planPath,
+      "--input",
+      reportA,
+      "--input",
+      emptyReport,
+    ]);
+    expect(withEmpty.rc).toBe(1);
+    const emptyCodes = new Set(
+      (withEmpty.payload.issues as Array<{ code: string }>).map((i) => i.code),
+    );
+    expect(emptyCodes.has("EMPTY_WORKER_REPORT")).toBe(true);
+    expect(emptyCodes.has("MISSING_PLANNED_UNIT")).toBe(true);
+
+    // 4. Plan drift (source digest changed + extra unplanned unit + unitId/path swap).
+    const mutatedPlanPath = path.join(work, "partition-mutated.json");
+    const mutatedPlan = JSON.parse(
+      await fs.readFile(planPath, "utf8"),
+    ) as Record<string, any>;
+    mutatedPlan.units[0].source.sha256 = sha256("alpha-v2-changed");
+    await fs.writeFile(mutatedPlanPath, JSON.stringify(mutatedPlan));
+    const staleDigest = await runDeliveryCli([
+      "merge",
+      "--plan",
+      mutatedPlanPath,
+      "--input",
+      reportA,
+      "--input",
+      reportB,
+    ]);
+    expect(staleDigest.rc).toBe(1);
+    expect(
+      (staleDigest.payload.issues as Array<{ code: string }>).some(
+        (i) => i.code === "STALE_SOURCE_DIGEST",
+      ),
+    ).toBe(true);
+
+    const driftedWorker = path.join(work, "worker-drifted.json");
+    await fs.writeFile(
+      driftedWorker,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "general-organization",
+        runId: "wrong-run",
+        planSha256: "f".repeat(64),
+        items: [
+          {
+            id: "swapped",
+            unitId: unitA.unitId,
+            format: "epub",
+            source: unitB.source,
+            final: {
+              path: path.join(outDir, "swapped.epub"),
+              sha256: sha256("swapped"),
+            },
+          },
+          {
+            id: "unknown-unit",
+            unitId: "book-999",
+            format: "epub",
+            source: {
+              path: path.join(inbox, "extra.epub"),
+              sha256: sha256("extra"),
+            },
+            final: {
+              path: path.join(outDir, "extra.epub"),
+              sha256: sha256("extra-out"),
+            },
+          },
+          {
+            id: "unplanned-src",
+            format: "epub",
+            source: {
+              path: path.join(inbox, "ghost.epub"),
+              sha256: sha256("ghost"),
+            },
+            final: {
+              path: path.join(outDir, "ghost.epub"),
+              sha256: sha256("ghost-out"),
+            },
+          },
+        ],
+      }),
+    );
+    const driftRes = await runDeliveryCli([
+      "merge",
+      "--plan",
+      planPath,
+      "--input",
+      driftedWorker,
+    ]);
+    expect(driftRes.rc).toBe(1);
+    const driftCodes = new Set(
+      (driftRes.payload.issues as Array<{ code: string }>).map((i) => i.code),
+    );
+    expect(driftCodes.has("PLAN_RUN_ID_MISMATCH")).toBe(true);
+    expect(driftCodes.has("STALE_PLAN_REPORT")).toBe(true);
+    expect(driftCodes.has("PLAN_UNIT_SOURCE_MISMATCH")).toBe(true);
+    expect(driftCodes.has("UNKNOWN_PLAN_UNIT")).toBe(true);
+    expect(driftCodes.has("UNPLANNED_SOURCE_ITEM")).toBe(true);
+
+    // 5. Case-differing source paths remain distinct; only outputs use case-folded portability check.
+    const casePlanPath = path.join(work, "case-plan.json");
+    const upperSrc = {
+      path: path.join(inbox, "Book.epub"),
+      sha256: sha256("upper-book"),
+    };
+    const lowerSrc = {
+      path: path.join(inbox, "book.epub"),
+      sha256: sha256("lower-book"),
+    };
+    await fs.writeFile(
+      casePlanPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        operation: "book-partition",
+        granularity: "book",
+        runId: "case-run",
+        inputDir: inbox,
+        workDir: work,
+        sidecarSnapshot: null,
+        bookCount: 2,
+        recommendedConcurrency: 2,
+        resourceBudget: {
+          perWorkerMemoryMiB: 768,
+          cpuCount: 4,
+          usableMemoryMiB: 4096,
+          maxWorkers: 4,
+        },
+        units: [
+          {
+            unitId: "book-001",
+            relativePath: "Book.epub",
+            format: "epub",
+            source: upperSrc,
+            workDir: path.join(work, "case-run", "book-001"),
+            reportsDir: path.join(work, "case-run", "book-001", "reports"),
+            lockPath: path.join(
+              work,
+              "case-run",
+              "book-001",
+              "conversion.lock.json",
+            ),
+            workerReportPath: path.join(
+              work,
+              "case-run",
+              "book-001",
+              "delivery-report.json",
+            ),
+          },
+          {
+            unitId: "book-002",
+            relativePath: "book.epub",
+            format: "epub",
+            source: lowerSrc,
+            workDir: path.join(work, "case-run", "book-002"),
+            reportsDir: path.join(work, "case-run", "book-002", "reports"),
+            lockPath: path.join(
+              work,
+              "case-run",
+              "book-002",
+              "conversion.lock.json",
+            ),
+            workerReportPath: path.join(
+              work,
+              "case-run",
+              "book-002",
+              "delivery-report.json",
+            ),
+          },
+        ],
+      }),
+    );
+    const caseWorker1 = path.join(work, "case-w1.json");
+    const caseWorker2 = path.join(work, "case-w2.json");
+    const caseWorker2Collide = path.join(work, "case-w2-collide.json");
+    await fs.writeFile(
+      caseWorker1,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            id: "upper",
+            unitId: "book-001",
+            format: "epub",
+            source: upperSrc,
+            final: {
+              path: path.join(outDir, "Upper-Book.epub"),
+              sha256: sha256("out-upper"),
+            },
+          },
+        ],
+      }),
+    );
+    await fs.writeFile(
+      caseWorker2,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            id: "lower",
+            unitId: "book-002",
+            format: "epub",
+            source: lowerSrc,
+            final: {
+              path: path.join(outDir, "lower-distinct.epub"),
+              sha256: sha256("out-lower"),
+            },
+          },
+        ],
+      }),
+    );
+    await fs.writeFile(
+      caseWorker2Collide,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            id: "lower",
+            unitId: "book-002",
+            format: "epub",
+            source: lowerSrc,
+            final: {
+              path: path.join(outDir, "upper-book.epub"),
+              sha256: sha256("out-lower"),
+            },
+          },
+        ],
+      }),
+    );
+    const caseOk = await runDeliveryCli([
+      "merge",
+      "--plan",
+      casePlanPath,
+      "--input",
+      caseWorker1,
+      "--input",
+      caseWorker2,
+    ]);
+    expect(caseOk.rc).toBe(0);
+    expect((caseOk.payload.items as unknown[]).length).toBe(2);
+
+    const caseOutCollide = await runDeliveryCli([
+      "merge",
+      "--plan",
+      casePlanPath,
+      "--input",
+      caseWorker1,
+      "--input",
+      caseWorker2Collide,
+    ]);
+    expect(caseOutCollide.rc).toBe(1);
+    const caseCollideCodes = new Set(
+      (caseOutCollide.payload.issues as Array<{ code: string }>).map(
+        (i) => i.code,
+      ),
+    );
+    expect(caseCollideCodes.has("FINAL_OUTPUT_COLLISION")).toBe(true);
+    expect(caseCollideCodes.has("DUPLICATE_SOURCE_ITEM")).toBe(false);
+
+    // 6. 1-source-to-multiple-outputs (finalOutputs) succeeds when outputs are portable-unique,
+    // and rejects case-colliding outputs inside finalOutputs.
+    const multiOutWorker = path.join(work, "worker-multi-out.json");
+    const multiOutCollideWorker = path.join(
+      work,
+      "worker-multi-out-collide.json",
+    );
+    await fs.writeFile(
+      multiOutWorker,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "general-organization",
+        items: [
+          {
+            id: "alpha-anthology",
+            unitId: unitA.unitId,
+            format: "epub",
+            source: unitA.source,
+            finalOutputs: [
+              {
+                path: path.join(outDir, "alpha-vol-01.epub"),
+                sha256: sha256("vol1"),
+              },
+              {
+                path: path.join(outDir, "alpha-vol-02.epub"),
+                sha256: sha256("vol2"),
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    await fs.writeFile(
+      multiOutCollideWorker,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "general-organization",
+        items: [
+          {
+            id: "alpha-anthology",
+            unitId: unitA.unitId,
+            format: "epub",
+            source: unitA.source,
+            finalOutputs: [
+              {
+                path: path.join(outDir, "Alpha-Vol-01.epub"),
+                sha256: sha256("vol1"),
+              },
+              {
+                path: path.join(outDir, "alpha-vol-01.epub"),
+                sha256: sha256("vol2"),
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const multiOk = await runDeliveryCli([
+      "merge",
+      "--plan",
+      planPath,
+      "--input",
+      multiOutWorker,
+      "--input",
+      reportB,
+    ]);
+    expect(multiOk.rc).toBe(0);
+    expect(multiOk.payload.status).toBe("completed");
+    expect((multiOk.payload.items as unknown[]).length).toBe(2);
+
+    const multiCollide = await runDeliveryCli([
+      "merge",
+      "--plan",
+      planPath,
+      "--input",
+      multiOutCollideWorker,
+      "--input",
+      reportB,
+    ]);
+    expect(multiCollide.rc).toBe(1);
+    expect(
+      (multiCollide.payload.issues as Array<{ code: string }>).some(
+        (i) => i.code === "FINAL_OUTPUT_COLLISION",
+      ),
+    ).toBe(true);
   });
 
   it("computes resource-budgeted concurrency recommendations and enforces --max-workers on partition", async () => {

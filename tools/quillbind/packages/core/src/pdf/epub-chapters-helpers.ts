@@ -156,7 +156,8 @@ function renderSingleInlineRun(
   }
   if (run.kind === "math-inline") {
     ctx.hasMath = true;
-    return validateOrCompileMath(ctx.compileMath, run, false);
+    const mml = validateOrCompileMath(ctx.compileMath, run, false);
+    return `<span class="math-inline" tabindex="0">${mml}</span>`;
   }
   return renderNoteRefInlineRun(run, pageNum, ctx);
 }

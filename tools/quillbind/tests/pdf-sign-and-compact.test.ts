@@ -5,6 +5,7 @@ import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   PDF_SPEC_SCHEMA_VERSION,
+  buildEpubFromPdfSpec,
   checkPdfSpec,
   signPdfVerification,
   sliceRenderedPageTiles,
@@ -405,4 +406,63 @@ describe("WebP/JPEG tile encoding, previewPath ordering, and compact PDF payload
     expect(inspectCompact.renderedPagesCount).toBe(2);
     expect(inspectCompact.imagesCount).toBe(1);
   });
+
+  it("contains wide inline MathML in PDF-to-EPUB without 320px large QA overflow", async () => {
+    const root = await makeTempDir();
+    const specPath = path.join(root, "math-spec.json");
+    const outEpub = path.join(root, "math.epub");
+    const reportsDir = path.join(root, "reports");
+    const wideTex = String.raw`\text{效率} = \frac{P}{W} = \text{常数} \times \frac{1}{n^{2/3}}\left(\frac{\sqrt[3]{E}}{\rho}\right)\left(\frac{P^{2/3}}{L^{5/3}}\right)`;
+    const spec: PdfSpec = {
+      schemaVersion: PDF_SPEC_SCHEMA_VERSION,
+      kind: "quillbind-pdf-spec",
+      theme: "literature",
+      source: {
+        path: "/tmp/math.pdf",
+        sha256: SRC_SHA,
+        pdfVersion: "1.7",
+        pageCount: 1,
+        classification: "digital",
+      },
+      metadata: {
+        title: "Inline Math Overflow Regression",
+        authors: ["Test Author"],
+        language: "zh-Hans-CN",
+        description: "Test wide inline math containment.",
+        tags: [],
+        modified: "2026-01-01T00:00:00Z",
+      },
+      frontmatter: { includeTitlepage: false, includeColophon: false },
+      outline: [{ title: "Chapter 1", page: 1, children: [] }],
+      shards: [{ id: "s1", pageStart: 1, pageEnd: 1 }],
+      pages: [
+        {
+          page: 1,
+          widthPt: 400,
+          heightPt: 600,
+          rotate: 0,
+          classification: "digital",
+          ocrTrust: "digital-native",
+          blocks: [
+            { kind: "heading", level: 1, text: "Chapter 1" },
+            {
+              kind: "paragraph",
+              text: `公式 ${wideTex}`,
+              inlines: [
+                { kind: "text", text: "公式 " },
+                { kind: "math-inline", tex: wideTex, alt: "efficiency" },
+              ],
+            },
+          ],
+          footnotes: [],
+        },
+      ],
+    };
+    await fs.writeFile(specPath, JSON.stringify(spec, null, 2));
+    const built = await buildEpubFromPdfSpec(specPath, outEpub, {
+      reports: reportsDir,
+      release: true,
+    });
+    expect(built.status).toBe("pass");
+  }, 60000);
 });

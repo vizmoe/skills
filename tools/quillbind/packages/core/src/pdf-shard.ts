@@ -53,3 +53,8 @@ export {
   type CleanPdfWorkResult,
   type RemovedScratchDir,
 } from "./pdf/clean-work.js";
+export {
+  signPdfVerification,
+  type SignPdfVerificationOptions,
+  type SignPdfVerificationResult,
+} from "./pdf/sign-verification.js";

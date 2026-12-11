@@ -68,11 +68,70 @@ const AUTHORING_COMMANDS = new Set([
   "formats",
 ]);
 
+function formatCompactRangeList(pages: readonly unknown[]): string {
+  const nums = [
+    ...new Set(pages.filter((n): n is number => typeof n === "number")),
+  ].sort((a, b) => a - b);
+  if (nums.length === 0) return "";
+  const ranges: string[] = [];
+  let start = nums[0]!;
+  let prev = start;
+  for (let i = 1; i < nums.length; i++) {
+    const cur = nums[i]!;
+    if (cur === prev + 1) {
+      prev = cur;
+    } else {
+      ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
+      start = cur;
+      prev = cur;
+    }
+  }
+  ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
+  return ranges.join(",");
+}
+
+function isFlaggedPdfCheckPage(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const rec = entry as Record<string, unknown>;
+  const errors = Array.isArray(rec.errors) ? rec.errors.length : 0;
+  const warnings = Array.isArray(rec.warnings) ? rec.warnings.length : 0;
+  return errors > 0 || warnings > 0;
+}
+
+function compactPdfField(
+  record: Record<string, unknown>,
+  key: string,
+  item: unknown,
+  out: Record<string, unknown>,
+): boolean {
+  if (!Array.isArray(item)) return false;
+  if (record.operation === "pdf-check-spec" && key === "pages") {
+    const flagged = item.filter(isFlaggedPdfCheckPage).map(compactPayload);
+    out.cleanPageCount = item.length - flagged.length;
+    out.flaggedPages = flagged;
+    return true;
+  }
+  if (record.operation === "pdf-init-spec" && key === "unverifiedPages") {
+    out.unverifiedPagesCount = item.length;
+    out.unverifiedPageRanges = formatCompactRangeList(item);
+    return true;
+  }
+  if (
+    typeof record.pdfVersion === "string" &&
+    (key === "pages" || key === "renderedPages" || key === "images")
+  ) {
+    out[`${key}Count`] = item.length;
+    return true;
+  }
+  return false;
+}
+
 export function compactPayload(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(compactPayload);
   if (!value || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+  for (const [key, item] of Object.entries(record)) {
     if (
       (key === "preserved" ||
         key === "unchangedResources" ||
@@ -86,6 +145,7 @@ export function compactPayload(value: unknown): unknown {
       out.casesCount = item.length;
       continue;
     }
+    if (compactPdfField(record, key, item, out)) continue;
     out[key] = compactPayload(item);
   }
   return out;

@@ -523,9 +523,20 @@ describe("WebP/JPEG tile encoding, previewPath ordering, and compact PDF payload
                 [
                   { text: "", header: true },
                   { text: "关节", header: true },
+                  {
+                    text: "E/ρ",
+                    header: true,
+                    inlines: [
+                      {
+                        kind: "math-inline",
+                        tex: String.raw`E/\rho`,
+                        alt: "E/ρ",
+                      },
+                    ],
+                  },
                 ],
               ],
-              body: [[{ text: "动作" }, { text: "髋关节" }]],
+              body: [[{ text: "动作" }, { text: "髋关节" }, { text: "1.0" }]],
             },
             {
               kind: "table",

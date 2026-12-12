@@ -659,4 +659,163 @@ p { margin: 0; line-height: 1.4; }
       ]);
     }
   }, 60000);
+
+  it("ignores invisible MathML operators and overflow-clipped scrollable table cells during pagination QA", async () => {
+    const preset = await loadPresetStyles("technical");
+    const baseCss = preset
+      .find((s) => s.href.endsWith("/base.css"))!
+      .bytes.toString("utf8");
+    const themeCss = preset
+      .find((s) => s.href.endsWith("/theme.css"))!
+      .bytes.toString("utf8");
+    const figurePng = await makePng(548, 465);
+
+    const wideHeaders = Array.from(
+      { length: 8 },
+      (_, i) => `<th>${(i + 1) * 50}cm（${(i + 1) * 20}in）</th>`,
+    ).join("");
+    const wideCells = Array.from(
+      { length: 8 },
+      (_, i) =>
+        `<td>${(i + 1).toFixed(1)}kg（${((i + 1) * 2.2).toFixed(1)}lb）</td>`,
+    ).join("");
+    const wideRows = Array.from(
+      { length: 9 },
+      () => `<tr>${wideCells}</tr>`,
+    ).join("");
+
+    const buildDoc = (bodyHtml: string, extraCss = "") =>
+      pack(
+        new Map<string, Uint8Array>([
+          ["mimetype", Buffer.from("application/epub+zip")],
+          [
+            "META-INF/container.xml",
+            Buffer.from(
+              '<?xml version="1.0" encoding="utf-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+            ),
+          ],
+          [
+            "EPUB/package.opf",
+            Buffer.from(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:33333333-4444-5555-6666-777777777777</dc:identifier>
+    <dc:title>Pagination MathML &amp; Scrollable Table Test</dc:title>
+    <dc:language>zh-CN</dc:language>
+    <meta property="dcterms:modified">2026-12-12T00:00:00Z</meta>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="ch1" href="text/ch-001.xhtml" media-type="application/xhtml+xml" properties="mathml"/>
+    <item id="css-base" href="styles/base.css" media-type="text/css"/>
+    <item id="css-theme" href="styles/theme.css" media-type="text/css"/>
+    <item id="img-fig" href="images/fig.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>`),
+          ],
+          [
+            "EPUB/nav.xhtml",
+            Buffer.from(`<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="zh-CN" xml:lang="zh-CN">
+<head><title>目录</title></head>
+<body><nav epub:type="toc"><h1>目录</h1><ol><li><a href="text/ch-001.xhtml">第一章</a></li></ol></nav></body>
+</html>`),
+          ],
+          [
+            "EPUB/text/ch-001.xhtml",
+            Buffer.from(`<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="zh-CN" xml:lang="zh-CN">
+<head><title>第一章</title><link rel="stylesheet" type="text/css" href="../styles/base.css"/><link rel="stylesheet" type="text/css" href="../styles/theme.css"/></head>
+<body><main epub:type="bodymatter">${bodyHtml}</main></body>
+</html>`),
+          ],
+          [
+            "EPUB/styles/base.css",
+            Buffer.from(`${baseCss}\n${PDF_LAYOUT_CSS}\n${extraCss}`),
+          ],
+          ["EPUB/styles/theme.css", Buffer.from(themeCss)],
+          ["EPUB/images/fig.png", figurePng],
+        ]),
+        946684800,
+      );
+
+    const mathAndScrollableTableBody = `
+      <h1>第一章</h1>
+      <div class="math-display" role="region" aria-label="力学公式" tabindex="0">
+        <math xmlns="http://www.w3.org/1998/Math/MathML" display="block">
+          <msub><mi>F</mi><mn>1</mn></msub><mo>=</mo><mn>9.8</mn><mo>&#x2062;</mo><mi>cos</mi><mo>&#x2061;</mo><msup><mn>0</mn><mo>&#x2218;</mo></msup>
+        </math>
+      </div>
+      <div class="table-container" role="region" aria-label="宽表" tabindex="0">
+        <table><caption>表16.1 宽表</caption><thead><tr>${wideHeaders}</tr></thead><tbody>${wideRows}</tbody></table>
+      </div>
+      <figure><img src="../images/fig.png" alt="训练照片"/><figcaption>图 16.1 紧随宽表后的插图</figcaption></figure>
+      ${PROSE_PARAGRAPHS}
+    `;
+
+    const browser = await chromium.launch({
+      executablePath: await browserPath(),
+      headless: true,
+    });
+    const servers: Awaited<ReturnType<typeof serveEpub>>[] = [];
+    try {
+      const page = await browser.newPage();
+
+      // 1. Both invisible MathML operators and clipped scrollable table next to an image pass.
+      const passInfo = inspectBytes(buildDoc(mathAndScrollableTableBody));
+      const passServer = await serveEpub(passInfo);
+      servers.push(passServer);
+      const passRes = await checkPagination(
+        page,
+        passInfo.documents.get("EPUB/text/ch-001.xhtml")!,
+        { name: "EPUB/text/ch-001.xhtml", origin: passServer.origin },
+      );
+      expect(passRes.case.status, JSON.stringify(passRes)).toBe("pass");
+      expect(passRes.case.metrics.hiddenText).toBe(0);
+      expect(passRes.case.metrics.imageOverlaps).toBe(0);
+
+      // 2. Unclipped wide table spilling into the next column's image still fails QA_IMAGE_OVERLAP.
+      const unclippedInfo = inspectBytes(
+        buildDoc(
+          mathAndScrollableTableBody,
+          ".table-container { overflow: visible !important; }",
+        ),
+      );
+      const unclippedServer = await serveEpub(unclippedInfo);
+      servers.push(unclippedServer);
+      const unclippedRes = await checkPagination(
+        page,
+        unclippedInfo.documents.get("EPUB/text/ch-001.xhtml")!,
+        { name: "EPUB/text/ch-001.xhtml", origin: unclippedServer.origin },
+      );
+      expect(unclippedRes.case.status).toBe("fail");
+      expect(unclippedRes.diagnostics.map((d) => d.code)).toContain(
+        "QA_IMAGE_OVERLAP",
+      );
+
+      // 3. Genuinely hidden visible text still fails QA_PAGINATION.
+      const hiddenTextInfo = inspectBytes(
+        buildDoc(
+          `<h1>第一章</h1><p>正文<span style="display: none">不应该丢失的正文</span>继续。</p>`,
+        ),
+      );
+      const hiddenServer = await serveEpub(hiddenTextInfo);
+      servers.push(hiddenServer);
+      const hiddenRes = await checkPagination(
+        page,
+        hiddenTextInfo.documents.get("EPUB/text/ch-001.xhtml")!,
+        { name: "EPUB/text/ch-001.xhtml", origin: hiddenServer.origin },
+      );
+      expect(hiddenRes.case.status).toBe("fail");
+      expect(hiddenRes.diagnostics.map((d) => d.code)).toContain(
+        "QA_PAGINATION",
+      );
+    } finally {
+      await Promise.allSettled([
+        browser.close(),
+        ...servers.map((s) => s.close()),
+      ]);
+    }
+  }, 60000);
 });

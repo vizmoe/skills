@@ -71,14 +71,47 @@ function browserCollectPaginationText(allowSourceHidden: boolean): {
   fragments: number;
   textRects: PaginationRect[];
 } {
+  type ClipLayer = {
+    x: boolean;
+    y: boolean;
+    rects: PaginationRect[];
+  };
   const hiddenElements = new Set<Element | null>();
+  const clipMap = new Map<Element, ClipLayer[]>();
+  const toRect = (r: DOMRect): PaginationRect => ({
+    left: r.left,
+    right: r.right,
+    top: r.top,
+    bottom: r.bottom,
+    width: r.width,
+    height: r.height,
+  });
   for (const el of Array.from(document.body.querySelectorAll("*"))) {
+    const parent = el.parentElement;
+    const style = getComputedStyle(el);
     if (
-      hiddenElements.has(el.parentElement) ||
+      hiddenElements.has(parent) ||
       el.hasAttribute("hidden") ||
-      (allowSourceHidden && getComputedStyle(el).display === "none")
+      (allowSourceHidden && style.display === "none")
     ) {
       hiddenElements.add(el);
+      continue;
+    }
+    const parentClips = parent ? clipMap.get(parent) : undefined;
+    const clipX = style.overflowX !== "visible";
+    const clipY = style.overflowY !== "visible";
+    if (clipX || clipY) {
+      const rects = Array.from(el.getClientRects())
+        .filter((r) => r.width * r.height > 0)
+        .map(toRect);
+      clipMap.set(
+        el,
+        parentClips
+          ? [...parentClips, { x: clipX, y: clipY, rects }]
+          : [{ x: clipX, y: clipY, rects }],
+      );
+    } else if (parentClips) {
+      clipMap.set(el, parentClips);
     }
   }
   const excludedTags = new Set(["STYLE", "SCRIPT", "NOSCRIPT"]);
@@ -89,8 +122,13 @@ function browserCollectPaginationText(allowSourceHidden: boolean): {
   while (walker.nextNode()) {
     const node = walker.currentNode;
     const parent = node.parentElement;
+    // Unicode zero-width format controls and invisible MathML operators (e.g. U+2061 FUNCTION APPLICATION)
+    // legitimately produce zero-area client rects and are not lost content.
+    const visibleText = (node.textContent ?? "")
+      .replace(/[\u200B-\u200D\u2060-\u2064\uFEFF]/gu, "")
+      .trim();
     if (
-      !node.textContent?.trim() ||
+      !visibleText ||
       excludedTags.has(parent?.tagName ?? "") ||
       hiddenElements.has(parent)
     ) {
@@ -98,24 +136,46 @@ function browserCollectPaginationText(allowSourceHidden: boolean): {
     }
     const range = document.createRange();
     range.selectNodeContents(node);
-    const visible = Array.from(range.getClientRects()).filter(
-      (r) => r.width * r.height > 0,
-    );
+    const visible = Array.from(range.getClientRects())
+      .filter((r) => r.width * r.height > 0)
+      .map(toRect);
     fragments += visible.length;
     if (!visible.length) {
       hiddenText++;
       continue;
     }
-    textRects.push(
-      ...visible.map((r) => ({
-        left: r.left,
-        right: r.right,
-        top: r.top,
-        bottom: r.bottom,
-        width: r.width,
-        height: r.height,
-      })),
-    );
+    const clips = parent ? clipMap.get(parent) : undefined;
+    if (!clips) {
+      textRects.push(...visible);
+      continue;
+    }
+    let clipped = visible;
+    for (const layer of clips) {
+      const next: PaginationRect[] = [];
+      for (const cur of clipped) {
+        for (const box of layer.rects) {
+          const left = layer.x ? Math.max(cur.left, box.left) : cur.left;
+          const right = layer.x ? Math.min(cur.right, box.right) : cur.right;
+          const top = layer.y ? Math.max(cur.top, box.top) : cur.top;
+          const bottom = layer.y
+            ? Math.min(cur.bottom, box.bottom)
+            : cur.bottom;
+          if (right > left && bottom > top) {
+            next.push({
+              left,
+              right,
+              top,
+              bottom,
+              width: right - left,
+              height: bottom - top,
+            });
+          }
+        }
+      }
+      clipped = next;
+      if (!clipped.length) break;
+    }
+    textRects.push(...clipped);
   }
   return { hiddenText, fragments, textRects };
 }

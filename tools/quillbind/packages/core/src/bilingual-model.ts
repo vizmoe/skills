@@ -9,13 +9,6 @@ export function isTranslationMode(value: string): value is TranslationMode {
   return value === "bilingual" || value === "target-only";
 }
 
-export const TRANSLATION_STYLES = ["paired", "plain"] as const;
-export type TranslationStyle = (typeof TRANSLATION_STYLES)[number];
-
-export function isTranslationStyle(value: string): value is TranslationStyle {
-  return value === "paired" || value === "plain";
-}
-
 export const TRANSLATION_SKIP_REASONS = [
   "whitespace",
   "link",

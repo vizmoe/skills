@@ -80,7 +80,6 @@ export const CLI_OPTIONS = {
   glossary: { type: "string" },
   "keep-vertical": { type: "boolean" },
   translations: { type: "string" },
-  style: { type: "string" },
 } as const satisfies ParseArgsOptionsConfig;
 
 export function parseCliArgs(args?: string[]) {
@@ -275,7 +274,6 @@ const PRE_THEME_CROSS_COMMAND_RULES: readonly CrossCommandRule[] = [
       "exclude-docs",
       "auto-classify",
       "translations",
-      "style",
     ],
     match: "defined",
     allowEpubTranslate: true,

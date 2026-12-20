@@ -15,7 +15,6 @@ import {
   translationMergedFileSchema,
   translationPlanSchema,
   translationVerificationFileSchema,
-  type TranslationStyle,
 } from "../bilingual-model.js";
 import { renderBilingualEpub, type BilingualRenderResult } from "./render.js";
 
@@ -184,7 +183,6 @@ export async function buildBilingualEpub(
     plan: string;
     translations: string;
     verification: string;
-    style?: TranslationStyle;
     reports?: string;
     release?: boolean;
     signal?: AbortSignal;
@@ -218,7 +216,6 @@ export async function buildBilingualEpub(
     JSON.parse(verificationBytes.toString("utf8")),
   );
 
-  const style: TranslationStyle = options.style ?? "paired";
   const reportsDir = options.reports
     ? path.resolve(options.reports)
     : `${resolvedOutput}.reports`;
@@ -234,12 +231,10 @@ export async function buildBilingualEpub(
     const first = renderBilingualEpub(sourceBytes, plan, merged, {
       planSha256,
       verification,
-      style,
     });
     const second = renderBilingualEpub(sourceBytes, plan, merged, {
       planSha256,
       verification,
-      style,
     });
     const firstSha = sha256(first.bytes);
     const secondSha = sha256(second.bytes);
@@ -284,7 +279,6 @@ export async function buildBilingualEpub(
       sourceLanguage: plan.source.sourceLanguage,
       targetLanguage: plan.targetLanguage,
       mode: plan.mode,
-      style,
       ...(first.bilingualStylesheet
         ? { bilingualStylesheet: first.bilingualStylesheet }
         : {}),

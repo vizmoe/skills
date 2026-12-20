@@ -19,7 +19,6 @@ import {
   findMarkers,
   initTranslationShards,
   isTranslationMode,
-  isTranslationStyle,
   isWordlessInline,
   mergeTranslationShards,
   partitionEpubForTranslation,
@@ -184,9 +183,6 @@ describe("Bilingual atomic inline markers", () => {
     expect(isTranslationMode("bilingual")).toBe(true);
     expect(isTranslationMode("target-only")).toBe(true);
     expect(isTranslationMode("other")).toBe(false);
-    expect(isTranslationStyle("paired")).toBe(true);
-    expect(isTranslationStyle("plain")).toBe(true);
-    expect(isTranslationStyle("fancy")).toBe(false);
 
     expect(isWordlessInline("https://example.org/a/b?x=1&y=2")).toBe(true);
     expect(isWordlessInline("0 . 2 1 ( 9 6 0 ) + 2 4 6 3 = 2 6 6 4")).toBe(
@@ -787,13 +783,12 @@ describe("Translation sharding, Markdown/JSON round-trip, QA signals, verifier s
 });
 
 describe("Bilingual EPUB write-back builder, lintCss styling, and CLI translate-build", () => {
-  it("produces lintCss-compliant bilingual stylesheets and deterministic distinct UUIDv5 identities", () => {
-    expect(
-      lintCss(bilingualStylesheetCss("paired"), "bilingual.css").status,
-    ).toBe("pass");
-    expect(
-      lintCss(bilingualStylesheetCss("plain"), "bilingual.css").status,
-    ).toBe("pass");
+  it("produces lintCss-compliant borderless bilingual stylesheets and deterministic distinct UUIDv8 identities", () => {
+    const css = bilingualStylesheetCss();
+    expect(lintCss(css, "bilingual.css").status).toBe("pass");
+    expect(css).not.toContain("border-inline-start");
+    expect(css).not.toContain("padding-inline-start");
+    expect(css).not.toContain("text-indent");
     const id1 = deriveBilingualUuid("urn:uuid:abc", "zh-Hans", "bilingual");
     const id2 = deriveBilingualUuid("urn:uuid:abc", "zh-Hans", "bilingual");
     const idTargetOnly = deriveBilingualUuid(
@@ -874,7 +869,6 @@ describe("Bilingual EPUB write-back builder, lintCss styling, and CLI translate-
         plan: planPath,
         translations: mergedPath,
         verification: verPath,
-        style: "paired",
       });
       return { res, outPath, planPath, mergedPath, verPath, plan, merged, ver };
     };
@@ -900,12 +894,13 @@ describe("Bilingual EPUB write-back builder, lintCss styling, and CLI translate-
       ),
     ).toEqual([]);
     const biInfo = inspectBytes(biBytes, true);
-    expect(
-      lintCss(
-        biInfo.entries.get("EPUB/quillbind-bilingual.css")!.bytes.toString(),
-        "EPUB/quillbind-bilingual.css",
-      ).status,
-    ).toBe("pass");
+    const biCss = biInfo.entries
+      .get("EPUB/quillbind-bilingual.css")!
+      .bytes.toString();
+    expect(lintCss(biCss, "EPUB/quillbind-bilingual.css").status).toBe("pass");
+    expect(biCss).not.toContain("border-inline-start");
+    expect(biCss).not.toContain("padding-inline-start");
+    expect(biCss).not.toContain("text-indent");
     const biOpf = biInfo.entries.get("EPUB/package.opf")!.bytes.toString();
     expect(biOpf).toContain(bi.res.derivedIdentifier);
     expect(biOpf).toContain(
@@ -976,7 +971,7 @@ describe("Bilingual EPUB write-back builder, lintCss styling, and CLI translate-
     expect(toCh1).toContain('id="ref-1"');
     expect(toCh1).toContain("<code>Ctrl+C</code>");
 
-    // 3. CLI `epub translate-build` with --style plain + error guards
+    // 3. CLI `epub translate-build` + error guards
     const cli = path.join(repoRoot, "packages/cli/src/index.ts");
     const invoke = (args: string[]) =>
       run(process.execPath, ["--import", "tsx", cli, ...args], {
@@ -993,8 +988,6 @@ describe("Bilingual EPUB write-back builder, lintCss styling, and CLI translate-
       bi.mergedPath,
       "--verification",
       bi.verPath,
-      "--style",
-      "plain",
       "--output",
       cliOut,
       "--json",
@@ -1002,12 +995,10 @@ describe("Bilingual EPUB write-back builder, lintCss styling, and CLI translate-
     expect(cliBuild.exitCode, cliBuild.stdout + cliBuild.stderr).toBe(0);
     const cliPayload = JSON.parse(cliBuild.stdout) as {
       status: string;
-      style: string;
       outputSha256: string;
       reports: string;
     };
     expect(cliPayload.status).toBe("pass");
-    expect(cliPayload.style).toBe("plain");
     expect(sha256(await fs.readFile(cliOut))).toBe(cliPayload.outputSha256);
     const savedRep = await readJson<typeof cliPayload>(
       path.join(cliPayload.reports, "translation.json"),
@@ -1025,13 +1016,12 @@ describe("Bilingual EPUB write-back builder, lintCss styling, and CLI translate-
       "--verification",
       bi.verPath,
       "--style",
-      "neon",
+      "paired",
       "--output",
       path.join(root, "bad-style.epub"),
       "--json",
     ]);
     expect(badStyle.exitCode).toBe(1);
-    expect(JSON.parse(badStyle.stdout).code).toBe("ARGUMENT_CONFLICT");
 
     // Self-approved verification rejected by renderBilingualEpub
     const selfVer: TranslationVerificationFile = {

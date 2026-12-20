@@ -4,7 +4,6 @@ import {
   createTranslationPlan,
   initTranslationShards,
   isTranslationMode,
-  isTranslationStyle,
   mergeTranslationShards,
   validateTranslationShard,
 } from "@quillbind/core";
@@ -23,7 +22,7 @@ export const TRANSLATE_HELP = [
   "quillbind epub translate-validate-shard <shard-file-or-dir> [--plan PLAN.json]",
   "quillbind epub translate-merge <plan.json> --shards <paths> --output <merged.json>",
   "quillbind epub translate-check <merged.json> [--plan PLAN.json] [--glossary GLOSSARY.json] [--verification VERIFICATION.json]",
-  "quillbind epub translate-build <source.epub> --plan <plan.json> --translations <merged.json> --verification <verification.json> --output <bilingual.epub> [--style paired|plain] [--reports DIR] [--release]",
+  "quillbind epub translate-build <source.epub> --plan <plan.json> --translations <merged.json> --verification <verification.json> --output <bilingual.epub> [--reports DIR] [--release]",
 ] as const;
 
 const TRANSLATE_SUBCOMMAND_LIST = [
@@ -51,12 +50,6 @@ function parseTranslationMode(raw: string | undefined) {
   if (raw === undefined) return undefined;
   if (isTranslationMode(raw)) return raw;
   fail("ARGUMENT_CONFLICT", "--mode must be bilingual or target-only");
-}
-
-function parseTranslationStyle(raw: string | undefined) {
-  if (raw === undefined) return undefined;
-  if (isTranslationStyle(raw)) return raw;
-  fail("ARGUMENT_CONFLICT", "--style must be paired or plain");
 }
 
 export async function runTranslateCommand(
@@ -125,7 +118,6 @@ export async function runTranslateCommand(
         }),
       };
     case "translate-build": {
-      const parsedStyle = parseTranslationStyle(values.style);
       return {
         output: await buildBilingualEpub(
           file,
@@ -134,7 +126,6 @@ export async function runTranslateCommand(
             plan: required(values.plan, "--plan"),
             translations: required(values.translations, "--translations"),
             verification: required(values.verification, "--verification"),
-            style: parsedStyle,
             reports: values.reports,
             release: values.release,
             signal,

@@ -15,7 +15,6 @@ import type {
   TranslationMergedFile,
   TranslationMode,
   TranslationPlan,
-  TranslationStyle,
   TranslationUnit,
   TranslationVerificationFile,
 } from "../bilingual-model.js";
@@ -35,26 +34,7 @@ import { assertTranslationVerified } from "./shard-qa.js";
 
 export { deriveBilingualUuid } from "./render-package.js";
 
-export function bilingualStylesheetCss(
-  style: TranslationStyle = "paired",
-): string {
-  if (style === "plain") {
-    return `/* Quillbind bilingual translation layout (plain): preserves reading-system typography, line-height and colors. */
-.quillbind-source {
-  margin-bottom: 0.25em;
-  break-after: avoid;
-  page-break-after: avoid;
-}
-.quillbind-translation {
-  margin-top: 0.2em;
-  margin-bottom: 0.9em;
-}
-span.quillbind-translation {
-  display: inline;
-  margin: 0;
-}
-`;
-  }
+export function bilingualStylesheetCss(): string {
   return `/* Quillbind bilingual translation layout: preserves reading-system typography, line-height and colors. */
 .quillbind-source {
   margin-bottom: 0.25em;
@@ -64,15 +44,10 @@ span.quillbind-translation {
 .quillbind-translation {
   margin-top: 0.2em;
   margin-bottom: 0.9em;
-  padding-inline-start: 0.7em;
-  border-inline-start: 0.14em solid;
-  text-indent: 0;
 }
 span.quillbind-translation {
   display: inline;
   margin: 0;
-  padding: 0;
-  border: 0;
 }
 `;
 }
@@ -309,7 +284,6 @@ function setupBilingualStylesheet(
   entries: Map<string, Uint8Array>,
   packagePath: string,
   mode: TranslationMode,
-  style: TranslationStyle,
   hasActiveUnits: boolean,
 ): { bilingualCssPath?: string; bilingualCssHref?: string } {
   if (mode !== "bilingual" || !hasActiveUnits) {
@@ -323,7 +297,7 @@ function setupBilingualStylesheet(
   );
   entries.set(
     allocated.fullPath,
-    Buffer.from(bilingualStylesheetCss(style), "utf8"),
+    Buffer.from(bilingualStylesheetCss(), "utf8"),
   );
   return {
     bilingualCssPath: allocated.fullPath,
@@ -581,7 +555,6 @@ export function renderBilingualEpub(
   options: {
     planSha256: string;
     verification?: TranslationVerificationFile;
-    style?: TranslationStyle;
     epoch?: number;
   },
 ): BilingualRenderResult {
@@ -590,7 +563,6 @@ export function renderBilingualEpub(
 
   const { activeUnits } = activePlanUnits(plan);
   const mode: TranslationMode = plan.mode;
-  const style: TranslationStyle = options.style ?? "paired";
   const targetLanguage = plan.targetLanguage;
   const isEpub3 = info.version === "3.0";
 
@@ -602,7 +574,6 @@ export function renderBilingualEpub(
     entries,
     info.packagePath,
     mode,
-    style,
     activeUnits.length > 0,
   );
 

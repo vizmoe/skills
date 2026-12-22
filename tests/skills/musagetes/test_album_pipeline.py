@@ -12,7 +12,9 @@ import tempfile
 import unittest
 from unittest import mock
 import urllib.error
+import warnings
 import wave
+import zipfile
 
 from mutagen import flac
 from PIL import Image
@@ -423,12 +425,32 @@ class PrefetchOnlineTests(unittest.TestCase):
         self.assertEqual(res["blocked_hosts"], [])
         self.assertEqual(len(res["albums"]), 3)
         self.assertTrue(all(a["dual_source_complete"] for a in res["albums"]))
-        # Consolidated MB query: barcode OR catno combined in ONE request!
-        mb_barcode_calls = [u for u in calls if "barcode" in u and "catno" in u]
+        # Consolidated MB query: quoted barcode OR catno combined in ONE request!
+        mb_barcode_calls = [u for u in calls if "barcode%3A%224547366550011%22" in u and "catno" in u]
         self.assertEqual(len(mb_barcode_calls), 1)
         self.assertTrue(any("isrc%3AJPXX02400001" in u for u in calls))
         # CAA 404 does NOT falsely mark coverartarchive.org as blocked.
         self.assertNotIn("coverartarchive.org", res["blocked_hosts"])
+        # HTTP artifact saved_path in .meta.json is root-relative POSIX.
+        upc_aid = next(u["album_id"] for u in part["units"] if u["unit_root"] == "AlbUPC")
+        meta = json.loads((self.root / f".musagetes/runs/run-net/albums/{upc_aid}/evidence/http/mb_primary_search.meta.json").read_text(encoding="utf-8"))
+        self.assertTrue(meta["saved_path"].startswith(".musagetes/runs/run-net/"))
+        self.assertFalse(Path(meta["saved_path"]).is_absolute())
+
+    def test_extract_album_hints_handles_cue_track_count_and_dotted_folder_names(self):
+        (self.root / "Album v1.0").mkdir()
+        _make_wav(self.root / "Album v1.0/disc.wav", frames=2000)
+        (self.root / "Album v1.0/disc.cue").write_text(
+            'FILE "disc.wav" WAVE\n'
+            "  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n"
+            "  TRACK 02 AUDIO\n    INDEX 01 00:00:15\n"
+            "  TRACK 03 AUDIO\n    INDEX 01 00:00:30\n",
+            encoding="utf-8",
+        )
+        inspected = guard.inspect_album(self.root, album_dir="Album v1.0")
+        hints = pipeline._extract_album_hints(inspected, "Album v1.0", is_single_file=False)
+        self.assertEqual(hints["track_count"], 3)
+        self.assertEqual(hints["album"], "Album v1.0")
 
     def test_prefetch_blocked_host_short_circuit_skip_host_and_nonblocking_defer(self):
         self._make_album("A1", {"ALBUM": ["One"]})
@@ -584,10 +606,35 @@ class StageAlbumTests(unittest.TestCase):
         self.assertEqual(handoff["tracks"][0]["pcm_sha256"], "c" * 64)
         self.assertEqual(handoff["tracks"][0]["target"], "[麻枝准][Test Suite OST][2025]/01 - Song 1 - 麻枝准.flac")
 
-        # Re-running stage_album refuses to overwrite immutable event 000001.json.
+        # Direct overwrite of existing immutable event 000001.json is refused with EVENT_EXISTS.
+        paths = pipeline._album_paths(self.root, "run-stage", "alb-001")
         with self.assertRaises(guard.GuardError) as ctx:
-            pipeline.stage_album(self.root, "run-stage", "alb-001", plan)
+            pipeline._write_immutable_event(
+                self.root, paths,
+                pipeline._EventSpec("run-stage", "alb-001", 1, "PLANNED", None, "FULL", [], [], {}),
+            )
         self.assertEqual(ctx.exception.issue["code"], "EVENT_EXISTS")
+
+        # Cross-run re-staging of the SAME album_id increments sequence monotonically (000003/000004)
+        # so library_guard.history() and staging_audit() remain green across runs!
+        shutil.rmtree(paths.staging_dir)
+        tracks2, cover_rel2, sidecar_sha2 = self._setup_staged_album(run_id="run-stage-2", album_id="alb-001", count=2)
+        plan2 = {
+            **plan,
+            "cover_path": cover_rel2,
+            "tracks": tracks2,
+            "sidecars": [{"path": "Raw_Album/rip.log", "sha256": sidecar_sha2, "action": "clean"}],
+        }
+        res2 = pipeline.stage_album(self.root, "run-stage-2", "alb-001", plan2)
+        self.assertTrue(res2["ok"], res2)
+        self.assertEqual(
+            [Path(ev).name for ev in res2["events"]],
+            ["000003.json", "000004.json"],
+        )
+        hist2 = guard.history(self.root)
+        self.assertTrue(hist2["ok"], hist2)
+        self.assertEqual(hist2["albums"][0]["latest"]["event"]["sequence"], 4)
+        self.assertTrue(guard.staging_audit(self.root)["ok"])
 
     def test_stage_album_guards_bite_on_bad_tags_oversized_cover_escape_and_long_filename(self):
         tracks, cover_rel, _ = self._setup_staged_album(run_id="run-guards", album_id="alb-g1", count=1)
@@ -702,10 +749,31 @@ class StageAlbumTests(unittest.TestCase):
             {"id": "m1", "source": "musicbrainz-release", "required": True, "attempts": [{"query": "q", "syntax_valid": True, "response_valid": True, "http_status": 200, "transport_error": None, "result_count": 1, "pages_complete": True}]},
         ]}), encoding="utf-8")
 
-        # Invalid stage plan header rejected.
+        # Invalid stage plan headers, duplicate staged paths, and preserved hash mismatch rejected.
         with self.assertRaises(guard.GuardError) as ctx_p:
             pipeline.stage_album(self.root, "run-edge", "alb-edge", {"schema_version": 2})
         self.assertEqual(ctx_p.exception.issue["code"], "INVALID_STAGE_PLAN")
+        base_valid = {
+            "schema_version": 1, "unit_root": "Raw_Album", "match_status": "FULL",
+            "online_metadata_verified": True, "online_cover_verified": True,
+            "cover_source": "online", "cover_path": cover_rel, "tracks": tracks,
+        }
+        with self.assertRaises(guard.GuardError) as ctx_ms:
+            pipeline.stage_album(self.root, "run-edge", "alb-edge", {**base_valid, "match_status": "BOGUS"})
+        self.assertEqual(ctx_ms.exception.issue["code"], "INVALID_STAGE_PLAN")
+        with self.assertRaises(guard.GuardError) as ctx_cs:
+            pipeline.stage_album(self.root, "run-edge", "alb-edge", {**base_valid, "cover_source": "bogus"})
+        self.assertEqual(ctx_cs.exception.issue["code"], "INVALID_STAGE_PLAN")
+        with self.assertRaises(guard.GuardError) as ctx_dup:
+            pipeline.stage_album(self.root, "run-edge", "alb-edge", {**base_valid, "tracks": [tracks[0], tracks[0]]})
+        self.assertEqual(ctx_dup.exception.issue["code"], "DUPLICATE_STAGED_TRACK")
+        (self.root / "Raw_Album/booklet.pdf").write_bytes(b"%PDF-1.4")
+        with self.assertRaises(guard.GuardError) as ctx_ph:
+            pipeline.stage_album(
+                self.root, "run-edge", "alb-edge",
+                {**base_valid, "preserved_in_place_files": [{"path": "Raw_Album/booklet.pdf", "sha256": "0" * 64}]},
+            )
+        self.assertEqual(ctx_ph.exception.issue["code"], "PRESERVED_HASH_MISMATCH")
 
         # Symlink inside staging rejected.
         sym_rel = ".musagetes/runs/run-edge/albums/alb-edge/staging/link.flac"
@@ -759,6 +827,80 @@ class StageAlbumTests(unittest.TestCase):
             self.assertEqual(pipeline.main(["prepare-audio", "--root", str(self.root), "--run-id", "run-m", "--partition", str(part_file), "--output", str(out_p)]), 0)
             self.assertEqual(pipeline.main(["prefetch-online", "--root", str(self.root), "--run-id", "run-m", "--partition", str(part_file), "--compact"]), 0)
         self.assertTrue(json.loads(out_p.read_text(encoding="utf-8"))["ok"])
+
+        # RuleError code fidelity in main() (malformed tags object raises RuleError INVALID_TAG_INPUT).
+        bad_rule_plan = self.root / "bad_rule_plan.json"
+        bad_rule_plan.write_text(json.dumps({
+            **base_valid, "tracks": [{**tracks[0], "tags": "not-a-dict"}],
+        }), encoding="utf-8")
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", err_buf):
+            rc_err = pipeline.main([
+                "stage-album", "--root", str(self.root), "--run-id", "run-rule",
+                "--album-id", "alb-rule", "--plan", str(bad_rule_plan),
+            ])
+        self.assertEqual(rc_err, 2)
+        self.assertEqual(json.loads(err_buf.getvalue())["error"], "INVALID_TAG_INPUT")
+
+    def test_symlinked_state_dir_is_rejected_and_archive_errors_propagate(self):
+        with tempfile.TemporaryDirectory() as external_dir:
+            ext = Path(external_dir).resolve()
+            (self.root / ".musagetes").symlink_to(ext)
+            (self.root / "SymAlb").mkdir()
+            (self.root / "SymAlb/01.flac").write_bytes(_make_minimal_flac(_valid_tags(1, 1)))
+            fake_part = {
+                "units": [{
+                    "album_id": "alb-sym",
+                    "unit_root": "SymAlb",
+                    "parallel_safe": True,
+                    "counts": {"audio_candidate": 1},
+                    "files": ["SymAlb/01.flac"],
+                }]
+            }
+            with self.assertRaises(guard.GuardError) as c1:
+                pipeline.prepare_audio(self.root, "run-sym", fake_part, jobs=1)
+            self.assertEqual(c1.exception.issue["code"], "SYMLINK")
+            with self.assertRaises(guard.GuardError) as c2:
+                pipeline.prefetch_online(self.root, "run-sym", fake_part, options=pipeline.PrefetchOptions(http_opener=lambda r, t: (200, {}, b"{}"), sleep_fn=lambda _: None))
+            self.assertEqual(c2.exception.issue["code"], "SYMLINK")
+            with self.assertRaises(guard.GuardError) as c3:
+                pipeline.stage_album(self.root, "run-sym", "alb-sym", {
+                    "schema_version": 1, "unit_root": "SymAlb", "match_status": "FULL",
+                    "online_metadata_verified": True, "online_cover_verified": False,
+                    "cover_source": "missing", "tracks": [{"source": "SymAlb/01.flac", "staged": ".musagetes/runs/run-sym/albums/alb-sym/staging/01.flac", "tags": _valid_tags(1, 1)}],
+                })
+            self.assertEqual(c3.exception.issue["code"], "SYMLINK")
+            # Zero files written through symlink into external_dir!
+            self.assertEqual(list(ext.iterdir()), [])
+            (self.root / ".musagetes").unlink()
+
+        # Archive check failure inside an album propagates into audio_prep.json ok=False.
+        (self.root / "BadArc").mkdir()
+        (self.root / "BadArc/01.flac").write_bytes(_make_minimal_flac(_valid_tags(1, 1)))
+        with zipfile.ZipFile(self.root / "BadArc/trap.zip", "w") as zf:
+            zf.writestr("../escape.txt", "boom")
+        part_arc = guard.partition(self.root, run_id="run-arc")
+        arc_unit = next(u for u in part_arc["units"] if u["unit_root"] == "BadArc")
+        with (
+            mock.patch.object(pipeline, "_require_binary", return_value=None),
+            mock.patch.object(pipeline.subprocess, "run", return_value=subprocess.CompletedProcess(["flac"], 0, "", "")),
+            mock.patch.object(pipeline, "_prepare_single_flac", return_value={"ok": True, "source": "BadArc/01.flac", "staged": ".musagetes/runs/run-arc/albums/x/staging/001.flac"}),
+        ):
+            res_arc = pipeline.prepare_audio(self.root, "run-arc", part_arc, album_ids=[arc_unit["album_id"]], jobs=1)
+        self.assertFalse(res_arc["ok"])
+        self.assertTrue(res_arc["albums"][0]["issues"])
+
+        # Real audio tools emit zero ResourceWarnings when run under warning capture.
+        if shutil.which("flac") and shutil.which("ffmpeg"):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                wav_p = self.root / "rw.wav"
+                _make_wav(wav_p, frames=4410)
+                pcm_sha, pcm_bytes, _ = pipeline._stream_pcm_sha256([wav_p], 16)
+                self.assertEqual(len(pcm_sha), 64)
+                self.assertGreater(pcm_bytes, 0)
+            res_warns = [w for w in caught if issubclass(w.category, ResourceWarning)]
+            self.assertEqual(res_warns, [], f"Unexpected ResourceWarnings: {res_warns}")
 
 
 if __name__ == "__main__":

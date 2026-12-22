@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 import urllib.error
@@ -122,12 +123,50 @@ def _state_root_rel(state_dirs: list[str] | None) -> str:
     return "/".join(guard.parts(state_dirs[0]))
 
 
+def _ensure_safe_dir(root: Path, rel_segments: tuple[str, ...], *, create: bool = False) -> Path:
+    """Walk segments under root, rejecting symlinks/non-directories and optionally creating missing directories."""
+    current = root
+    for seg in rel_segments:
+        current = current / seg
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if not create:
+                return root.joinpath(*rel_segments)
+            current.mkdir()
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            raise guard.GuardError("SYMLINK", "/".join(rel_segments), f"State directory segment is a symlink: {seg}")
+        if not stat.S_ISDIR(info.st_mode):
+            raise guard.GuardError("NOT_A_DIRECTORY", "/".join(rel_segments), f"Expected directory at segment: {seg}")
+    resolved = current.resolve()
+    if not resolved.is_relative_to(root):
+        raise guard.GuardError("PATH_ESCAPE", "/".join(rel_segments), "Directory escapes authorized root.")
+    return current
+
+
+def _ensure_safe_target(target: Path, *, root: Path | None = None) -> None:
+    if root is not None:
+        rel_parent = target.parent.relative_to(root)
+        _ensure_safe_dir(root, rel_parent.parts, create=True)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileNotFoundError):
+        if stat.S_ISLNK(target.lstat().st_mode):
+            raise guard.GuardError("SYMLINK", str(target), "Refusing to write through symlink target.")
+
+
 def _album_paths(root: Path, run_id: str, album_id: str, state_dirs: list[str] | None = None) -> AlbumRunPaths:
     _validate_opaque_id(run_id, "run_id")
     _validate_opaque_id(album_id, "album_id")
     state_rel = _state_root_rel(state_dirs)
-    run_dir = root / state_rel / "runs" / run_id
-    album_dir = run_dir / "albums" / album_id
+    state_segs = guard.parts(state_rel)
+    run_segs = (*state_segs, "runs", run_id)
+    album_segs = (*run_segs, "albums", album_id)
+    for segs in (run_segs, album_segs, (*album_segs, "staging"), (*album_segs, "evidence"), (*album_segs, "evidence", "http"), (*album_segs, "events")):
+        _ensure_safe_dir(root, segs, create=False)
+    run_dir = root.joinpath(*run_segs)
+    album_dir = root.joinpath(*album_segs)
     return AlbumRunPaths(
         state_rel=state_rel,
         run_dir=run_dir,
@@ -140,8 +179,8 @@ def _album_paths(root: Path, run_id: str, album_id: str, state_dirs: list[str] |
     )
 
 
-def _atomic_write_json(target: Path, payload: dict | list, *, compact: bool = False) -> int:
-    target.parent.mkdir(parents=True, exist_ok=True)
+def _atomic_write_json(target: Path, payload: dict | list, *, compact: bool = False, root: Path | None = None) -> int:
+    _ensure_safe_target(target, root=root)
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":") if compact else None, indent=None if compact else 2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
     try:
@@ -156,8 +195,8 @@ def _atomic_write_json(target: Path, payload: dict | list, *, compact: bool = Fa
     return len(text.encode("utf-8"))
 
 
-def _append_jsonl(target: Path, record: dict) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
+def _append_jsonl(target: Path, record: dict, *, root: Path | None = None) -> None:
+    _ensure_safe_target(target, root=root)
     with target.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
@@ -203,13 +242,27 @@ def _select_partition_units(partition_data: dict, album_ids: list[str] | None) -
     return selected
 
 
+def _read_regular_json_inside_root(root: Path, target: Path) -> Any | None:
+    try:
+        resolved = _resolve_existing_path_inside_root(root, target.relative_to(root).as_posix())
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(resolved.lstat().st_mode):
+        raise guard.GuardError("NOT_A_FILE", str(target), "Expected a regular file.")
+    return json.loads(resolved.read_text(encoding="utf-8"))
+
+
 def _load_or_run_inspect(root: Path, unit: dict, paths: AlbumRunPaths, state_dirs: list[str] | None) -> dict:
     inspect_path = paths.evidence_dir / "inspect.json"
-    if inspect_path.is_file():
-        return json.loads(inspect_path.read_text(encoding="utf-8"))
-    _atomic_write_json(paths.evidence_dir / "unit_files.json", unit["files"])
+    files_path = paths.evidence_dir / "unit_files.json"
+    cached_files = _read_regular_json_inside_root(root, files_path)
+    if cached_files == unit["files"]:
+        cached_inspect = _read_regular_json_inside_root(root, inspect_path)
+        if isinstance(cached_inspect, dict):
+            return cached_inspect
+    _atomic_write_json(files_path, unit["files"], root=root)
     inspected = guard.inspect_album(root, files=unit["files"], state_dirs=state_dirs)
-    _atomic_write_json(inspect_path, inspected)
+    _atomic_write_json(inspect_path, inspected, root=root)
     return inspected
 
 
@@ -229,24 +282,46 @@ def _pcm_format_for_bits(bits: int) -> str:
     return formats[bits]
 
 
+def _drain_stream(stream: Any, sink: list[bytes]) -> None:
+    try:
+        sink.append(stream.read())
+    finally:
+        stream.close()
+
+
+def _stream_single_pcm_file(target: Path, fmt: str, hasher: Any) -> int:
+    cmd = ["ffmpeg", "-nostats", "-v", "error", "-i", str(target), "-map", "0:a:0", "-f", fmt, "-"]
+    err_chunks: list[bytes] = []
+    copied = 0
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        if proc.stdout is None or proc.stderr is None:
+            raise RuntimeError(f"ffmpeg pipes unavailable for {target.name}")
+        err_thread = threading.Thread(target=_drain_stream, args=(proc.stderr, err_chunks), daemon=True)
+        err_thread.start()
+        try:
+            while chunk := proc.stdout.read(1024 * 1024):
+                hasher.update(chunk)
+                copied += len(chunk)
+        except Exception:
+            proc.kill()
+            raise
+        finally:
+            proc.stdout.close()
+            err_thread.join()
+        rc = proc.wait()
+    if rc != 0:
+        stderr_txt = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg PCM decode failed for {target.name}: {stderr_txt}")
+    return copied
+
+
 def _stream_pcm_sha256(audio_paths: list[Path], bits: int) -> tuple[str, int, str]:
     _require_binary("ffmpeg")
     fmt = _pcm_format_for_bits(bits)
     hasher = hashlib.sha256()
-    total_bytes = 0
-    for target in audio_paths:
-        cmd = ["ffmpeg", "-v", "error", "-i", str(target), "-map", "0:a:0", "-f", fmt, "-"]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if proc.stdout is None:
-            raise RuntimeError(f"ffmpeg stdout unavailable for {target.name}")
-        while chunk := proc.stdout.read(1024 * 1024):
-            hasher.update(chunk)
-            total_bytes += len(chunk)
-        stderr_txt = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-        if proc.wait() != 0:
-            raise RuntimeError(f"ffmpeg PCM decode failed for {target.name}: {stderr_txt.strip()}")
+    total_bytes = sum(_stream_single_pcm_file(target, fmt, hasher) for target in audio_paths)
     suffix = " (concatenated ordered tracks)" if len(audio_paths) > 1 else ""
-    return hasher.hexdigest(), total_bytes, f"ffmpeg -v error -i <file> -map 0:a:0 -f {fmt} -{suffix}"
+    return hasher.hexdigest(), total_bytes, f"ffmpeg -nostats -v error -i <file> -map 0:a:0 -f {fmt} -{suffix}"
 
 
 def _flac_stream_signature(path: Path) -> dict[str, Any]:
@@ -274,7 +349,7 @@ def _prepare_single_flac(root: Path, src_rel: str, dst_path: Path) -> dict:
     src_path = guard.source_path(root, src_rel)
     _verify_flac_integrity(src_path)
     src_sig = _flac_stream_signature(src_path)
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_safe_target(dst_path, root=root)
     try:
         enc = subprocess.run(
             ["flac", "-8", "-s", "-f", "--no-keep-foreign-metadata", "-o", str(dst_path), str(src_path)],
@@ -317,25 +392,37 @@ def _pipe_lossless_to_flac(src_path: Path, dst_path: Path) -> None:
         dec_cmd = ["mac", str(src_path), "-", "-d"]
     else:
         _require_binary("ffmpeg")
-        dec_cmd = ["ffmpeg", "-v", "error", "-i", str(src_path), "-map", "0:a:0", "-f", "wav", "-"]
+        dec_cmd = ["ffmpeg", "-nostats", "-v", "error", "-i", str(src_path), "-map", "0:a:0", "-f", "wav", "-"]
     enc_cmd = ["flac", "-8", "-s", "-f", "-o", str(dst_path), "-"]
-    dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    enc = subprocess.Popen(enc_cmd, stdin=dec.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if dec.stdout is not None:
-        dec.stdout.close()
-    _, enc_err = enc.communicate()
-    dec_err = dec.stderr.read() if dec.stderr else b""
-    dec_rc = dec.wait()
-    if dec_rc != 0 or enc.returncode != 0:
+    dec_err_chunks: list[bytes] = []
+    with subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as dec:
+        if dec.stdout is None or dec.stderr is None:
+            raise RuntimeError(f"Decoder pipes unavailable for {src_path.name}")
+        err_thread = threading.Thread(target=_drain_stream, args=(dec.stderr, dec_err_chunks), daemon=True)
+        err_thread.start()
+        try:
+            with subprocess.Popen(enc_cmd, stdin=dec.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as enc:
+                dec.stdout.close()
+                _, enc_err = enc.communicate()
+                enc_rc = enc.returncode
+        except Exception:
+            dec.kill()
+            raise
+        finally:
+            dec.stdout.close()
+            err_thread.join()
+        dec_rc = dec.wait()
+    if dec_rc != 0 or enc_rc != 0:
+        dec_err = b"".join(dec_err_chunks).decode("utf-8", "replace").strip()
         raise RuntimeError(
-            f"Lossless pipe failed (dec={dec_rc}, enc={enc.returncode}): "
-            f"{dec_err.decode('utf-8', 'replace').strip()} {enc_err.decode('utf-8', 'replace').strip()}"
+            f"Lossless pipe failed (dec={dec_rc}, enc={enc_rc}): "
+            f"{dec_err} {enc_err.decode('utf-8', 'replace').strip()}"
         )
 
 
 def _prepare_lossless_non_flac(root: Path, src_rel: str, dst_path: Path, bits_hint: int) -> dict:
     src_path = guard.source_path(root, src_rel)
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_safe_target(dst_path, root=root)
     try:
         _pipe_lossless_to_flac(src_path, dst_path)
         _verify_flac_integrity(dst_path)
@@ -365,7 +452,7 @@ def _prepare_lossless_non_flac(root: Path, src_rel: str, dst_path: Path, bits_hi
 
 def _prepare_copy_only(root: Path, src_rel: str, dst_path: Path, action: str) -> dict:
     src_path = guard.source_path(root, src_rel)
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_safe_target(dst_path, root=root)
     try:
         shutil.copyfile(src_path, dst_path)
         src_sha = guard.fingerprint(src_path)
@@ -402,11 +489,11 @@ def _cue_has_track01_pregap(cue_text: str) -> bool:
     return False
 
 
-def _materialize_clean_cue(cue_path: Path, cue_raw: bytes, cue_text: str, cue_entry: dict, disc_index: int, paths: AlbumRunPaths) -> tuple[Path, Path | None]:
-    if not cue_raw.startswith(b"\xef\xbb\xbf") and cue_entry.get("encoding") in ("utf-8", "ascii"):
+def _materialize_clean_cue(root: Path, cue_path: Path, cue_raw: bytes, cue_text: str, cue_entry: dict, disc_index: int, paths: AlbumRunPaths) -> tuple[Path, Path | None]:
+    if not cue_raw.startswith(b"\xef\xbb\xbf") and cue_entry.get("encoding") in ("utf-8", "utf-8-sig", "ascii"):
         return cue_path, None
-    paths.evidence_dir.mkdir(parents=True, exist_ok=True)
     clean_path = paths.evidence_dir / f".split_disc_{disc_index:02d}.cue"
+    _ensure_safe_target(clean_path, root=root)
     clean_path.write_text(cue_text.lstrip("\ufeff"), encoding="utf-8")
     return clean_path, clean_path
 
@@ -431,11 +518,11 @@ def _prepare_cue_image(root: Path, cue_entry: dict, disc_index: int, multi_disc:
     expected_n = len(cue_entry["tracks"])
     created_files = [paths.staging_dir / f"{prefix}{i:02d}.flac" for i in range(1, expected_n + 1)]
     pregap_candidate = paths.staging_dir / f"{prefix}00.flac"
-    cue_for_split, clean_cue_path = _materialize_clean_cue(cue_path, cue_raw, cue_text, cue_entry, disc_index, paths)
+    cue_for_split, clean_cue_path = _materialize_clean_cue(root, cue_path, cue_raw, cue_text, cue_entry, disc_index, paths)
     try:
-        paths.staging_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_safe_dir(root, paths.staging_dir.relative_to(root).parts, create=True)
         res = subprocess.run(
-            ["shnsplit", "-f", str(cue_for_split), "-t", f"{prefix}%n", "-o", "flac flac -8 -s -o %f -",
+            ["shnsplit", "-f", str(cue_for_split), "-t", f"{prefix}%n", "-o", "flac flac -8 -s -f -o %f -",
              "-d", str(paths.staging_dir), str(src_path)],
             capture_output=True, text=True,
         )
@@ -533,6 +620,15 @@ def _collect_futures(cue_futures: list, track_futures: list) -> tuple[list[dict]
     return image_results, track_results, issues
 
 
+def _collect_inspect_issues(inspected: dict) -> list[dict]:
+    issues = list(inspected.get("issues") or [])
+    for bucket in ("archives", "cues"):
+        for item in inspected.get(bucket) or []:
+            if not item.get("ok"):
+                issues.extend(item.get("issues") or [{"code": f"{bucket.upper()}_FAILED"}])
+    return issues
+
+
 def _prepare_unit_audio(
     root: Path,
     run_id: str,
@@ -557,7 +653,7 @@ def _prepare_unit_audio(
         track_futures.append((audio_entry["audio"], executor.submit(_run_track_job, root, audio_entry, dst)))
 
     image_results, track_results, issues = _collect_futures(cue_futures, track_futures)
-    issues = list(inspected.get("issues") or []) + issues
+    issues = _collect_inspect_issues(inspected) + issues
     prep_payload = {
         "schema_version": 1,
         "ok": not issues,
@@ -568,7 +664,7 @@ def _prepare_unit_audio(
         "tracks": track_results,
         "issues": issues,
     }
-    _atomic_write_json(paths.evidence_dir / "audio_prep.json", prep_payload)
+    _atomic_write_json(paths.evidence_dir / "audio_prep.json", prep_payload, root=root)
     return {
         "album_id": aid,
         "unit_root": unit["unit_root"],
@@ -640,7 +736,7 @@ def _collect_track_hints(item: dict, buckets: dict[str, Any]) -> None:
     buckets["artists"].update(v.strip() for v in tags.get("ARTIST", []) if v.strip())
 
 
-def _extract_album_hints(inspected: dict, unit_root: str) -> dict:
+def _extract_album_hints(inspected: dict, unit_root: str, *, is_single_file: bool = False) -> dict:
     audios = inspected.get("audio", [])
     buckets: dict[str, Any] = {
         "upcs": set(), "catnos": set(), "isrcs": [],
@@ -648,17 +744,22 @@ def _extract_album_hints(inspected: dict, unit_root: str) -> dict:
     }
     for item in audios:
         _collect_track_hints(item, buckets)
+    cue_images, image_audio_paths = _identify_cue_images(inspected)
+    cue_track_count = sum(len(c.get("tracks") or []) for c in cue_images)
+    standalone_count = sum(1 for a in audios if a.get("audio") not in image_audio_paths)
+    track_count = cue_track_count + standalone_count
     emb_cover = None
     if audios and audios[0].get("pictures"):
         p0 = audios[0]["pictures"][0]
         emb_cover = {k: p0.get(k) for k in ("width", "height", "byte_length", "sha256", "format", "ratio_ok")}
+    fallback_album = Path(unit_root).stem if is_single_file else Path(unit_root).name
     return {
         "unit_root": unit_root,
-        "track_count": len(audios),
+        "track_count": track_count,
         "upc": sorted(buckets["upcs"])[0] if buckets["upcs"] else None,
         "catalognumber": sorted(buckets["catnos"])[0] if buckets["catnos"] else None,
         "first_isrc": buckets["isrcs"][0] if buckets["isrcs"] else None,
-        "album": sorted(buckets["albums"])[0] if buckets["albums"] else Path(unit_root).stem,
+        "album": sorted(buckets["albums"])[0] if buckets["albums"] else fallback_album,
         "albumartist": sorted(buckets["aas"])[0] if buckets["aas"] else (sorted(buckets["artists"])[0] if buckets["artists"] else ""),
         "durations_ms": buckets["durations_ms"],
         "embedded_cover": emb_cover,
@@ -671,9 +772,10 @@ def _default_http_open(req: urllib.request.Request, timeout: int) -> tuple[int, 
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return int(resp.status), hdrs, resp.read()
     except urllib.error.HTTPError as exc:
-        hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        body = exc.read() if exc.fp else b""
-        return int(exc.code), hdrs, body
+        with exc:
+            hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            body = exc.read() if exc.fp else b""
+            return int(exc.code), hdrs, body
 
 
 def _classify_transport_error(exc: Exception) -> str:
@@ -688,6 +790,7 @@ def _classify_transport_error(exc: Exception) -> str:
 
 @dataclass
 class _FetchContext:
+    root: Path
     throttle_mod: Any
     throttle_state: Path
     user_agent: str
@@ -698,19 +801,18 @@ class _FetchContext:
     notes: list[dict] = field(default_factory=list)
 
 
-def _record_http_artifact(http_dir: Path, label: str, url: str, status: int | None, err: str | None, body: bytes) -> dict:
+def _record_http_artifact(root: Path, http_dir: Path, label: str, url: str, status: int | None, err: str | None, body: bytes) -> dict:
     parsed = None
     if body:
         try:
             parsed = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             parsed = None
-    http_dir.mkdir(parents=True, exist_ok=True)
     saved_path = None
     if parsed is not None:
         saved = http_dir / f"{label}.json"
-        _atomic_write_json(saved, parsed, compact=True)
-        saved_path = str(saved)
+        _atomic_write_json(saved, parsed, compact=True, root=root)
+        saved_path = saved.relative_to(root).as_posix()
     meta = {
         "url": url,
         "http_status": status,
@@ -720,7 +822,7 @@ def _record_http_artifact(http_dir: Path, label: str, url: str, status: int | No
         "saved_path": saved_path,
         "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    _atomic_write_json(http_dir / f"{label}.meta.json", meta)
+    _atomic_write_json(http_dir / f"{label}.meta.json", meta, root=root)
     return {**meta, "data": parsed, "deferred": False, "skipped": False}
 
 
@@ -763,7 +865,7 @@ def _throttled_get(ctx: _FetchContext, url: str, http_dir: Path, label: str, *, 
     obs_res = ctx.throttle_mod.evaluate_locked(ctx.throttle_state, obs)
     if obs_res.get("action") == "blocked":
         ctx.blocked_hosts.add(host)
-    return _record_http_artifact(http_dir, label, url, status, err, body)
+    return _record_http_artifact(ctx.root, http_dir, label, url, status, err, body)
 
 
 def _ledger_attempts(query: str, resp: dict, result_count: int | None) -> list[dict]:
@@ -821,10 +923,16 @@ def _apple_results(resp: dict) -> list[dict] | None:
 
 
 def _prefetch_apple_collection(ctx: _FetchContext, cid: Any, country: str, http_dir: Path) -> tuple[dict | None, dict | None]:
-    lurl = f"https://itunes.apple.com/lookup?id={cid}&entity=song&country={country}&limit=200"
+    if isinstance(cid, bool):
+        return None, None
+    try:
+        cid_str = str(int(cid))
+    except (TypeError, ValueError):
+        return None, None
+    lurl = f"https://itunes.apple.com/lookup?id={cid_str}&entity=song&country={urllib.parse.quote(country, safe='')}&limit=200"
     lresp = _throttled_get(ctx, lurl, http_dir, f"apple_lookup_{country}")
     lrows = _apple_results(lresp)
-    attempts = _ledger_attempts(f"id={cid}&country={country}", lresp, None if lrows is None else len(lrows))
+    attempts = _ledger_attempts(f"id={cid_str}&country={country}", lresp, None if lrows is None else len(lrows))
     route = {"id": f"apple-lookup-{country}", "source": "apple-music", "required": False, "attempts": attempts} if attempts else None
     candidate = _apple_candidate(country, lrows) if lrows else None
     return route, candidate
@@ -862,7 +970,7 @@ def _escape_lucene(value: str) -> str:
 def _build_mb_query(hints: dict) -> tuple[str, str, str]:
     clauses = []
     if hints["upc"]:
-        clauses.append(f"barcode:{hints['upc']}")
+        clauses.append(f'barcode:"{_escape_lucene(hints["upc"])}"')
     if hints["catalognumber"]:
         clauses.append(f'catno:"{_escape_lucene(hints["catalognumber"])}"')
     if clauses:
@@ -890,11 +998,14 @@ def _extract_mb_releases(source_type: str, data: dict | None) -> list[dict]:
 
 
 def _prefetch_mb_release_and_caa(ctx: _FetchContext, mbid: str, http_dir: Path) -> tuple[dict | None, list[dict]]:
+    safe_mbid = urllib.parse.quote(str(mbid).strip(), safe="")
+    if not safe_mbid:
+        return None, []
     inc = "recordings+artists+artist-credits+labels+isrcs+release-groups+url-rels+recording-level-rels+work-rels"
-    lresp = _throttled_get(ctx, f"https://musicbrainz.org/ws/2/release/{mbid}?inc={inc}&fmt=json", http_dir, "mb_release_full")
+    lresp = _throttled_get(ctx, f"https://musicbrainz.org/ws/2/release/{safe_mbid}?inc={inc}&fmt=json", http_dir, "mb_release_full")
     attempts = _ledger_attempts(f"reid:{mbid}", lresp, 1 if lresp.get("http_status") == 200 else None)
     route = {"id": "mb-release-full", "source": "musicbrainz-release", "required": False, "attempts": attempts} if attempts else None
-    cresp = _throttled_get(ctx, f"https://coverartarchive.org/release/{mbid}", http_dir, "caa_release")
+    cresp = _throttled_get(ctx, f"https://coverartarchive.org/release/{safe_mbid}", http_dir, "caa_release")
     caa_candidates: list[dict] = []
     if cresp.get("http_status") == 200 and isinstance(cresp.get("data"), dict):
         caa_candidates = [
@@ -954,8 +1065,13 @@ def prefetch_online(
     throttle_mod = _load_script_module("source-throttle.py")
     ledger_mod = _load_script_module("search-ledger.py")
     units = _select_partition_units(partition_data, opts.album_ids)
-    run_throttle = root / _state_root_rel(opts.state_dirs) / "runs" / run_id / "throttle-state.json"
+    state_rel = _state_root_rel(opts.state_dirs)
+    run_dir = _ensure_safe_dir(root, (*guard.parts(state_rel), "runs", run_id), create=True)
+    run_throttle = run_dir / "throttle-state.json"
+    _ensure_safe_target(run_throttle, root=root)
+    _ensure_safe_target(run_throttle.with_name(run_throttle.name + ".lock"), root=root)
     ctx = _FetchContext(
+        root=root,
         throttle_mod=throttle_mod,
         throttle_state=run_throttle,
         user_agent=opts.user_agent,
@@ -971,12 +1087,12 @@ def prefetch_online(
         aid = unit["album_id"]
         paths = _album_paths(root, run_id, aid, opts.state_dirs)
         inspected = _load_or_run_inspect(root, unit, paths, opts.state_dirs)
-        hints = _extract_album_hints(inspected, unit["unit_root"])
+        hints = _extract_album_hints(inspected, unit["unit_root"], is_single_file=bool(unit.get("is_single_file")))
         ctx.notes.clear()
         apple_routes, apple_cands = _prefetch_apple_album(ctx, hints, paths.http_dir, opts.countries)
         mb_routes, mb_cands, caa_cands = _prefetch_mb_album(ctx, hints, paths.http_dir, opts.max_mb_queries)
         ledger = {"routes": apple_routes + mb_routes}
-        _atomic_write_json(paths.evidence_dir / "search-ledger.json", ledger)
+        _atomic_write_json(paths.evidence_dir / "search-ledger.json", ledger, root=root)
         ledger_audit = ledger_mod.audit(ledger, require_dual_source=True)
         summary = {
             "schema_version": 1,
@@ -990,7 +1106,7 @@ def prefetch_online(
             "missing_sources": ledger_audit.get("missing_sources", []),
             "scheduling_notes": list(ctx.notes),
         }
-        _atomic_write_json(paths.evidence_dir / "prefetch_summary.json", summary)
+        _atomic_write_json(paths.evidence_dir / "prefetch_summary.json", summary, root=root)
         summaries.append({
             "album_id": aid,
             "dual_source_complete": ledger_audit["coverage_complete"],
@@ -1108,20 +1224,20 @@ def _write_immutable_event(root: Path, paths: AlbumRunPaths, spec: _EventSpec) -
         "removed_paths": spec.removed_paths,
         "details": spec.details,
     }
-    _atomic_write_json(ev_path, payload)
+    _atomic_write_json(ev_path, payload, root=root)
     rel = ev_path.relative_to(root).as_posix()
     _append_jsonl(
         paths.album_dir / "operations.jsonl",
         {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "sequence": spec.sequence, "phase": spec.phase, "status": spec.status, "match_status": spec.match_status, "event_path": rel},
+        root=root,
     )
     return rel
 
 
-def _load_prep_lookup(paths: AlbumRunPaths) -> tuple[dict[str, dict], dict[str, dict]]:
-    prep_path = paths.evidence_dir / "audio_prep.json"
-    if not prep_path.is_file():
+def _load_prep_lookup(root: Path, paths: AlbumRunPaths) -> tuple[dict[str, dict], dict[str, dict]]:
+    prep = _read_regular_json_inside_root(root, paths.evidence_dir / "audio_prep.json")
+    if not isinstance(prep, dict):
         return {}, {}
-    prep = json.loads(prep_path.read_text(encoding="utf-8"))
     by_staged: dict[str, dict] = {}
     by_img_src: dict[str, dict] = {}
     for tr in prep.get("tracks", []):
@@ -1136,12 +1252,26 @@ def _load_prep_lookup(paths: AlbumRunPaths) -> tuple[dict[str, dict], dict[str, 
     return by_staged, by_img_src
 
 
-def _validate_stage_plan_header(plan: dict) -> None:
+def _validate_stage_plan_header(plan: dict, state_dirs: list[str] | None) -> None:
     req = {"schema_version", "unit_root", "match_status", "online_metadata_verified", "online_cover_verified", "cover_source", "tracks"}
     if not isinstance(plan, dict) or not req <= set(plan) or plan.get("schema_version") != 1:
         raise guard.GuardError("INVALID_STAGE_PLAN", "", "Plan must match stage-album schema_version 1.")
-    if not isinstance(plan["tracks"], list) or not plan["tracks"]:
+    if plan["match_status"] not in rules.read_vocabulary().match:
+        raise guard.GuardError("INVALID_STAGE_PLAN", str(plan["match_status"]), "match_status must be a valid vocabulary.match value.")
+    if plan["cover_source"] not in guard.COVER_SOURCES:
+        raise guard.GuardError("INVALID_STAGE_PLAN", str(plan["cover_source"]), "cover_source must be a valid cover source.")
+    tracks = plan["tracks"]
+    if not isinstance(tracks, list) or not tracks:
         raise guard.GuardError("INVALID_STAGE_PLAN", "", "Plan tracks must be a nonempty list.")
+    seen_staged: set[str] = set()
+    for tr in tracks:
+        if not isinstance(tr, dict) or not tr.get("source") or not tr.get("staged"):
+            raise guard.GuardError("INVALID_STAGE_PLAN", "", "Each track requires source and staged paths.")
+        guard.reject_state_path(tr["source"], state_dirs)
+        key = guard.collision_key(tr["staged"])
+        if key in seen_staged:
+            raise guard.GuardError("DUPLICATE_STAGED_TRACK", tr["staged"], "Plan references the same staged path more than once.")
+        seen_staged.add(key)
 
 
 def _stage_single_track(
@@ -1192,7 +1322,7 @@ def _stage_write_tracks(
     plan: dict,
     cover: dict | None,
 ) -> tuple[list[dict], list[dict], dict[str, str]]:
-    prep_lookup = _load_prep_lookup(paths)
+    prep_lookup = _load_prep_lookup(root, paths)
     track_records, rb_items, source_hashes = [], [], {}
     for tr in plan["tracks"]:
         record, rb_item, src_sha = _stage_single_track(root, paths, tr, cover, prep_lookup)
@@ -1228,17 +1358,17 @@ def _stage_validate_paths_and_sidecars(
     paths_ok = False
     try:
         rendered = guard.render_paths(root, render_req, state_dirs)
-        _atomic_write_json(paths.evidence_dir / "render_paths.json", rendered)
+        _atomic_write_json(paths.evidence_dir / "render_paths.json", rendered, root=root)
         for tr, entry in zip(track_records, rendered["entries"]):
             tr["target"] = entry["target"]
         checked = guard.check_paths(root, rendered, state_dirs)
-        _atomic_write_json(paths.evidence_dir / "check_paths.json", checked)
+        _atomic_write_json(paths.evidence_dir / "check_paths.json", checked, root=root)
         paths_ok = checked["ok"]
         if not paths_ok:
             blockers.extend(checked["issues"])
     except (guard.GuardError, rules.RuleError) as error:
-        issue = error.issue if isinstance(error, guard.GuardError) else {"code": getattr(error, "code", "RENDER_PATHS_ERROR"), "detail": str(error)}
-        _atomic_write_json(paths.evidence_dir / "render_paths.json", {"schema_version": 1, "ok": False, "issues": [issue]})
+        issue = error.issue
+        _atomic_write_json(paths.evidence_dir / "render_paths.json", {"schema_version": 1, "ok": False, "issues": [issue]}, root=root)
         for tr in track_records:
             tr["target"] = None
         blockers.append(issue)
@@ -1254,7 +1384,7 @@ def _stage_validate_paths_and_sidecars(
             "cover_source": plan["cover_source"],
             "entries": sidecars,
         }
-        _atomic_write_json(paths.evidence_dir / "sidecar_plan.json", sc_plan)
+        _atomic_write_json(paths.evidence_dir / "sidecar_plan.json", sc_plan, root=root)
         sc_res = guard.check_sidecars(root, sc_plan, state_dirs)
         sidecars_ok = sc_res["ok"]
         if not sidecars_ok:
@@ -1312,12 +1442,72 @@ def _ensure_cover_for_plan(root: Path, plan: dict, has_flac: bool) -> dict | Non
     return None
 
 
-def _audit_existing_search_ledger(paths: AlbumRunPaths) -> bool | None:
-    ledger_path = paths.evidence_dir / "search-ledger.json"
-    if not ledger_path.is_file():
+def _audit_existing_search_ledger(root: Path, paths: AlbumRunPaths) -> bool | None:
+    ledger = _read_regular_json_inside_root(root, paths.evidence_dir / "search-ledger.json")
+    if ledger is None:
         return None
     ledger_mod = _load_script_module("search-ledger.py")
-    return ledger_mod.audit(json.loads(ledger_path.read_text(encoding="utf-8")), require_dual_source=True)["coverage_complete"]
+    return ledger_mod.audit(ledger, require_dual_source=True)["coverage_complete"]
+
+
+def _read_run_album_sequences(root: Path, state_segs: tuple[str, ...], run_name: str, album_id: str) -> list[int]:
+    events_segs = (*state_segs, "runs", run_name, "albums", album_id, "events")
+    events_dir = root.joinpath(*events_segs)
+    if not events_dir.exists():
+        return []
+    _ensure_safe_dir(root, events_segs, create=False)
+    found: list[int] = []
+    for ev_file in sorted(events_dir.iterdir(), key=lambda p: p.name):
+        if ev_file.suffix != ".json":
+            continue
+        data = _read_regular_json_inside_root(root, ev_file)
+        seq = data.get("sequence") if isinstance(data, dict) else None
+        if type(seq) is not int or seq < 1:
+            raise guard.GuardError("INVALID_HISTORY", ev_file.relative_to(root).as_posix(), "Existing event has invalid sequence.")
+        found.append(seq)
+    return found
+
+
+def _read_album_event_sequences(root: Path, state_rel: str, album_id: str) -> list[int]:
+    state_segs = guard.parts(state_rel)
+    runs_dir = root.joinpath(*state_segs, "runs")
+    if not runs_dir.exists():
+        return []
+    _ensure_safe_dir(root, (*state_segs, "runs"), create=False)
+    sequences: list[int] = []
+    for run_entry in sorted(runs_dir.iterdir(), key=lambda p: p.name):
+        if run_entry.is_symlink() or not run_entry.is_dir():
+            continue
+        sequences.extend(_read_run_album_sequences(root, state_segs, run_entry.name, album_id))
+    return sequences
+
+
+def _next_event_sequences(root: Path, paths: AlbumRunPaths, album_id: str, state_dirs: list[str] | None) -> tuple[int, int]:
+    state_roots = [s for s in (state_dirs or [guard.DEFAULT_STATE_DIR])]
+    sequences: list[int] = []
+    for raw_state in state_roots:
+        sequences.extend(_read_album_event_sequences(root, "/".join(guard.parts(raw_state)), album_id))
+    if len(sequences) != len(set(sequences)):
+        raise guard.GuardError("DUPLICATE_SEQUENCE", album_id, "Existing history contains duplicate event sequence numbers.")
+    max_seq = max(sequences, default=0)
+    seq1, seq2 = max_seq + 1, max_seq + 2
+    for seq in (seq1, seq2):
+        ev_path = paths.events_dir / f"{seq:06d}.json"
+        if ev_path.exists():
+            raise guard.GuardError("EVENT_EXISTS", ev_path.relative_to(root).as_posix(), "Refusing to overwrite immutable event snapshot.")
+    return seq1, seq2
+
+
+def _verify_preserved_hashes(root: Path, plan: dict, state_dirs: list[str] | None) -> dict[str, str]:
+    verified: dict[str, str] = {}
+    for item in plan.get("preserved_in_place_files") or []:
+        rel = item["path"]
+        guard.reject_state_path(rel, state_dirs)
+        actual = guard.fingerprint(guard.source_path(root, rel))
+        if actual != item["sha256"].lower():
+            raise guard.GuardError("PRESERVED_HASH_MISMATCH", rel, f"Declared sha256 does not match file on disk ({actual}).")
+        verified[rel] = actual
+    return verified
 
 
 def stage_album(
@@ -1329,8 +1519,10 @@ def stage_album(
     state_dirs: list[str] | None = None,
 ) -> dict:
     """Deterministically tag, embed cover, run all readback/path/sidecar guards, and emit immutable events."""
-    _validate_stage_plan_header(plan)
+    _validate_stage_plan_header(plan, state_dirs)
     paths = _album_paths(root, run_id, album_id, state_dirs)
+    seq1, seq2 = _next_event_sequences(root, paths, album_id, state_dirs)
+    preserved_hashes = _verify_preserved_hashes(root, plan, state_dirs)
     tag_issues = [
         iss
         for tr in plan["tracks"]
@@ -1349,21 +1541,22 @@ def stage_album(
     paths_ok, sidecars_ok, blockers = _stage_validate_paths_and_sidecars(root, paths, album_id, plan, track_records, state_dirs)
     if plan["cover_source"] == "missing" and has_flac and not any(b.get("code") == "COVER_MISSING" for b in blockers):
         blockers.append({"code": "COVER_MISSING", "path": plan["unit_root"], "detail": "FLAC album has no verified front cover; review required before destructive cleanup."})
-    ledger_ok = _audit_existing_search_ledger(paths)
+    ledger_ok = _audit_existing_search_ledger(root, paths)
 
-    for extra in (*(plan.get("sidecars") or []), *(plan.get("preserved_in_place_files") or [])):
-        source_hashes[extra["path"]] = extra["sha256"].lower()
+    for sc in plan.get("sidecars") or []:
+        source_hashes[sc["path"]] = sc["sha256"].lower()
+    source_hashes.update(preserved_hashes)
     source_expected = [{"path": p, "sha256": sha, "role": "source"} for p, sha in sorted(source_hashes.items())]
     staging_expected = [{"path": tr["staged"], "sha256": tr["staged_sha256"], "role": "staging"} for tr in track_records]
     ev1 = _write_immutable_event(
         root, paths,
-        _EventSpec(run_id, album_id, 1, "PLANNED", None, plan["match_status"], source_expected, [], {"unit_root": plan["unit_root"]}),
+        _EventSpec(run_id, album_id, seq1, "PLANNED", None, plan["match_status"], source_expected, [], {"unit_root": plan["unit_root"]}),
     )
     ev2_status = "REVIEW_REQUIRED" if blockers else None
     ev2 = _write_immutable_event(
         root, paths,
         _EventSpec(
-            run_id, album_id, 2, "VERIFIED", ev2_status, plan["match_status"],
+            run_id, album_id, seq2, "VERIFIED", ev2_status, plan["match_status"],
             source_expected + staging_expected, [],
             {"check_tags_ok": True, "check_readback_ok": True, "check_paths_ok": paths_ok, "check_sidecars_ok": sidecars_ok, "blockers": blockers},
         ),
@@ -1377,7 +1570,7 @@ def stage_album(
         ),
     )
     handoff_path = paths.evidence_dir / "worker_handoff.json"
-    _atomic_write_json(handoff_path, handoff)
+    _atomic_write_json(handoff_path, handoff, root=root)
     return {
         "schema_version": 1,
         "ok": not blockers,
@@ -1488,8 +1681,8 @@ def main(argv: list[str] | None = None) -> int:
             res = stage_album(root, args.run_id, args.album_id, _read_json_arg(args.plan), state_dirs=args.state_dir)
         _emit_output(res, compact=args.compact, output=args.output)
         return 0 if res.get("ok") else 1
-    except (OSError, ValueError, guard.GuardError) as error:
-        code = error.issue["code"] if isinstance(error, guard.GuardError) else "PIPELINE_ERROR"
+    except (OSError, ValueError, guard.GuardError, rules.RuleError) as error:
+        code = error.issue["code"] if isinstance(error, (guard.GuardError, rules.RuleError)) else "PIPELINE_ERROR"
         _emit_output({"ok": False, "error": code, "detail": str(error)}, compact=False, output=None)
         return 2
 

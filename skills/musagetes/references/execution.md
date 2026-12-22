@@ -30,7 +30,10 @@
 每次开始先运行 `library_guard.py history` 核对最新专辑快照并与本轮 `inventory` 对账；`sequence` 按 `album_id` 跨运行严格递增，旧快照保持不可变。仅最新快照完整、指纹一致、`removed_paths` 仍不存在且 `skill_version` 一致时才可复用；任何改写过的成品都须追加新序号修订快照，绝不篡改旧事件。
 
 - 默认每批 `batch_size=10` 张专辑；优先恢复未完成事务，其余按相对路径 NFC + casefold 排序；整轨分轨后的子轨接回原专辑队列不另算入队。
-- **多专辑并行 subagent（禁止单专辑内拆分）**：多张专辑可先用 `library_guard.py partition --root <abs> --run-id <id>` 划分为互不相交的**整张专辑**工作单元（每张专辑分派给一名独立 worker，绝不把同一专辑内音轨拆给多个 subagent）。单专辑内部使用 `inspect-album` 及批量 `check-tags` / `check-readback` 单进程完成；并发在线请求共用 `source-throttle.py --state-file <shared_throttle_state>` 的 `operation: "reserve"` 原子占位；实际发布前必须由 coordinator 对所有专辑的拟写目标路径汇总运行一次跨专辑 `check-paths`，收尾用 `cleanup-audit.py` / `report-audit.py` 重复 `--input` 合并核验。
+- **多专辑解耦流水线与并行 subagent（禁止单专辑内拆分）**：多张专辑先用 `library_guard.py partition --root <abs> --run-id <id>` 划分为互不相交的**整张专辑**工作单元（自动把专辑内部的 `Scans/`、`Spectrograms/`、`BDMV/**`/`VIDEO_TS/**` 等非音频子目录折入所属专辑；绝不把同一专辑内音轨拆给多个 subagent）。随后推荐按三段解耦执行以消除并发限流抖动与胶水脚本开销：
+  1. **本地音频前置转码与单进程在线预检并行**：同时运行 `album_pipeline.py prepare-audio`（受控多核池完成独立音轨 `flac -8` / 无损转码、合法 CUE 分轨与一次性流式源 PCM SHA-256，不落盘 `.pcm`）与 `album_pipeline.py prefetch-online`（单进程按主机串行限流完成 Apple/iTunes + 合并式 MusicBrainz/CAA 预检，401/403 主机整轮短路、冷却期非阻塞 `defer`）；若仍有多 worker 并发在线请求，则必须共用 `source-throttle.py --state-file <shared_throttle_state>` 的 `operation: "reserve"` 原子占位。
+  2. **轻量化专辑 subagent 语义/视觉判定 + 一站式暂存**：每名专辑 worker 仅读取本专辑 `inspect.json`、`audio_prep.json` 与 `prefetch_summary.json`（及必要时的 Tier 2/3 补查与封面目视核验），产出 `album_plan.json` 后单次调用 `album_pipeline.py stage-album` 完成写标/嵌图、`STREAMINFO` MD5 不变性核对、`check-tags`、`check-readback`、`render-paths`、`check-paths`、`check-sidecars`、不可变事件 `000001`/`000002` 与 `worker_handoff.json` 落盘。
+  3. **Coordinator 统一收口**：汇总所有专辑的拟写目标路径运行一次跨专辑 `check-paths`，原子拒绝覆盖发布并做发布后 PCM 核验，收尾用 `cleanup-audit.py` / `report-audit.py` 重复 `--input` 合并核验并清空已完成专辑 staging。
 - 连续 **3 张实际执行失败** 后暂停该根目录后续写操作并报告共同错误；成功一张重置计数，跳过/待复核/部分匹配不重置计数。
 - 事务阶段按 `policies.json` 定义执行：`PLANNED → STAGED → VERIFIED → COMMITTED → FINALIZED`。需要改写但目标等于源路径时按冲突处理，须先将已登记源迁至无冲突恢复位置并核验后再预检发布。
 

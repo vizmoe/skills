@@ -24,7 +24,7 @@
 
 ## 在线来源优先级与置信度门槛
 
-外部查询须通过 `source-throttle.py` 按主机串行限流（带联系信息的 MusicBrainz `User-Agent`，仅随 `GET`/`HEAD` 重定向，严禁记录凭证/Cookie，响应缓存于 `.musagetes/runs/<run_id>/evidence/`），并用 `search-ledger.py --require-dual-source` 记录全部查询（含零结果与失败）以证明覆盖完整：
+外部查询须通过 `source-throttle.py` 按主机串行限流（带联系信息的 MusicBrainz `User-Agent`，仅随 `GET`/`HEAD` 重定向，严禁记录凭证/Cookie，响应缓存于 `.musagetes/runs/<run_id>/evidence/`），并用 `search-ledger.py --require-dual-source` 记录全部查询（含零结果与失败）以证明覆盖完整。多专辑批次优先使用 `album_pipeline.py prefetch-online` 单进程串行预检：将每张专辑的 MusicBrainz 查询收敛为 1 次标识符/组合检索 + 1 次全字段 `inc=` 详情拉取，避免多 worker 并发抢占引发 `503` 退避与 300s 熔断；主机返回 `401`/`403` 时整轮短路跳过，遇到冷却窗口非阻塞 `defer` 记入摘要供后续补查。
 
 1. **Tier 1（主双源）**：MusicBrainz（`musicbrainz.org`，`recording` Lucene 查询中含特殊字符须加引号、`dur:` 必须用毫秒）+ Apple Music / iTunes（`itunes.apple.com`）。核验发行时必须覆盖双源家族。
 2. **Tier 2（领域专库）**：VGMdb（动画/游戏 OST、日文 credit、碟片布局）、Discogs（目录号、实体压制）、MikuDB（Vocaloid）。

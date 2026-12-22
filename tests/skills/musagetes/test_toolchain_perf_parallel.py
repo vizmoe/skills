@@ -229,6 +229,64 @@ class ToolchainPerfAndParallelTests(unittest.TestCase):
         self.assertEqual(part["resource_budget"]["per_worker_memory_mib"], 256)
         self.assertEqual(part["resource_budget"]["max_workers"], 4)
 
+    def test_partition_folds_non_audio_descendants_and_bdmv_trees_into_owning_unit(self):
+        for rel, content in (
+            ("Album_Main/01.flac", b"a1"),
+            ("Album_Main/Scans/booklet_01.jpg", b"jpg1"),
+            ("Album_Main/Spectrograms/01.png", b"png1"),
+            ("Album_Main/BDMV/index.bdmv", b"bd1"),
+            ("Album_Main/BDMV/BACKUP/CLIPINF/00001.clpi", b"clpi1"),
+            ("Album_Main/Bonus_BD/BDMV/STREAM/00001.m2ts", b"m2ts1"),
+            ("Album_Main/Bonus_Single/01.flac", b"sub1"),
+            ("Album_Main/Bonus_Single/Scans/front.jpg", b"subjpg"),
+            ("Standalone_BD/BDMV/index.bdmv", b"bd2"),
+            ("Standalone_BD/BDMV/BACKUP/CLIPINF/00001.clpi", b"clpi2"),
+            ("Standalone_BD/BDMV/STREAM/00001.m2ts", b"m2ts2"),
+            ("BDMV/BACKUP/PLAYLIST/00000.mpls", b"mpls"),
+            ("Loose_Scans/01.jpg", b"loose"),
+        ):
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(content)
+
+        part = guard.partition(self.root, run_id="run-fold")
+        self.assertTrue(part["ok"])
+        units_by_root = {u["unit_root"]: u for u in part["units"]}
+
+        # Scans, Spectrograms, and nested BDMV trees fold into Album_Main (no fragment units).
+        self.assertEqual(
+            set(units_by_root),
+            {"Album_Main", "Album_Main/Bonus_Single", "Standalone_BD", "BDMV", "Loose_Scans"},
+        )
+        self.assertEqual(
+            units_by_root["Album_Main"]["files"],
+            [
+                "Album_Main/01.flac",
+                "Album_Main/BDMV/BACKUP/CLIPINF/00001.clpi",
+                "Album_Main/BDMV/index.bdmv",
+                "Album_Main/Bonus_BD/BDMV/STREAM/00001.m2ts",
+                "Album_Main/Scans/booklet_01.jpg",
+                "Album_Main/Spectrograms/01.png",
+            ],
+        )
+        # Nested audio sub-album keeps its own unit AND owns its own Scans/ folder.
+        self.assertEqual(
+            units_by_root["Album_Main/Bonus_Single"]["files"],
+            ["Album_Main/Bonus_Single/01.flac", "Album_Main/Bonus_Single/Scans/front.jpg"],
+        )
+        # Standalone BD collapses all BDMV/BACKUP/** subdirectories into one unit.
+        self.assertEqual(
+            units_by_root["Standalone_BD"]["files"],
+            [
+                "Standalone_BD/BDMV/BACKUP/CLIPINF/00001.clpi",
+                "Standalone_BD/BDMV/STREAM/00001.m2ts",
+                "Standalone_BD/BDMV/index.bdmv",
+            ],
+        )
+        # Root-level BDMV and standalone Loose_Scans stay clean single units.
+        self.assertEqual(units_by_root["BDMV"]["files"], ["BDMV/BACKUP/PLAYLIST/00000.mpls"])
+        self.assertEqual(units_by_root["Loose_Scans"]["files"], ["Loose_Scans/01.jpg"])
+
     def test_partition_concurrency_budget_and_max_workers_cli(self):
         rec, budget = guard.compute_recommended_concurrency(
             10, cpu_count=16, usable_memory_bytes=16 * 1024 * 1024 * 1024

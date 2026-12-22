@@ -125,6 +125,12 @@ class MusagetesInstallationTests(SkillInstallationTestCase):
                 cwd=library, text=True, capture_output=True, timeout=30)
             self.assertEqual(report.returncode, 0, report.stderr)
             self.assertEqual(json.loads(report.stdout)["counts"]["unidentified_audio"], 1)
+            pipe_schema = subprocess.run(
+                [sys.executable, "-B", str(installed / "scripts/album_pipeline.py"), "--schema"],
+                cwd=library, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(pipe_schema.returncode, 0, pipe_schema.stderr)
+            self.assertEqual(json.loads(pipe_schema.stdout)["script"], "album_pipeline.py")
             self.assertEqual(sorted(library.iterdir()), [cover, track])
             self.assertEqual(cover.read_bytes(), cover_bytes)
             self.assertFalse(list(installed.rglob("__pycache__")))

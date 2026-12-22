@@ -1436,15 +1436,20 @@ def inspect_album(root: Path, *, album_dir: str | None = None, files: list[str] 
     }
 
 
+DISC_IMAGE_ROOT_RE = re.compile(r"^(?:video_ts|bdmv|audio_ts)$", re.IGNORECASE)
 BONUS_SUBDIR_RE = re.compile(r"^(?:video_ts|bdmv|audio_ts|(?:dvd|bd|blu-?ray)[_\s-]*bonus|bonus[_\s-]*(?:dvd|bd|video))$", re.IGNORECASE)
 
 
 def _partition_unit_root(rel: str) -> str:
-    """Collapse disc/bonus subdirectories to their owning album directory; keep loose root files isolated."""
+    """Collapse disc/bonus/optical-disc subdirectories to their owning album directory; keep loose root files isolated."""
     segs = parts(rel)
     if len(segs) == 1:
         return segs[0]
     parent_segs = list(segs[:-1])
+    for idx, seg in enumerate(parent_segs):
+        if DISC_IMAGE_ROOT_RE.fullmatch(seg):
+            parent_segs = parent_segs[:idx] if idx > 0 else parent_segs[:1]
+            break
     while len(parent_segs) > 1 and (
         DISC_SUBDIR_RE.fullmatch(parent_segs[-1]) or BONUS_SUBDIR_RE.fullmatch(parent_segs[-1])
     ):
@@ -1549,6 +1554,38 @@ def _merge_cue_unit(
         cue_blockers.setdefault(u_cue, []).append(_format_issue(error, "CUE_PREFLIGHT_ERROR", rec["path"]))
 
 
+def _nearest_primary_ancestor(unit: str, parent_map: dict[str, str], primary_roots: set[str]) -> str | None:
+    segs = parts(unit)
+    for depth in range(len(segs) - 1, 0, -1):
+        ancestor = "/".join(segs[:depth])
+        if ancestor in parent_map:
+            anc_root = _uf_find(parent_map, ancestor)
+            if anc_root in primary_roots:
+                return anc_root
+    return None
+
+
+def _fold_non_audio_descendants(
+    entries: list[dict],
+    unit_by_file: dict[str, str],
+    parent_map: dict[str, str],
+) -> None:
+    """Fold non-audio/non-CUE/non-archive descendant folders (e.g. Scans/, Spectrograms/, BDMV/**) into their owning album."""
+    primary_hints = frozenset({"audio_candidate", "cue", "archive"})
+    primary_roots = {
+        _uf_find(parent_map, unit_by_file[rec["path"]])
+        for rec in entries
+        if rec.get("kind") == "file" and rec.get("hint") in primary_hints
+    }
+    for unit in sorted(parent_map):
+        root_unit = _uf_find(parent_map, unit)
+        if root_unit in primary_roots:
+            continue
+        owner = _nearest_primary_ancestor(unit, parent_map, primary_roots)
+        if owner is not None:
+            parent_map[root_unit] = owner
+
+
 def _group_partition_entries(
     root: Path,
     entries: list[dict],
@@ -1560,6 +1597,7 @@ def _group_partition_entries(
     for rec in entries:
         if rec.get("kind") == "file" and rec.get("hint") == "cue":
             _merge_cue_unit(root, rec, unit_by_file, parent_map, cue_blockers, state_dirs)
+    _fold_non_audio_descendants(entries, unit_by_file, parent_map)
     grouped: dict[str, list[dict]] = {}
     for rec in entries:
         grouped.setdefault(_uf_find(parent_map, unit_by_file[rec["path"]]), []).append(rec)

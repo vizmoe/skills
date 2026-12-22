@@ -4,7 +4,7 @@ description: 整理本地音乐库；organize music folders, fix music tags, spl
 license: MIT
 compatibility: 辅助脚本需要 Python 3.10+ 及 Pillow、mutagen、PyYAML（见 requirements.txt）；音频工具按具体步骤选用，见 references/audio.md；在线发行检索需要网络访问。
 metadata:
-  version: "0.10.0"
+  version: "0.11.0"
 ---
 
 # Musagetes
@@ -43,10 +43,11 @@ metadata:
 
 ## 确定性辅助脚本（规则唯一来源：`scripts/policies.json`）
 
-所有白名单字段、输入别名、Apple 受控流派、状态词表、事务阶段、暂存与 sidecar 策略、限流配置、MusicBrainz 字段和报告分类均由 `scripts/policies.json` 定义，并由下列只读脚本直接校验与自描述（运行 `schema` / `--schema` 获取精确入参格式；脚本内置禁止写字节码缓存）：
+所有白名单字段、输入别名、Apple 受控流派、状态词表、事务阶段、暂存与 sidecar 策略、限流配置、MusicBrainz 字段和报告分类均由 `scripts/policies.json` 定义，并由下列脚本直接校验与自描述（运行 `schema` / `--schema` 获取精确入参格式；脚本内置禁止写字节码缓存）：
 
-- `python3 <skill-directory>/scripts/library_guard.py schema [command]` — `inventory`、`partition`、`inspect-album`、`check-cue`、`check-archive`、`audio-info`、`cover-info`、`check-tags`、`render-paths`、`check-paths`、`check-readback`、`check-sidecars`、`staging-audit`、`history`（均支持 `--compact` / `--output`）
-- `python3 <skill-directory>/scripts/source-throttle.py --schema` — 按主机串行限流与冷却调度（多专辑并行 subagent 共用 `--state-file` + `operation: "reserve"` 原子占位）
-- `python3 <skill-directory>/scripts/search-ledger.py --schema` — 双源检索覆盖审计（`--require-dual-source`）
-- `python3 <skill-directory>/scripts/cleanup-audit.py --schema` — 已验证替换原档/隔离副本对账（支持重复 `--input` 合并多专辑清单）
-- `python3 <skill-directory>/scripts/report-audit.py --schema` — 最终报告与现存文件对账（支持重复 `--input` 合并与 `--report-md`）
+- `python3 <skill-directory>/scripts/library_guard.py schema [command]` — 只读守卫与预检：`inventory`、`partition`、`inspect-album`、`check-cue`、`check-archive`、`audio-info`、`cover-info`、`check-tags`、`render-paths`、`check-paths`、`check-readback`、`check-sidecars`、`staging-audit`、`history`（均支持 `--compact` / `--output`）
+- `python3 <skill-directory>/scripts/album_pipeline.py schema [command]` — 仅写 `.musagetes/runs/<run_id>/` 暂存与证据（绝不改动原始文件或发布）：`prepare-audio`（多核前置音频转码/CUE 分轨）、`prefetch-online`（单进程限流双源预检）、`stage-album`（一站式写标/嵌入封面/读回/路径与侧车校验/不可变事件落盘）
+- `python3 <skill-directory>/scripts/source-throttle.py --schema` — 只读按主机串行限流与冷却调度（多专辑并行 subagent 共用 `--state-file` + `operation: "reserve"` 原子占位）
+- `python3 <skill-directory>/scripts/search-ledger.py --schema` — 只读双源检索覆盖审计（`--require-dual-source`）
+- `python3 <skill-directory>/scripts/cleanup-audit.py --schema` — 只读已验证替换原档/隔离副本对账（支持重复 `--input` 合并多专辑清单）
+- `python3 <skill-directory>/scripts/report-audit.py --schema` — 只读最终报告与现存文件对账（支持重复 `--input` 合并与 `--report-md`）

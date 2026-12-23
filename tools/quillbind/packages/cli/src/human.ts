@@ -253,11 +253,33 @@ function appendReportsAndFooter(
   }
 }
 
+function formatEpubAdAudit(item: Record<string, unknown>): string {
+  const summary = record(item.summary);
+  const lines = [
+    `Ad audit: ${optionalText(item.status).toUpperCase()}`,
+    `File: ${optionalText(item.file)}`,
+    `SHA-256: ${optionalText(item.sha256)}`,
+    `Findings: text=${optionalText(summary.textFindings)}, metadata=${optionalText(summary.metadataFindings)}, image=${optionalText(summary.imageFindings)}, candidates=${optionalText(summary.imageCandidates)}/${optionalText(summary.totalImages)}`,
+  ];
+  for (const key of ["textFindings", "metadataFindings", "imageFindings"]) {
+    const entries = Array.isArray(item[key]) ? item[key].map(record) : [];
+    for (const f of entries) {
+      const loc = optionalText(f.location ?? f.path);
+      const detail = optionalText(f.match ?? f.detail);
+      lines.push(
+        `[${optionalText(f.severity)} ${optionalText(f.code)}] ${loc}${detail ? ` — ${detail}` : ""}`,
+      );
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
 function formatSpecialOperation(item: Record<string, unknown>): string | null {
   if (item.operation === "check-notes") return formatCheckNotes(item);
   if (item.operation === "novel-inspect") return formatNovelInspect(item);
   if (item.operation === "novel-fetch") return formatNovelFetch(item);
   if (item.operation === "manga-package") return formatMangaPackage(item);
+  if (item.operation === "epub-ad-audit") return formatEpubAdAudit(item);
   return null;
 }
 

@@ -74,6 +74,13 @@ export interface ImageLayoutRules {
   hazards: Record<string, ImageLayoutRule>;
 }
 
+export interface AdScreeningRules {
+  textFields: readonly string[];
+  imageChecks: readonly string[];
+  removalPolicy: Record<string, string>;
+  issueCodes: readonly string[];
+}
+
 export type OrganizationActionPolicy = "required" | "required-when-applicable";
 
 export interface OrganizationActionRule {
@@ -213,6 +220,28 @@ export const IMAGE_LAYOUT_RULES: ImageLayoutRules = {
     QA_IMAGE_OVERLAP: { scope: "browser-paginated" },
     QA_IMAGE_CLIP: { scope: "browser-paginated" },
   },
+};
+
+export const AD_SCREENING_RULES: AdScreeningRules = {
+  textFields: [
+    "opf:dc:contributor",
+    "opf:dc:publisher",
+    "opf:dc:description",
+    "xhtml:body",
+    "nav:toc",
+    "ncx:navMap",
+  ],
+  imageChecks: ["promo-filename", "ad-page-reference", "qr-ocr-vision"],
+  removalPolicy: {
+    "third-party-ads": "remove-cleanly-from-manifest-spine-and-nav",
+    "story-illustrations": "preserve-all-canonical-illustrations",
+  },
+  issueCodes: [
+    "AD_SCREENING_INVALID",
+    "AD_UNRESOLVED_TEXT",
+    "AD_UNRESOLVED_IMAGE",
+    "AD_UNRESOLVED_METADATA",
+  ],
 };
 
 export const ORGANIZATION_RULES: OrganizationRules = {

@@ -32,6 +32,19 @@ export { runQa } from "./qa.js";
 export { computeQaScenarioSetHash } from "./qa-plan.js";
 export type { RepairPlan, RepairAction } from "./repair-plan.js";
 export { auditEpub, repairEpub } from "./repair.js";
+export { auditEpubAds } from "./ad-audit.js";
+export type {
+  AdAuditOptions,
+  AdAuditReport,
+  AdAuditSummary,
+  AdFindingCategory,
+  AdImageCandidate,
+  AdImageFinding,
+  AdMetadataFinding,
+  AdSeverity,
+  AdSpinePosition,
+  AdTextFinding,
+} from "./ad-audit.js";
 export { repairDirectory } from "./repair-directory.js";
 export type { DirectoryRepairEntry } from "./repair-directory.js";
 export { convertEpub } from "./convert-epub.js";
@@ -263,6 +276,7 @@ export const formats = {
   mangaInputFormats: ["image-directory", "zip", "cbz"],
   epubInputModes: [
     "audit",
+    "audit-ads",
     "check-notes",
     "link-notes",
     "repair",

@@ -1,0 +1,110 @@
+diff --git a/lib/epub-parse.js b/lib/epub-parse.js
+index e3777e20cc3aea66902140fb143abecef7030ae8..fa9dc2764479e0296481a4ef1d232f4386114a4c 100644
+--- a/lib/epub-parse.js
++++ b/lib/epub-parse.js
+@@ -306,17 +306,55 @@ EpubParser.prototype.parseData = function (packageDocPath, epubDir) {
+   this.links = parseLinks(doc, select);
+   this.metadata = parseMetadata(doc, select, this);
+ 
++  const OPF_NS = 'http://www.idpf.org/2007/opf';
++  const manifestById = new Map();
++  const spineItemIdrefs = [];
++  let navDocHref = undefined;
++  let hasManifestFallbacks = false;
++  const packageElem = doc.documentElement;
++  if (packageElem && packageElem.nodeType === 1 && packageElem.namespaceURI === OPF_NS && packageElem.localName === 'package') {
++    for (let child = packageElem.firstChild; child; child = child.nextSibling) {
++      if (child.nodeType !== 1 || child.namespaceURI !== OPF_NS) continue;
++      if (child.localName === 'manifest') {
++        for (let item = child.firstChild; item; item = item.nextSibling) {
++          if (item.nodeType !== 1 || item.namespaceURI !== OPF_NS || item.localName !== 'item') continue;
++          if (item.hasAttribute('id')) {
++            const itemId = item.getAttribute('id');
++            if (!manifestById.has(itemId)) {
++              manifestById.set(itemId, item);
++            }
++          }
++          if (navDocHref === undefined && item.hasAttribute('href')) {
++            const props = item.getAttribute('properties');
++            if (props && props.trim().split(/[\t\n\r ]+/).includes('nav')) {
++              navDocHref = item.getAttribute('href');
++            }
++          }
++          if (!hasManifestFallbacks && item.hasAttribute('fallback')) {
++            hasManifestFallbacks = true;
++          }
++        }
++      } else if (child.localName === 'spine') {
++        for (let itemref = child.firstChild; itemref; itemref = itemref.nextSibling) {
++          if (itemref.nodeType !== 1 || itemref.namespaceURI !== OPF_NS || itemref.localName !== 'itemref') continue;
++          if (itemref.hasAttribute('idref')) {
++            spineItemIdrefs.push(itemref.getAttribute('idref'));
++          }
++        }
++      }
++    }
++  }
++
+   var spineContainsNavDoc = undefined;
+-  const spineItemIdrefs = select('/opf:package/opf:spine/opf:itemref/@idref', doc);
+   spineItemIdrefs.forEach(idref => {
+-    const manifestItem = select(`/opf:package/opf:manifest/opf:item[@id='${idref.nodeValue}']`, doc);
+-    if (manifestItem.length > 0) {
+-      const contentType = (manifestItem[0].getAttribute('media-type') || '').trim();
++    const manifestItem = manifestById.get(idref);
++    if (manifestItem) {
++      const contentType = (manifestItem.getAttribute('media-type') || '').trim();
+       if (this.contentDocMediaType === contentType) {
+ 
+         var spineItem = new SpineItem();
+-        spineItem.relpath = decodeURIComponent(manifestItem[0].getAttribute('href'));
+-        // if (manifestItem[0].getAttribute('href').includes("%")) console.log(`${manifestItem[0].getAttribute('href')} ===> ${spineItem.relpath}`);
++        spineItem.relpath = decodeURIComponent(manifestItem.getAttribute('href'));
++        // if (manifestItem.getAttribute('href').includes("%")) console.log(`${manifestItem.getAttribute('href')} ===> ${spineItem.relpath}`);
+         spineItem.filepath = path.join(path.dirname(packageDocPath), spineItem.relpath);
+ 
+         const o = this.parseContentDocTitleAndIds(spineItem.filepath);
+@@ -330,17 +368,17 @@ EpubParser.prototype.parseData = function (packageDocPath, epubDir) {
+         this.contentDocs.push(spineItem);
+ 
+         if (!spineContainsNavDoc) {
+-          const props = (manifestItem[0].getAttribute('properties') || '').trim().replace(/\s\s+/g, ' ').split(' ');
++          const props = (manifestItem.getAttribute('properties') || '').trim().replace(/\s\s+/g, ' ').split(' ');
+           if (props.includes('nav')) {
+             spineContainsNavDoc = spineItem;
+           }
+         }
+ 
+-        const moAttr = manifestItem[0].getAttribute('media-overlay');
+-        const smilManifestItem = select(`/opf:package/opf:manifest/opf:item[@id='${moAttr}']`, doc);
+-        if (smilManifestItem.length > 0) {
++        const moAttr = manifestItem.getAttribute('media-overlay');
++        const smilManifestItem = moAttr ? manifestById.get(moAttr) : undefined;
++        if (smilManifestItem) {
+           spineItem.mediaOverlay = {};
+-          spineItem.mediaOverlay.smilRelPath = decodeURIComponent(smilManifestItem[0].getAttribute('href'));
++          spineItem.mediaOverlay.smilRelPath = decodeURIComponent(smilManifestItem.getAttribute('href'));
+           spineItem.mediaOverlay.smilFilePath = path.join(path.dirname(packageDocPath), spineItem.mediaOverlay.smilRelPath);
+           // spineItem.mediaOverlay.smilUrl = pathToFileURL(spineItem.mediaOverlay.smilFilePath).href;
+           spineItem.mediaOverlay.smilRefs = this.parseSmilRefs(spineItem.mediaOverlay.smilFilePath);
+@@ -352,9 +390,8 @@ EpubParser.prototype.parseData = function (packageDocPath, epubDir) {
+     }
+   });
+ 
+-  const navDocRef = select('/opf:package/opf:manifest/opf:item' + '[contains(concat(" ", normalize-space(@properties), " ")," nav ")]' + '/@href', doc);
+-  if (navDocRef.length > 0) {
+-    const navDocPath = decodeURIComponent(navDocRef[0].nodeValue);
++  if (navDocHref !== undefined) {
++    const navDocPath = decodeURIComponent(navDocHref);
+     const navDocFullPath = path.join(path.dirname(packageDocPath), navDocPath);
+     this.navDoc = parseNavDoc(navDocFullPath, epubDir);
+ 
+@@ -386,7 +423,7 @@ EpubParser.prototype.parseData = function (packageDocPath, epubDir) {
+ 
+   this.hasGuide = select('/opf:package/opf:guide', doc).length > 0;
+   this.hasBindings = select('/opf:package/opf:bindings', doc).length > 0;
+-  this.hasManifestFallbacks = select('/opf:package/opf:manifest/opf:item[@fallback]', doc).length > 0;
++  this.hasManifestFallbacks = hasManifestFallbacks;
+ };
+ 
+ EpubParser.prototype.parseSmilRefs = function (filepath) {

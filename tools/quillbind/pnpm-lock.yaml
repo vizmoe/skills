@@ -7,6 +7,9 @@ settings:
 overrides:
   '@mathjax/mathjax-newcm-font': '-'
 
+patchedDependencies:
+  '@daisy/epub-utils@1.4.6': da2c2cc92bd48c0e5218e1a46e3319ad1977bfb2c6edc6bdbb167ba111d5f275
+
 importers:
 
   .:
@@ -3088,7 +3091,7 @@ snapshots:
       '@daisy/ace-report': 1.4.6(@typescript/typescript6@6.0.2)
       '@daisy/ace-report-axe': 1.4.6(@typescript/typescript6@6.0.2)
       '@daisy/axe-core-for-ace': 4.11.2-canary.1
-      '@daisy/epub-utils': 1.4.6
+      '@daisy/epub-utils': 1.4.6(patch_hash=da2c2cc92bd48c0e5218e1a46e3319ad1977bfb2c6edc6bdbb167ba111d5f275)
       p-map: 4.0.0
       tmp: 0.2.7
       winston: 3.19.0
@@ -3135,7 +3138,7 @@ snapshots:
 
   '@daisy/axe-core-for-ace@4.11.2-canary.1': {}
 
-  '@daisy/epub-utils@1.4.6':
+  '@daisy/epub-utils@1.4.6(patch_hash=da2c2cc92bd48c0e5218e1a46e3319ad1977bfb2c6edc6bdbb167ba111d5f275)':
     dependencies:
       '@xmldom/xmldom': 0.9.12
       extract-zip: 2.0.1

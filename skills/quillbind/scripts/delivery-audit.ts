@@ -37,6 +37,7 @@ import { auditItemPdfEvidence } from "./audit-evidence.ts";
 import { formatDeliveryMarkdown } from "./audit-markdown.ts";
 import { auditItemTranslationEvidence } from "./audit-translation.ts";
 import { auditItemImageLayoutEvidence } from "./audit-layout.ts";
+import { auditItemAdScreening } from "./audit-ads.ts";
 import {
   auditItemAuthorAndZhCnPolicy,
   auditItemEditionClass,
@@ -404,6 +405,7 @@ async function auditDeliveryItem(
       label,
       context.imageLayoutRules,
     ),
+    ...auditItemAdScreening(rawItem, context.reportStatus, label),
     ...auditItemAnthologyScreening(
       rawItem,
       format,

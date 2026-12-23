@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  AD_SCREENING_RULES,
   BIBLIOGRAPHY_RULES,
   BILINGUAL_TRANSLATION_RULES,
   DELIVERY_RULES,
@@ -2648,5 +2649,99 @@ describe("installed standalone delivery-audit helper", () => {
       { path: path.resolve(srcB), sha256: sha256("beta-pdf") },
     ].sort((a, b) => a.sha256.localeCompare(b.sha256, "en"));
     expect(audited.payload.auditedSources).toEqual(expected);
+  });
+
+  it("exposes AD_SCREENING_RULES and enforces adScreening evidence on completed deliveries", async () => {
+    expect(AD_SCREENING_RULES.textFields).toContain("opf:dc:contributor");
+    expect(AD_SCREENING_RULES.imageChecks).toContain("qr-ocr-vision");
+    expect(AD_SCREENING_RULES.issueCodes).toEqual([
+      "AD_SCREENING_INVALID",
+      "AD_UNRESOLVED_TEXT",
+      "AD_UNRESOLVED_IMAGE",
+      "AD_UNRESOLVED_METADATA",
+    ]);
+
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-ad-screening-delivery-"),
+    );
+    tempDirs.push(root);
+    const src = path.join(root, "book.epub");
+    const out = path.join(root, "out.epub");
+    await fs.writeFile(src, "src-epub");
+    await fs.writeFile(out, "out-epub");
+
+    const badReport = path.join(root, "bad-report.json");
+    await fs.writeFile(
+      badReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "narrow-request",
+        items: [
+          {
+            id: "book-1",
+            format: "epub",
+            source: { path: src, sha256: sha256("src-epub") },
+            final: { path: out, sha256: sha256("out-epub") },
+            originalDisposition: "preserved-by-user",
+            adScreening: {
+              status: "fail",
+              checkedTextFields: true,
+              checkedImages: true,
+              unresolvedTextAds: 1,
+              unresolvedImageAds: 2,
+              unresolvedMetadataPollution: 1,
+            },
+          },
+        ],
+      }),
+    );
+
+    const rejected = await runDeliveryCli(["audit", "--input", badReport]);
+    expect(rejected.rc).toBe(1);
+    expect(rejected.payload.ok).toBe(false);
+    const issueCodes = (rejected.payload.issues as Array<{ code: string }>).map(
+      (i) => i.code,
+    );
+    expect(issueCodes).toEqual(
+      expect.arrayContaining([
+        "AD_UNRESOLVED_TEXT",
+        "AD_UNRESOLVED_IMAGE",
+        "AD_UNRESOLVED_METADATA",
+        "AD_SCREENING_INVALID",
+      ]),
+    );
+
+    const goodReport = path.join(root, "good-report.json");
+    await fs.writeFile(
+      goodReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "narrow-request",
+        items: [
+          {
+            id: "book-1",
+            format: "epub",
+            source: { path: src, sha256: sha256("src-epub") },
+            final: { path: out, sha256: sha256("out-epub") },
+            originalDisposition: "preserved-by-user",
+            adScreening: {
+              status: "pass",
+              checkedTextFields: true,
+              checkedImages: true,
+              unresolvedTextAds: 0,
+              unresolvedImageAds: 0,
+              unresolvedMetadataPollution: 0,
+              removedItems: ["EPUB/ad.xhtml", "EPUB/images/book-pirate.jpg"],
+            },
+          },
+        ],
+      }),
+    );
+
+    const accepted = await runDeliveryCli(["audit", "--input", goodReport]);
+    expect(accepted.rc).toBe(0);
+    expect(accepted.payload.ok).toBe(true);
   });
 });

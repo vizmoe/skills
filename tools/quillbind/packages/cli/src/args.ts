@@ -80,6 +80,7 @@ export const CLI_OPTIONS = {
   glossary: { type: "string" },
   "keep-vertical": { type: "boolean" },
   translations: { type: "string" },
+  vision: { type: "boolean" },
 } as const satisfies ParseArgsOptionsConfig;
 
 export function parseCliArgs(args?: string[]) {
@@ -264,6 +265,12 @@ const PRE_THEME_CROSS_COMMAND_RULES: readonly CrossCommandRule[] = [
     match: "defined",
     allowSubcommands: { epub: ["convert"] },
     message: "--keep-vertical is supported by epub convert only",
+  },
+  {
+    keys: ["vision"],
+    match: "defined",
+    allowSubcommands: { epub: ["audit-ads"] },
+    message: "--vision is supported by epub audit-ads only",
   },
   {
     keys: [

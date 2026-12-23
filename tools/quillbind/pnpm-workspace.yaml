@@ -11,3 +11,6 @@ minimumReleaseAgeExclude:
   - "@playwright/test@1.63.0"
   - playwright-core@1.63.0
   - playwright@1.63.0
+patchedDependencies:
+  # Avoid O(N^2) XPath sibling scans on large OPF manifests (>5k inline glyph images) during Ace parsing.
+  "@daisy/epub-utils@1.4.6": patches/@daisy__epub-utils@1.4.6.patch

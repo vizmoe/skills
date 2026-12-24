@@ -615,3 +615,63 @@ it("refuses to split a credit that other metadata references", async () => {
     expect.objectContaining({ code: "BIBLIOGRAPHY_REFERENCE" }),
   );
 });
+
+it("removes dc:description via assignment and rejects self-authored or rewritten synopsis evidence", async () => {
+  const { bytes } = await book((_document, metadata) => {
+    metadata.getElementsByTagNameNS(NS.dc, "description")[0].textContent =
+      "Self-authored blurb to strip.";
+  });
+
+  const removePlan = decide(auditBibliography(bytes, { modified }));
+  removePlan.assignments = [
+    {
+      field: "description",
+      action: "remove",
+      evidence:
+        "No verified upstream synopsis exists; remove fabricated blurb.",
+    },
+  ];
+  const removed = applyBibliography(bytes, removePlan);
+  expect(removed.report.changed).toBe(true);
+  expect(values(removed.bytes, "description")).toEqual([]);
+
+  const badSelfAuthored = decide(auditBibliography(bytes, { modified }));
+  badSelfAuthored.assignments = [
+    {
+      field: "description",
+      value: "一段自行编写的简介。",
+      evidence:
+        "Curated zh-Hans-CN synopsis based on embedded chapters and TOC",
+    },
+  ];
+  expect(() => applyBibliography(bytes, badSelfAuthored)).toThrow(
+    expect.objectContaining({ code: "BIBLIOGRAPHY_SYNOPSIS_SELF_AUTHORED" }),
+  );
+
+  const badConflict = decide(auditBibliography(bytes, { modified }));
+  badConflict.assignments = [
+    {
+      field: "description",
+      action: "remove",
+      value: "cannot set both",
+      evidence: "Douban catalog lock",
+    },
+  ];
+  expect(() => applyBibliography(bytes, badConflict)).toThrow(
+    expect.objectContaining({ code: "BIBLIOGRAPHY_VALUE" }),
+  );
+
+  const validUpstream = decide(auditBibliography(bytes, { modified }));
+  validUpstream.assignments = [
+    {
+      field: "description",
+      value: "豆瓣官方出版简介原文。",
+      evidence: "Verbatim synopsis from Douban catalog lock",
+      source: "https://book.douban.com/subject/10740776/",
+    },
+  ];
+  const applied = applyBibliography(bytes, validUpstream);
+  expect(values(applied.bytes, "description")).toEqual([
+    "豆瓣官方出版简介原文。",
+  ]);
+});

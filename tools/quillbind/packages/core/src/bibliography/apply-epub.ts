@@ -43,10 +43,37 @@ function fieldOf(assignment: BibliographyPlan["assignments"][number]): Field[] {
   return [assignment.field];
 }
 
+const selfAuthoredSynopsisEvidence =
+  /(?:curated\b|summariz(?:ed|ing)\b|distill(?:ed|ing)\b|rewrit(?:ten|e|ing)\b|paraphras(?:ed|ing)\b|synthesiz(?:ed|ing)\b|compos(?:ed|ing)\b|self[- ]authored\b|written from\b|grounded in\b|derived from opf\b|refined\b.*\bfrom opf\b|自行撰写|自行編寫|自行编写|自写|自寫|改写|改寫|改编|改編|浓缩|濃縮|提炼|提煉|概括|据本卷.*撰写|據本卷.*撰寫|依据.*撰写|依據.*撰寫)/iu;
+
+function validateDescriptionAssignment(
+  assignment: Extract<
+    BibliographyPlan["assignments"][number],
+    { field: "description" }
+  >,
+) {
+  const isRemove = assignment.action === "remove";
+  const hasValue = assignment.value !== undefined;
+  if (isRemove === hasValue)
+    fail(
+      "BIBLIOGRAPHY_VALUE",
+      'Description assignments require either value or action: "remove"',
+    );
+  if (!isRemove && selfAuthoredSynopsisEvidence.test(assignment.evidence))
+    fail(
+      "BIBLIOGRAPHY_SYNOPSIS_SELF_AUTHORED",
+      "Description assignments must come verbatim from embedded OPF or verified upstream sources (or a faithful translation of a verified original-edition synopsis), never self-authored or rewritten",
+    );
+}
+
 function validateAssignment(
   assignment: BibliographyPlan["assignments"][number],
   format: MetadataFormat,
 ) {
+  if (assignment.field === "description") {
+    validateDescriptionAssignment(assignment);
+    return;
+  }
   if (format === "cbz" && assignment.field === "isbn")
     fail(
       "COMICINFO_ISBN_UNSUPPORTED",
@@ -386,6 +413,19 @@ function applyEpubAssignment(
     );
     return;
   }
+  if (assignment.field === "description" && assignment.action === "remove") {
+    const nodes = current.filter((item) => item.field === "description");
+    if (!nodes.length) return;
+    const before = nodes.map((item) => item.node.textContent ?? "").join("\n");
+    for (const item of nodes) removeEpubMetadataNode(file, item.node, primary);
+    changes.push({
+      target: "description",
+      rule: "assignment",
+      before,
+      after: { action: "remove" },
+    });
+    return;
+  }
   const nodes = current.filter((item) => item.field === assignment.field);
   if (nodes.length > 1)
     fail(
@@ -397,13 +437,14 @@ function applyEpubAssignment(
     file.metadata.appendChild(
       file.document.createElementNS(NS.dc, `dc:${assignment.field}`),
     );
+  const value = assignment.value!;
   const before = node.textContent ?? "";
-  node.textContent = assignment.value;
+  node.textContent = value;
   changes.push({
     target: assignment.field,
     rule: "assignment",
     before,
-    after: assignment.value,
+    after: value,
   });
 }
 

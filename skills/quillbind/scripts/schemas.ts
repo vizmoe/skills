@@ -164,6 +164,26 @@ export function deliveryAuditSchema() {
             editionClass: {
               enum: Object.keys(BIBLIOGRAPHY_RULES.editionClasses),
             },
+            synopsis: {
+              type: "object",
+              properties: {
+                origin: {
+                  enum: [...BIBLIOGRAPHY_RULES.synopsisPolicy.allowedOrigins],
+                },
+                value: { type: "string" },
+                lockPath: { type: "string" },
+                sourceLanguage: { type: "string" },
+                sourceScript: { type: "string" },
+                script: { type: "string" },
+                translated: { type: "boolean" },
+                translationSource: { type: "string" },
+                attemptedTargetSources: {
+                  type: "array",
+                  items: { type: "string" },
+                },
+                evidence: { type: "string" },
+              },
+            },
             anthologyScreening: {
               type: "object",
               properties: {

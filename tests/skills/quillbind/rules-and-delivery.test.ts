@@ -101,6 +101,25 @@ describe("typed skill rules and vocabulary constants", () => {
         converter: "zhconvert:china",
       },
     });
+    expect(bibliography.synopsisPolicy).toEqual({
+      allowedOrigins: [
+        "embedded-opf",
+        "catalog-lock",
+        "edition-lock",
+        "bookwalker-lock",
+        "translated-from-original-lock",
+        "none",
+      ],
+      forbidSelfAuthored: true,
+      forbidRewrite: true,
+      missingFallback: "leave-empty",
+      allowOriginalEditionTranslationWhenTargetMissing: true,
+      allowedTransforms: [
+        "mechanical-clean",
+        "zhconvert-china",
+        "original-edition-translation-when-target-missing",
+      ],
+    });
     expect(delivery.statuses.completed?.filesWritten).toBe(true);
     expect(delivery.statuses.blocked?.filesWritten).toBe(false);
     expect(delivery.statuses["plan-only"]).toBeUndefined();
@@ -2743,5 +2762,192 @@ describe("installed standalone delivery-audit helper", () => {
     const accepted = await runDeliveryCli(["audit", "--input", goodReport]);
     expect(accepted.rc).toBe(0);
     expect(accepted.payload.ok).toBe(true);
+  });
+
+  it("enforces verbatim upstream-only synopsis policy and permits original-edition translation fallback for translated books", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-synopsis-policy-"),
+    );
+    tempDirs.push(root);
+    const src = path.join(root, "book.epub");
+    const out = path.join(root, "book-out.epub");
+    await fs.writeFile(src, "src-bytes");
+    await fs.writeFile(out, "out-bytes");
+    const baseItem = {
+      format: "epub",
+      language: "zh-Hans-CN",
+      source: { path: src, sha256: sha256("src-bytes") },
+      final: { path: out, sha256: sha256("out-bytes") },
+      originalDisposition: "preserved-by-user",
+      anthologyScreening: {
+        disposition: "single-volume",
+        evidence: ["Single retail volume."],
+      },
+    };
+
+    const cnLockPath = path.join(root, "douban.lock.json");
+    await fs.writeFile(
+      cnLockPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        digest: "a".repeat(64),
+        metadata: {
+          title: "远岸灯火",
+          description: "这是豆瓣官方出版简介原文。",
+        },
+      }),
+    );
+
+    const enOrigLockPath = path.join(root, "orig-en.lock.json");
+    await fs.writeFile(
+      enOrigLockPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        digest: "b".repeat(64),
+        metadata: {
+          title: "Distant Lights",
+          description: "Original English publisher blurb.",
+        },
+      }),
+    );
+
+    // 1. Rejects self-authored, rewritten, lock-mismatched, unexpected-value on none, and missing target attempts
+    const badReport = path.join(root, "bad-synopsis.json");
+    await fs.writeFile(
+      badReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "general-organization",
+        actionsExecuted: [
+          "snapshot-and-triage",
+          "supplement-bibliography",
+          "clean-ratings",
+          "align-tags",
+          "normalize-series",
+          "standardize-naming",
+          "validate-audit-and-cleanup",
+        ],
+        items: [
+          {
+            ...baseItem,
+            id: "self-authored",
+            synopsis: {
+              origin: "embedded-opf",
+              value: "这是一段自己总结的简介。",
+              evidence:
+                "Curated zh-Hans-CN synopsis based on embedded chapters",
+            },
+          },
+          {
+            ...baseItem,
+            id: "lock-mismatch",
+            synopsis: {
+              origin: "catalog-lock",
+              lockPath: cnLockPath,
+              value: "改写后的豆瓣简介。",
+            },
+          },
+          {
+            ...baseItem,
+            id: "none-with-value",
+            synopsis: {
+              origin: "none",
+              value: "不该存在的内容",
+            },
+          },
+          {
+            ...baseItem,
+            id: "translated-missing-attempts",
+            bookType: "ordinary",
+            synopsis: {
+              origin: "translated-from-original-lock",
+              lockPath: enOrigLockPath,
+              sourceLanguage: "en",
+              translationSource: "https://openlibrary.org/works/OL1W",
+              value: "原版英文出版社简介的中文译文。",
+            },
+          },
+          {
+            ...baseItem,
+            id: "missing-origin",
+            synopsis: {
+              value: "未声明来源的简介。",
+            },
+          },
+        ],
+      }),
+    );
+    const badRes = await runDeliveryCli(["audit", "--input", badReport]);
+    expect(badRes.rc).toBe(1);
+    const badCodes = new Set(
+      (badRes.payload.issues as Array<{ code: string }>).map((i) => i.code),
+    );
+    expect(badCodes).toEqual(
+      new Set([
+        "SYNOPSIS_SELF_AUTHORED_OR_REWRITTEN",
+        "SYNOPSIS_LOCK_MISMATCH",
+        "SYNOPSIS_UNEXPECTED_VALUE",
+        "MISSING_TARGET_SYNOPSIS_ATTEMPTS",
+        "SYNOPSIS_ORIGIN_REQUIRED",
+      ]),
+    );
+
+    // 2. Accepts verbatim catalog-lock, none (empty), and translated-from-original-lock on ordinary translated books
+    const goodReport = path.join(root, "good-synopsis.json");
+    await fs.writeFile(
+      goodReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "general-organization",
+        actionsExecuted: [
+          "snapshot-and-triage",
+          "supplement-bibliography",
+          "clean-ratings",
+          "align-tags",
+          "normalize-series",
+          "standardize-naming",
+          "validate-audit-and-cleanup",
+        ],
+        items: [
+          {
+            ...baseItem,
+            id: "verbatim-lock",
+            synopsis: {
+              origin: "catalog-lock",
+              lockPath: cnLockPath,
+              script: "zh-cn",
+              value: "这是豆瓣官方出版简介原文。",
+            },
+          },
+          {
+            ...baseItem,
+            id: "empty-none",
+            synopsis: {
+              origin: "none",
+            },
+          },
+          {
+            ...baseItem,
+            id: "ordinary-translated-fallback",
+            bookType: "ordinary",
+            synopsis: {
+              origin: "translated-from-original-lock",
+              lockPath: enOrigLockPath,
+              sourceLanguage: "en",
+              script: "zh-cn",
+              translated: true,
+              translationSource: "https://openlibrary.org/works/OL1W",
+              attemptedTargetSources: ["douban", "weread"],
+              value: "原版英文出版社简介的中文译文。",
+            },
+          },
+        ],
+      }),
+    );
+    const goodRes = await runDeliveryCli(["audit", "--input", goodReport]);
+    expect(goodRes.rc).toBe(0);
+    expect(goodRes.payload.ok).toBe(true);
   });
 });

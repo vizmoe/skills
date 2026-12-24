@@ -221,18 +221,35 @@ function applyCbzAssignment(
     applyCbzDateAssignment(file, assignment.value, touchedNames, changes);
     return;
   }
+  if (assignment.field === "description" && assignment.action === "remove") {
+    touchedNames.add("Summary");
+    const existing = children(file.metadata).find(
+      (n) => !n.namespaceURI && n.localName === "Summary",
+    );
+    if (!existing) return;
+    const before = existing.textContent ?? "";
+    writeComicScalar(file, "Summary", null);
+    changes.push({
+      target: "description",
+      rule: "assignment",
+      before,
+      after: { action: "remove" },
+    });
+    return;
+  }
   const elementName = comicScalarToElement[assignment.field];
   touchedNames.add(elementName);
   const existing = children(file.metadata).find(
     (n) => !n.namespaceURI && n.localName === elementName,
   );
+  const value = assignment.value!;
   const before = existing?.textContent ?? "";
-  writeComicScalar(file, elementName, assignment.value);
+  writeComicScalar(file, elementName, value);
   changes.push({
     target: assignment.field,
     rule: "assignment",
     before,
-    after: assignment.value,
+    after: value,
   });
 }
 

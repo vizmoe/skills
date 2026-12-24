@@ -7,10 +7,12 @@ export interface OpfSeriesEntry {
   position: string | null;
 }
 
-export interface OpfCreatorEntry {
+export interface OpfCreditEntry {
   name: string;
   role: string | null;
 }
+
+export type OpfCreatorEntry = OpfCreditEntry;
 
 export interface OpfCoverImageItem {
   id: string;
@@ -36,6 +38,7 @@ export interface EpubOpfSummary {
   creators: string[];
   creatorEntries: OpfCreatorEntry[];
   contributors: string[];
+  contributorEntries: OpfCreditEntry[];
   languages: string[];
   series: OpfSeriesEntry[];
   coverImageItems: OpfCoverImageItem[];
@@ -300,13 +303,16 @@ function buildRefinesMap(metas: ParsedMetaTag[]): Map<string, ParsedMetaTag[]> {
   return refinesMap;
 }
 
-function extractCreatorEntries(
+function extractCreditEntries(
   metadataXml: string,
+  localName: "creator" | "contributor",
   refinesMap: Map<string, ParsedMetaTag[]>,
-): OpfCreatorEntry[] {
-  const re =
-    /<(?:[A-Za-z_][\w.-]*:)?creator\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?creator\s*>/gu;
-  const results: OpfCreatorEntry[] = [];
+): OpfCreditEntry[] {
+  const re = new RegExp(
+    String.raw`<(?:[A-Za-z_][\w.-]*:)?${localName}\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?${localName}\s*>`,
+    "gu",
+  );
+  const results: OpfCreditEntry[] = [];
   for (const match of metadataXml.matchAll(re)) {
     const attrs = parseXmlAttrs(match[1] ?? "");
     const name = decodeXmlEntities((match[2] ?? "").replace(/<[^>]+>/gu, ""))
@@ -423,12 +429,21 @@ function parseOpfXml(
     )?.[1] ?? "";
 
   const titles = extractTagTexts(metaSection, "title");
-  const contributors = extractTagTexts(metaSection, "contributor");
   const languages = extractTagTexts(metaSection, "language");
   const metas = extractMetaTags(metaSection);
   const refinesMap = buildRefinesMap(metas);
-  const creatorEntries = extractCreatorEntries(metaSection, refinesMap);
+  const creatorEntries = extractCreditEntries(
+    metaSection,
+    "creator",
+    refinesMap,
+  );
   const creators = creatorEntries.map((entry) => entry.name);
+  const contributorEntries = extractCreditEntries(
+    metaSection,
+    "contributor",
+    refinesMap,
+  );
+  const contributors = contributorEntries.map((entry) => entry.name);
   const series = extractSeriesEntries(metas, refinesMap);
   const manifestItems = extractManifestItems(manifestSection, packagePath);
   const byId = new Map(manifestItems.map((item) => [item.id, item]));
@@ -467,6 +482,7 @@ function parseOpfXml(
     creators,
     creatorEntries,
     contributors,
+    contributorEntries,
     languages,
     series,
     coverImageItems,

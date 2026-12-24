@@ -1,7 +1,13 @@
 import path from "node:path";
 import { object, strings } from "./tag-vocabulary.ts";
+import { BIBLIOGRAPHY_RULES, type BibliographyRules } from "./rules.ts";
 import { readEvidenceJson, type AuditIssue } from "./audit-shared.ts";
 import { inspectEpubOpf, type EpubOpfSummary } from "./audit-epub-opf.ts";
+import {
+  auditDeclaredTranslators,
+  auditOpfTranslatorsForSingleOutput,
+  auditTranslatorDisposition,
+} from "./audit-translators.ts";
 
 /**
  * PRC-only Simplified Chinese characters verified to have zero overlap with
@@ -366,10 +372,27 @@ function auditOpfCreatorsForSingleOutput(
   isMultiOutput: boolean,
   item: Record<string, unknown>,
   label: string,
-): { issues: AuditIssue[]; authorCreators: string[]; allCredits: string[] } {
+): {
+  issues: AuditIssue[];
+  authorCreators: string[];
+  allCredits: string[];
+  hasTranslatorInCreator: boolean;
+} {
   const issues: AuditIssue[] = [];
   const authorCreators = extractAuthorRoleCreators(opf);
   const allCredits = extractAllOpfCredits(opf);
+  const translatorCreators = opf.creatorEntries.filter(
+    (entry) => entry.role === "trl",
+  );
+  for (const entry of translatorCreators) {
+    issues.push({
+      code: "OPF_TRANSLATOR_IN_CREATOR",
+      item: label,
+      path: outputPath,
+      creator: entry.name,
+      role: entry.role,
+    });
+  }
 
   if (declaredNames.length > 0) {
     const creditSet = new Set(allCredits);
@@ -418,7 +441,12 @@ function auditOpfCreatorsForSingleOutput(
       }
     }
   }
-  return { issues, authorCreators, allCredits };
+  return {
+    issues,
+    authorCreators,
+    allCredits,
+    hasTranslatorInCreator: translatorCreators.length > 0,
+  };
 }
 
 function collectOutputEpubPaths(item: Record<string, unknown>): string[] {
@@ -442,13 +470,21 @@ function collectOutputEpubPaths(item: Record<string, unknown>): string[] {
 export async function auditItemOutputEpubs(
   item: Record<string, unknown>,
   label: string,
+  bibRules: BibliographyRules = BIBLIOGRAPHY_RULES,
 ): Promise<AuditIssue[]> {
   const issues: AuditIssue[] = [];
   const reportedCoverCodes = new Set<string>();
   const outputPaths = collectOutputEpubPaths(item);
   const declaredNames = extractDeclaredAuthorNames(item);
+  const { issues: declaredTrlIssues, declaredTranslators } =
+    auditDeclaredTranslators(item, label);
+  const { issues: dispositionIssues, hasValidDisposition } =
+    auditTranslatorDisposition(item, label, bibRules);
+  issues.push(...declaredTrlIssues, ...dispositionIssues);
+
   const isMultiOutput = outputPaths.length > 1;
   const inspectedCreditUnion = new Set<string>();
+  const inspectedTranslatorUnion = new Set<string>();
   let inspectedCount = 0;
 
   for (const outputPath of outputPaths) {
@@ -474,6 +510,20 @@ export async function auditItemOutputEpubs(
     for (const credit of creatorResult.allCredits) {
       inspectedCreditUnion.add(credit);
     }
+    const translatorResult = auditOpfTranslatorsForSingleOutput({
+      opf,
+      outputPath,
+      declaredTranslators,
+      isMultiOutput,
+      hasTranslatorInCreator: creatorResult.hasTranslatorInCreator,
+      hasValidDisposition,
+      item,
+      label,
+    });
+    issues.push(...translatorResult.issues);
+    for (const translator of translatorResult.opfTranslators) {
+      inspectedTranslatorUnion.add(translator);
+    }
   }
 
   if (
@@ -490,6 +540,25 @@ export async function auditItemOutputEpubs(
         item: label,
         declared: declaredNames,
         actual: [...inspectedCreditUnion],
+        missing: missingAcrossOutputs,
+      });
+    }
+  }
+
+  if (
+    isMultiOutput &&
+    declaredTranslators.length > 0 &&
+    inspectedCount === outputPaths.length
+  ) {
+    const missingAcrossOutputs = declaredTranslators.filter(
+      (name) => !inspectedTranslatorUnion.has(name),
+    );
+    if (missingAcrossOutputs.length > 0) {
+      issues.push({
+        code: "OPF_TRANSLATOR_MISMATCH",
+        item: label,
+        declared: declaredTranslators,
+        actual: [...inspectedTranslatorUnion],
         missing: missingAcrossOutputs,
       });
     }

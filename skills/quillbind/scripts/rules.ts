@@ -32,12 +32,36 @@ export interface SynopsisPolicyRule {
   allowedTransforms: readonly string[];
 }
 
+export interface CreditElementsRule {
+  primaryAuthorElement: "dc:creator";
+  primaryAuthorRoles: readonly string[];
+  secondaryContributorElement: "dc:contributor";
+  secondaryContributorRoles: readonly string[];
+  roleEncoding: {
+    epub3: {
+      property: "role";
+      scheme: "marc:relators";
+    };
+    epub2: {
+      attribute: "opf:role";
+    };
+  };
+  forbidTranslatorInCreator: boolean;
+}
+
+export interface TranslatorDispositionRule {
+  requiresEvidence: boolean;
+  requiresAttemptedSources: boolean;
+}
+
 export interface BibliographyRules {
   isbnDispositions: Record<string, IsbnDispositionRule>;
   editionClasses: Record<string, EditionClassRule>;
   authorNaming: Record<string, AuthorNamingRule>;
   chineseMetadataScript: Record<string, ChineseMetadataScriptRule>;
   synopsisPolicy: SynopsisPolicyRule;
+  creditElements: CreditElementsRule;
+  translatorDispositions: Record<string, TranslatorDispositionRule>;
 }
 
 export interface DeliveryStatusRule {
@@ -163,6 +187,24 @@ export const BIBLIOGRAPHY_RULES: BibliographyRules = {
       "zhconvert-china",
       "original-edition-translation-when-target-missing",
     ],
+  },
+  creditElements: {
+    primaryAuthorElement: "dc:creator",
+    primaryAuthorRoles: ["aut"],
+    secondaryContributorElement: "dc:contributor",
+    secondaryContributorRoles: ["trl", "ill", "edt", "ant", "art", "pht"],
+    roleEncoding: {
+      epub3: { property: "role", scheme: "marc:relators" },
+      epub2: { attribute: "opf:role" },
+    },
+    forbidTranslatorInCreator: true,
+  },
+  translatorDispositions: {
+    unresolved: { requiresEvidence: true, requiresAttemptedSources: true },
+    "not-applicable": {
+      requiresEvidence: true,
+      requiresAttemptedSources: false,
+    },
   },
 };
 

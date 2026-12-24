@@ -225,6 +225,42 @@ export function deliveryAuditSchema() {
               enum: Object.keys(BIBLIOGRAPHY_RULES.authorNaming),
             },
             originalLanguage: { type: "string" },
+            translators: {
+              type: "array",
+              items: {
+                oneOf: [
+                  { type: "string" },
+                  {
+                    type: "object",
+                    required: ["name"],
+                    properties: {
+                      name: { type: "string" },
+                      role: { const: "trl" },
+                    },
+                  },
+                ],
+              },
+            },
+            translatorDisposition: {
+              type: "object",
+              required: ["disposition"],
+              properties: {
+                disposition: {
+                  enum: Object.keys(BIBLIOGRAPHY_RULES.translatorDispositions),
+                },
+                evidence: {
+                  oneOf: [
+                    { type: "string" },
+                    { type: "array", items: { type: "string" } },
+                  ],
+                },
+                reason: { type: "string" },
+                attemptedSources: {
+                  type: "array",
+                  items: { type: "string" },
+                },
+              },
+            },
             coverAudit: { type: "string" },
             coverQa: { type: "string" },
             coverCheck: {

@@ -9,6 +9,8 @@ import { roleSchema } from "./edition-model.js";
 
 const text = z.string().trim().min(1).max(100000);
 export const catalogProviders = [
+  "douban",
+  "weread",
   "openbd",
   "ndl",
   "cinii",
@@ -19,6 +21,8 @@ export const catalogProviders = [
 export type CatalogProvider = (typeof catalogProviders)[number];
 
 export const catalogProviderNames: Record<CatalogProvider, string> = {
+  douban: "Douban Books",
+  weread: "WeRead",
   openbd: "openBD",
   ndl: "National Diet Library Search",
   cinii: "CiNii Books",
@@ -28,6 +32,8 @@ export const catalogProviderNames: Record<CatalogProvider, string> = {
 };
 
 export const catalogHosts: Record<CatalogProvider, readonly string[]> = {
+  douban: ["book.douban.com", "m.douban.com"],
+  weread: ["weread.qq.com"],
   openbd: ["api.openbd.jp"],
   ndl: ["ndlsearch.ndl.go.jp"],
   cinii: ["ci.nii.ac.jp"],
@@ -50,7 +56,7 @@ export const catalogQuerySchema = z
         "Invalid language",
       )
       .optional(),
-    providers: z.array(z.enum(catalogProviders)).min(1).max(6).optional(),
+    providers: z.array(z.enum(catalogProviders)).min(1).max(8).optional(),
     matchEvidence: z.array(text).min(1).max(20),
   })
   .refine(
@@ -148,7 +154,9 @@ export function selectCatalogProviders(
     : undefined;
   if (query.providers) {
     return [...new Set(query.providers)].filter(
-      (provider) => provider !== "openbd" || Boolean(isbn),
+      (provider) =>
+        (provider !== "openbd" || Boolean(isbn)) &&
+        (provider !== "weread" || Boolean(query.title)),
     );
   }
   let selected: CatalogProvider[];
@@ -165,7 +173,9 @@ export function selectCatalogProviders(
     language === "zh" ||
     language?.startsWith("zh-")
   ) {
-    selected = ["openlibrary", "cinii", "loc", "ndl"];
+    selected = query.title
+      ? ["douban", "weread", "openlibrary", "cinii", "loc", "ndl"]
+      : ["douban", "openlibrary", "cinii", "loc", "ndl"];
   } else {
     selected = ["loc", "openlibrary", "cinii"];
   }

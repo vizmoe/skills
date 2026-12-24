@@ -6,12 +6,17 @@ import {
   catalogAddress,
   collectCatalog,
   parseCiniiJson,
+  parseDoubanHtml,
+  parseDoubanRexxarBook,
+  parseDoubanRexxarSearch,
   parseGoogleBooks,
   parseLocSruMods,
   parseNdlOpenSearch,
   parseOpenBd,
   parseOpenLibraryBooks,
   parseOpenLibrarySearch,
+  parseWeReadDetailHtml,
+  parseWeReadSearch,
   readCatalogLock,
   resolveCatalog,
   selectCatalogProviders,
@@ -303,13 +308,34 @@ describe("catalog provider parsers and routing", () => {
         isbn: cnIsbn,
         matchEvidence: evidence,
       }),
-    ).toEqual(["openlibrary", "cinii", "loc", "ndl"]);
+    ).toEqual(["douban", "openlibrary", "cinii", "loc", "ndl"]);
+    expect(
+      selectCatalogProviders({
+        isbn: cnIsbn,
+        title: "远岸灯火",
+        matchEvidence: evidence,
+      }),
+    ).toEqual(["douban", "weread", "openlibrary", "cinii", "loc", "ndl"]);
     expect(
       selectCatalogProviders({
         isbn: twIsbn,
         matchEvidence: evidence,
       }),
-    ).toEqual(["openlibrary", "cinii", "loc", "ndl"]);
+    ).toEqual(["douban", "openlibrary", "cinii", "loc", "ndl"]);
+    expect(
+      selectCatalogProviders({
+        title: "远岸灯火",
+        language: "zh-Hans-CN",
+        matchEvidence: evidence,
+      }),
+    ).toEqual(["douban", "weread", "openlibrary", "cinii", "loc", "ndl"]);
+    expect(
+      selectCatalogProviders({
+        isbn: cnIsbn,
+        providers: ["weread", "douban"],
+        matchEvidence: evidence,
+      }),
+    ).toEqual(["douban"]);
     expect(
       selectCatalogProviders(
         {
@@ -514,6 +540,212 @@ describe("catalog provider parsers and routing", () => {
       language: "ja",
       description: "電子版のあらすじ。",
     });
+  });
+
+  it("parses Douban subject HTML preferring expanded .all .intro and parses Rexxar search/book JSON", () => {
+    const doubanCollapsedHtml = `<!DOCTYPE html>
+<html lang="zh-cmn-Hans">
+<head>
+  <title>远岸灯火 (豆瓣)</title>
+  <script type="application/ld+json">
+  {
+    "@context": "http://schema.org",
+    "@type": "Book",
+    "name": "远岸灯火",
+    "author": [{"@type": "Person", "name": "[日] 林海音"}],
+    "url": "https://book.douban.com/subject/12345678/",
+    "isbn": "${cnIsbn}"
+  }
+  </script>
+</head>
+<body>
+  <h1><span property="v:itemreviewed">远岸灯火</span></h1>
+  <div id="mainpic"><img src="https://img9.doubanio.com/view/subject/l/public/s12345.jpg" /></div>
+  <div id="info">
+    <span>
+      <span class="pl"> 作者</span>:
+      <a>[日] 林海音</a>
+    </span><br/>
+    <span class="pl">出版社:</span>
+      <a>示例出版社</a>
+    <br>
+    <span class="pl">出品方:</span> <a>示例文库</a><br/>
+    <span class="pl">副标题:</span> 海岸纪事<br/>
+    <span class="pl">原作名:</span> 遠い岸の灯火<br/>
+    <span>
+      <span class="pl"> 译者</span>:
+      <a>陈墨</a> / <a>周宁</a>
+    </span><br/>
+    <span class="pl">出版年:</span> 2022-8<br/>
+    <span class="pl">丛书:</span>&nbsp;<a>海风文库</a><br/>
+    <span class="pl">ISBN:</span> ${cnIsbn}<br/>
+  </div>
+  <div id="link-report">
+    <span class="short"><div class="intro"><p>截断版本...</p><p><a class="j a_show_full">(展开全部)</a></p></div></span>
+    <span class="all hidden"><div class="intro"><p>第一段完整出版简介。</p><p>第二段完整内容。</p></div></span>
+  </div>
+</body>
+</html>`;
+
+    const htmlEntries = parseDoubanHtml(
+      doubanCollapsedHtml,
+      "https://book.douban.com/subject/12345678/",
+    );
+    expect(htmlEntries).toHaveLength(1);
+    expect(htmlEntries[0]).toMatchObject({
+      provider: "douban",
+      recordId: "douban:12345678",
+      recordUrl: "https://book.douban.com/subject/12345678/",
+      title: "远岸灯火",
+      subtitle: "海岸纪事",
+      originalTitle: "遠い岸の灯火",
+      contributors: [
+        { name: "林海音", role: "aut" },
+        { name: "陈墨", role: "trl" },
+        { name: "周宁", role: "trl" },
+      ],
+      publisher: "示例出版社",
+      imprint: "示例文库",
+      date: "2022-08",
+      printIsbns: [cnIsbn],
+      series: "海风文库",
+      language: "zh",
+      description: "第一段完整出版简介。\n\n第二段完整内容。",
+      coverUrl: "https://img9.doubanio.com/view/subject/l/public/s12345.jpg",
+    });
+
+    const hits = parseDoubanRexxarSearch({
+      subjects: {
+        items: [
+          {
+            target: {
+              id: "12345678",
+              title: "远岸灯火",
+              card_subtitle: "[日] 林海音 / 2022 / 示例出版社",
+            },
+          },
+        ],
+      },
+    });
+    expect(hits).toEqual([
+      {
+        id: "12345678",
+        title: "远岸灯火",
+        cardSubtitle: "[日] 林海音 / 2022 / 示例出版社",
+        url: "https://book.douban.com/subject/12345678/",
+      },
+    ]);
+
+    const rexxarBook = parseDoubanRexxarBook({
+      id: "12345678",
+      title: "远岸灯火",
+      book_subtitle: "海岸纪事",
+      author: ["[日] 林海音"],
+      translator: ["陈墨"],
+      press: ["示例出版社"],
+      pubdate: ["2022-8"],
+      book_series: { title: "海风文库" },
+      cover_url: "https://img9.doubanio.com/view/subject/l/public/s12345.jpg",
+      intro: "第一段简介。\n第二段简介。",
+    });
+    expect(rexxarBook).toMatchObject({
+      provider: "douban",
+      recordId: "douban:12345678",
+      title: "远岸灯火",
+      subtitle: "海岸纪事",
+      contributors: [
+        { name: "林海音", role: "aut" },
+        { name: "陈墨", role: "trl" },
+      ],
+      publisher: "示例出版社",
+      date: "2022-08",
+      series: "海风文库",
+      description: "第一段简介。\n第二段简介。",
+    });
+  });
+
+  it("parses WeRead search JSON and bookDetail __INITIAL_STATE__ HTML with ISBN and publishTime", () => {
+    const searchHits = parseWeReadSearch({
+      books: [
+        {
+          bookInfo: {
+            bookId: "3300099999",
+            deepLink:
+              "https://weread.qq.com/book-detail?type=1&v=abc12345def67890",
+            readerLink: "https://weread.qq.com/web/reader/abc12345def67890",
+            title: "远岸灯火",
+            author: "[日]林海音",
+            translator: "陈墨",
+            publisher: "示例出版社",
+            cover: "https://cdn.weread.qq.com/weread/cover/s_3300099999.jpg",
+            intro: "微信读书官方出版简介。",
+          },
+        },
+      ],
+    });
+    expect(searchHits).toHaveLength(1);
+    expect(searchHits[0].detailHash).toBe("abc12345def67890");
+    expect(searchHits[0].entry).toMatchObject({
+      provider: "weread",
+      recordId: "weread:3300099999",
+      recordUrl: "https://weread.qq.com/web/bookDetail/abc12345def67890",
+      title: "远岸灯火",
+      contributors: [
+        { name: "林海音", role: "aut" },
+        { name: "陈墨", role: "trl" },
+      ],
+      publisher: "示例出版社",
+      description: "微信读书官方出版简介。",
+    });
+
+    const stateJson = JSON.stringify({
+      platform: "desktop",
+      reader: {
+        bookInfo: {
+          bookId: "3300099999",
+          title: "远岸灯火",
+          author: "[日]林海音",
+          translator: "陈墨",
+          publisher: "示例出版社",
+          publishTime: "2022-08-01 00:00:00",
+          isbn: cnIsbn,
+          language: "zh",
+          cover: "https://cdn.weread.qq.com/weread/cover/t6_3300099999.jpg",
+          intro: "包含括号 {测试} 的完整出版简介。",
+        },
+      },
+    });
+    const detailHtml = `<!DOCTYPE html><html><body><script>window.__INITIAL_STATE__=${stateJson};</script></body></html>`;
+    const detailEntry = parseWeReadDetailHtml(
+      detailHtml,
+      "https://weread.qq.com/web/bookDetail/abc12345def67890",
+    );
+    expect(detailEntry).toMatchObject({
+      provider: "weread",
+      recordId: "weread:3300099999",
+      title: "远岸灯火",
+      publisher: "示例出版社",
+      date: "2022-08-01",
+      printIsbns: [cnIsbn],
+      language: "zh",
+      description: "包含括号 {测试} 的完整出版简介。",
+    });
+
+    const epochHtml = `<html><script>window.__INITIAL_STATE__=${JSON.stringify({
+      reader: {
+        bookInfo: {
+          bookId: "3300099998",
+          title: "无日期样本",
+          publishTime: "1970-01-01 00:00:00",
+          intro: "样本简介。",
+        },
+      },
+    })};</script></html>`;
+    const epochEntry = parseWeReadDetailHtml(
+      epochHtml,
+      "https://weread.qq.com/web/bookDetail/epoch12345678",
+    );
+    expect(epochEntry?.date).toBeUndefined();
   });
 });
 
@@ -789,5 +1021,165 @@ describe("catalog collection, locks, security and CLI", () => {
     );
     expect(empty.records).toEqual([]);
     expect(empty.diagnostics.map((d) => d.code)).toContain("CATALOG_NO_MATCH");
+  });
+
+  it("collects Chinese metadata from Douban ISBN redirect and falls back to WeRead when Douban triggers anti-bot redirect", async () => {
+    expect(() =>
+      catalogAddress("douban", "https://evil.example.com/subject/1/"),
+    ).toThrow();
+    expect(() =>
+      catalogAddress("weread", "https://evil.example.com/web/search/global"),
+    ).toThrow();
+
+    const doubanSubjectHtml = `<!DOCTYPE html><html><head><script type="application/ld+json">
+      {"@type":"Book","name":"远岸灯火","author":[{"@type":"Person","name":"林海音"}],"isbn":"${cnIsbn}","url":"https://book.douban.com/subject/99887766/"}
+    </script></head><body>
+      <div id="info"><span class="pl">出版社:</span> 示例出版社<br/><span class="pl">出版年:</span> 2022-8<br/><span class="pl">ISBN:</span> ${cnIsbn}</div>
+      <div id="link-report"><div class="intro"><p>豆瓣官方出版简介。</p></div></div>
+    </body></html>`;
+
+    const doubanLock = await collectCatalog(
+      {
+        isbn: cnIsbn,
+        providers: ["douban"],
+        matchEvidence: evidence,
+      },
+      {
+        online: true,
+        fetcher: async ({ url }) => {
+          if (url === `https://book.douban.com/isbn/${cnIsbn}/`) {
+            return {
+              status: 302,
+              headers: {
+                location: "https://book.douban.com/subject/99887766/",
+              },
+              bytes: Buffer.alloc(0),
+            };
+          }
+          return response(doubanSubjectHtml, "text/html; charset=utf-8");
+        },
+      },
+    );
+    expect(doubanLock.metadata).toMatchObject({
+      title: "远岸灯火",
+      publisher: "示例出版社",
+      date: "2022-08",
+      printIsbn: cnIsbn,
+      description: "豆瓣官方出版简介。",
+      provenance: {
+        title: "douban",
+        description: "douban",
+      },
+    });
+    expect(readCatalogLock(JSON.stringify(doubanLock))).toEqual(doubanLock);
+
+    const rexxarTitleLock = await collectCatalog(
+      {
+        title: "远岸灯火",
+        author: "林海音",
+        providers: ["douban"],
+        matchEvidence: evidence,
+      },
+      {
+        online: true,
+        fetcher: async ({ url }) => {
+          if (url.startsWith("https://m.douban.com/rexxar/api/v2/search")) {
+            return response({
+              subjects: {
+                items: [{ target: { id: "99887766", title: "远岸灯火" } }],
+              },
+            });
+          }
+          if (url === "https://book.douban.com/subject/99887766/") {
+            return response("not found", "text/plain", 404);
+          }
+          return response({
+            id: "99887766",
+            title: "远岸灯火",
+            author: ["林海音"],
+            press: ["示例出版社"],
+            pubdate: ["2022-8"],
+            intro: "豆瓣 Rexxar 完整简介。",
+          });
+        },
+      },
+    );
+    expect(rexxarTitleLock.metadata).toMatchObject({
+      title: "远岸灯火",
+      publisher: "示例出版社",
+      date: "2022-08",
+      description: "豆瓣 Rexxar 完整简介。",
+      provenance: { description: "douban" },
+    });
+
+    const wereadFallback = await collectCatalog(
+      {
+        isbn: cnIsbn,
+        title: "远岸灯火",
+        providers: ["douban", "weread"],
+        matchEvidence: evidence,
+      },
+      {
+        online: true,
+        fetcher: async ({ url }) => {
+          if (url.startsWith("https://book.douban.com/")) {
+            return {
+              status: 302,
+              headers: { location: "https://sec.douban.com/a?r=challenge" },
+              bytes: Buffer.alloc(0),
+            };
+          }
+          if (url.startsWith("https://weread.qq.com/web/search/global")) {
+            return response({
+              books: [
+                {
+                  bookInfo: {
+                    bookId: "3300099999",
+                    deepLink:
+                      "https://weread.qq.com/book-detail?type=1&v=abc12345def67890",
+                    title: "远岸灯火",
+                    author: "林海音",
+                    publisher: "示例出版社",
+                    intro: "微信读书搜索简介。",
+                  },
+                },
+              ],
+            });
+          }
+          const detailState = JSON.stringify({
+            reader: {
+              bookInfo: {
+                bookId: "3300099999",
+                title: "远岸灯火",
+                author: "林海音",
+                publisher: "示例出版社",
+                publishTime: "2022-08-01 00:00:00",
+                isbn: cnIsbn,
+                intro: "微信读书完整出版简介。",
+              },
+            },
+          });
+          return response(
+            `<html><script>window.__INITIAL_STATE__=${detailState};</script></html>`,
+            "text/html; charset=utf-8",
+          );
+        },
+      },
+    );
+    expect(
+      wereadFallback.diagnostics.some(
+        (d) =>
+          d.code === "CATALOG_PROVIDER_FAILED" &&
+          d.provider === "douban" &&
+          d.message.includes("anti-bot"),
+      ),
+    ).toBe(true);
+    expect(wereadFallback.metadata).toMatchObject({
+      title: "远岸灯火",
+      printIsbn: cnIsbn,
+      date: "2022-08-01",
+      description: "微信读书完整出版简介。",
+      provenance: { description: "weread" },
+    });
   });
 });

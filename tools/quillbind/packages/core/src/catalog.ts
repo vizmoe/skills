@@ -13,13 +13,20 @@ export {
 } from "./catalog-model.js";
 export {
   cleanCatalogPerson,
+  extractWeReadDetailHash,
   parseCiniiJson,
+  parseDoubanHtml,
+  parseDoubanRexxarBook,
+  parseDoubanRexxarSearch,
   parseGoogleBooks,
   parseLocSruMods,
   parseNdlOpenSearch,
   parseOpenBd,
   parseOpenLibraryBooks,
   parseOpenLibrarySearch,
+  parseWeReadBookInfo,
+  parseWeReadDetailHtml,
+  parseWeReadSearch,
 } from "./catalog-parse.js";
 export type { CatalogOptions } from "./catalog/providers.js";
 export {

@@ -1,4 +1,8 @@
-import { normalizeIsbn, normalizeLanguage } from "../bibliography-normalize.js";
+import {
+  comparable,
+  normalizeIsbn,
+  normalizeLanguage,
+} from "../bibliography-normalize.js";
 import {
   catalogAddress,
   catalogQuerySchema,
@@ -12,6 +16,11 @@ import { checkAbort, fail } from "../errors.js";
 import { sha256 } from "../hash.js";
 import { fetchNovel, type NovelFetcher } from "../novel-http.js";
 import { parseCiniiJson } from "./cinii.js";
+import {
+  parseDoubanHtml,
+  parseDoubanRexxarBook,
+  parseDoubanRexxarSearch,
+} from "./douban.js";
 import { parseGoogleBooks } from "./google-books.js";
 import { parseLocSruMods } from "./loc.js";
 import { parseNdlOpenSearch } from "./ndl.js";
@@ -20,6 +29,7 @@ import {
   parseOpenLibraryBooks,
   parseOpenLibrarySearch,
 } from "./openlibrary.js";
+import { parseWeReadDetailHtml, parseWeReadSearch } from "./weread.js";
 
 export interface CatalogOptions {
   online?: boolean;
@@ -51,6 +61,7 @@ async function requestCatalog(
   accept: string,
   options: CatalogOptions,
   requests: CatalogRequestRecord[],
+  extraHeaders?: Record<string, string>,
 ) {
   let current = catalogAddress(provider, rawUrl);
   for (let redirects = 0; redirects <= 3; redirects++) {
@@ -65,6 +76,7 @@ async function requestCatalog(
         "user-agent": "Quillbind/0.1 (public book metadata)",
         accept,
         "accept-encoding": "gzip, deflate, br",
+        ...extraHeaders,
       },
     });
     checkAbort(options.signal);
@@ -73,10 +85,17 @@ async function requestCatalog(
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       if (!response.headers.location)
         fail("CATALOG_REDIRECT", `Missing redirect location from ${provider}`);
-      current = catalogAddress(
-        provider,
-        new URL(response.headers.location, current).href,
-      );
+      const nextUrl = new URL(response.headers.location, current);
+      if (
+        provider === "douban" &&
+        nextUrl.protocol === "https:" &&
+        nextUrl.hostname === "sec.douban.com"
+      )
+        fail(
+          "CATALOG_BLOCKED",
+          "Douban redirected to an anti-bot verification page",
+        );
+      current = catalogAddress(provider, nextUrl.href);
       continue;
     }
     requests.push({
@@ -86,7 +105,7 @@ async function requestCatalog(
       status: response.status,
       sha256: sha256(response.bytes),
     });
-    return response;
+    return { response, finalUrl: current.href };
   }
   fail("CATALOG_REDIRECT", `Too many redirects from ${provider}`);
 }
@@ -112,7 +131,7 @@ async function queryOpenBd(
   if (!query.isbn) return [];
   const url = new URL("https://api.openbd.jp/v1/get");
   url.searchParams.set("isbn", query.isbn);
-  const res = await requestCatalog(
+  const { response: res } = await requestCatalog(
     "openbd",
     url.href,
     "application/json",
@@ -139,7 +158,7 @@ async function queryNdl(
     url.searchParams.set("mediatype", "books");
   }
   url.searchParams.set("cnt", "10");
-  const res = await requestCatalog(
+  const { response: res } = await requestCatalog(
     "ndl",
     url.href,
     "application/xml,text/xml",
@@ -166,7 +185,7 @@ async function queryCinii(
   }
   url.searchParams.set("format", "json");
   url.searchParams.set("count", "10");
-  const res = await requestCatalog(
+  const { response: res } = await requestCatalog(
     "cinii",
     url.href,
     "application/json",
@@ -197,7 +216,7 @@ async function queryLoc(
       clauses.push(`bath.personalName=${cqlQuote(query.author)}`);
   }
   url.searchParams.set("query", clauses.join(" and "));
-  const res = await requestCatalog(
+  const { response: res } = await requestCatalog(
     "loc",
     url.href,
     "application/xml,text/xml",
@@ -228,7 +247,7 @@ async function queryOpenLibraryIsbn(
   booksUrl.searchParams.set("bibkeys", `ISBN:${isbn}`);
   booksUrl.searchParams.set("jscmd", "data");
   booksUrl.searchParams.set("format", "json");
-  const booksRes = await requestCatalog(
+  const { response: booksRes } = await requestCatalog(
     "openlibrary",
     booksUrl.href,
     "application/json",
@@ -241,7 +260,7 @@ async function queryOpenLibraryIsbn(
 
   let editionJson: unknown;
   let workJson: unknown;
-  const editionRes = await requestCatalog(
+  const { response: editionRes } = await requestCatalog(
     "openlibrary",
     `https://openlibrary.org/isbn/${isbn}.json`,
     "application/json",
@@ -252,7 +271,7 @@ async function queryOpenLibraryIsbn(
     editionJson = parseJsonBody("openlibrary", editionRes.bytes);
     const workKey = extractOpenLibraryWorkKey(editionJson);
     if (workKey) {
-      const workRes = await requestCatalog(
+      const { response: workRes } = await requestCatalog(
         "openlibrary",
         `https://openlibrary.org${workKey}.json`,
         "application/json",
@@ -278,7 +297,7 @@ async function queryOpenLibrary(
   if (query.title) searchUrl.searchParams.set("title", query.title);
   if (query.author) searchUrl.searchParams.set("author", query.author);
   searchUrl.searchParams.set("limit", "10");
-  const searchRes = await requestCatalog(
+  const { response: searchRes } = await requestCatalog(
     "openlibrary",
     searchUrl.href,
     "application/json",
@@ -309,7 +328,7 @@ async function queryGoogleBooks(
   const apiKey =
     options.googleBooksApiKey ?? process.env.GOOGLE_BOOKS_API_KEY?.trim();
   if (apiKey) url.searchParams.set("key", apiKey);
-  const res = await requestCatalog(
+  const { response: res } = await requestCatalog(
     "google-books",
     url.href,
     "application/json",
@@ -321,6 +340,149 @@ async function queryGoogleBooks(
   return parseGoogleBooks(parseJsonBody("google-books", res.bytes));
 }
 
+function titleMatchesPrefix(
+  candidateTitle: string,
+  wantedTitle: string,
+): boolean {
+  const wanted = comparable(wantedTitle);
+  const candidate = comparable(candidateTitle);
+  return Boolean(
+    wanted &&
+    candidate &&
+    (candidate === wanted || candidate.startsWith(wanted)),
+  );
+}
+
+async function fetchDoubanSubject(
+  id: string,
+  options: CatalogOptions,
+  requests: CatalogRequestRecord[],
+): Promise<CatalogEntry[]> {
+  const subjectUrl = `https://book.douban.com/subject/${id}/`;
+  const { response, finalUrl } = await requestCatalog(
+    "douban",
+    subjectUrl,
+    "text/html,application/xhtml+xml",
+    options,
+    requests,
+  );
+  if (response.status === 200) {
+    const parsed = parseDoubanHtml(response.bytes.toString("utf8"), finalUrl);
+    if (parsed.length) return parsed;
+  }
+  const { response: apiRes } = await requestCatalog(
+    "douban",
+    `https://m.douban.com/rexxar/api/v2/book/${id}`,
+    "application/json",
+    options,
+    requests,
+    { referer: `https://m.douban.com/book/subject/${id}/` },
+  );
+  if (apiRes.status !== 200) return [];
+  const entry = parseDoubanRexxarBook(parseJsonBody("douban", apiRes.bytes));
+  return entry ? [entry] : [];
+}
+
+async function queryDouban(
+  query: CatalogQuery,
+  options: CatalogOptions,
+  requests: CatalogRequestRecord[],
+): Promise<CatalogEntry[]> {
+  if (query.isbn) {
+    const { response, finalUrl } = await requestCatalog(
+      "douban",
+      `https://book.douban.com/isbn/${query.isbn}/`,
+      "text/html,application/xhtml+xml",
+      options,
+      requests,
+    );
+    if (response.status === 404) return [];
+    if (response.status !== 200)
+      fail("CATALOG_HTTP", `Douban returned HTTP ${response.status}`);
+    return parseDoubanHtml(response.bytes.toString("utf8"), finalUrl);
+  }
+  const searchUrl = new URL("https://m.douban.com/rexxar/api/v2/search");
+  searchUrl.searchParams.set(
+    "q",
+    [query.title, query.author].filter(Boolean).join(" "),
+  );
+  searchUrl.searchParams.set("type", "book");
+  const { response } = await requestCatalog(
+    "douban",
+    searchUrl.href,
+    "application/json",
+    options,
+    requests,
+    { referer: "https://m.douban.com/search/" },
+  );
+  if (response.status !== 200)
+    fail("CATALOG_HTTP", `Douban search returned HTTP ${response.status}`);
+  const hits = parseDoubanRexxarSearch(parseJsonBody("douban", response.bytes));
+  const preferred = query.title
+    ? hits.filter((hit) => titleMatchesPrefix(hit.title, query.title!))
+    : hits;
+  const targets = (preferred.length ? preferred : hits).slice(0, 3);
+  const entries: CatalogEntry[] = [];
+  for (const hit of targets) {
+    entries.push(...(await fetchDoubanSubject(hit.id, options, requests)));
+  }
+  return entries;
+}
+
+async function queryWeRead(
+  query: CatalogQuery,
+  options: CatalogOptions,
+  requests: CatalogRequestRecord[],
+): Promise<CatalogEntry[]> {
+  if (!query.title) return [];
+  const searchUrl = new URL("https://weread.qq.com/web/search/global");
+  searchUrl.searchParams.set("keyword", query.title);
+  searchUrl.searchParams.set("maxIdx", "0");
+  searchUrl.searchParams.set("fragmentSize", "120");
+  searchUrl.searchParams.set("count", "10");
+  const { response } = await requestCatalog(
+    "weread",
+    searchUrl.href,
+    "application/json",
+    options,
+    requests,
+    { referer: "https://weread.qq.com/" },
+  );
+  if (response.status !== 200)
+    fail("CATALOG_HTTP", `WeRead returned HTTP ${response.status}`);
+  const hits = parseWeReadSearch(parseJsonBody("weread", response.bytes));
+  const preferred = hits.filter((hit) =>
+    titleMatchesPrefix(hit.entry.title, query.title!),
+  );
+  const targets = (preferred.length ? preferred : hits).slice(0, 3);
+  const entries: CatalogEntry[] = [];
+  for (const hit of targets) {
+    if (hit.detailHash) {
+      const detailUrl = `https://weread.qq.com/web/bookDetail/${hit.detailHash}`;
+      const { response: detailRes, finalUrl } = await requestCatalog(
+        "weread",
+        detailUrl,
+        "text/html,application/xhtml+xml",
+        options,
+        requests,
+        { referer: "https://weread.qq.com/" },
+      );
+      if (detailRes.status === 200) {
+        const enriched = parseWeReadDetailHtml(
+          detailRes.bytes.toString("utf8"),
+          finalUrl,
+        );
+        if (enriched) {
+          entries.push(enriched);
+          continue;
+        }
+      }
+    }
+    entries.push(hit.entry);
+  }
+  return entries;
+}
+
 export async function queryProvider(
   provider: CatalogProvider,
   query: CatalogQuery,
@@ -328,6 +490,10 @@ export async function queryProvider(
   requests: CatalogRequestRecord[],
 ): Promise<CatalogEntry[]> {
   switch (provider) {
+    case "douban":
+      return queryDouban(query, options, requests);
+    case "weread":
+      return queryWeRead(query, options, requests);
     case "openbd":
       return queryOpenBd(query, options, requests);
     case "ndl":

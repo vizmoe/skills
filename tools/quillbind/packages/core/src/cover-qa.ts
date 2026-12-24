@@ -5,8 +5,9 @@ import { chromium, type Browser, type Page } from "@playwright/test";
 import { inspectBytes, type EpubInspection } from "./epub.js";
 import type { SharedBrowserHandle } from "./qa.js";
 import { openMetadata } from "./metadata-file.js";
-import { coverDocument } from "./cover-epub.js";
+import { coverDocument, inspectCoverDeclarations } from "./cover-epub.js";
 import { coverImage, type CoverImage } from "./cover-image.js";
+import { inspectCoverQuality } from "./cover-quality.js";
 import { jxlTools } from "./manga-jxl.js";
 import { browserPath, serveEpub } from "./qa-environment.js";
 import { boundedRead, mangaLimits } from "./manga-sources.js";
@@ -64,7 +65,7 @@ async function prepareCbzCoverPreview(
   report: CoverQaReport,
   temporary: string,
   signal?: AbortSignal,
-): Promise<{ info: EpubInspection; resource: string }> {
+): Promise<{ info: EpubInspection; resource: string; raster: Buffer }> {
   const file = openMetadata(bytes, "cbz");
   const raster = await decodeCbzCoverRaster(
     file.entries.get(report.imagePath)!.bytes,
@@ -117,7 +118,7 @@ async function prepareCbzCoverPreview(
     title: "Cover preview",
     unsupported: [],
   };
-  return { info, resource };
+  return { info, resource, raster };
 }
 
 function measureCoverImage() {
@@ -196,6 +197,7 @@ export async function coverQa(
     browser?: Browser;
     sharedBrowser?: SharedBrowserHandle;
     info?: EpubInspection;
+    allowSmallCover?: boolean;
   } = {},
 ) {
   const preloaded =
@@ -205,13 +207,20 @@ export async function coverQa(
     path.join(os.tmpdir(), "quillbind-cover-qa-"),
   );
   try {
-    const { info, resource } =
+    const { info, resource, raster } =
       report.format === "epub"
-        ? {
-            info: preloaded ?? inspectBytes(bytes!, true),
-            resource: report.documentPath!,
-          }
+        ? (() => {
+            const inspected = preloaded ?? inspectBytes(bytes!, true);
+            return {
+              info: inspected,
+              resource: report.documentPath!,
+              raster: inspected.entries.get(report.imagePath)!.bytes,
+            };
+          })()
         : await prepareCbzCoverPreview(bytes!, report, temporary, signal);
+    const quality = await inspectCoverQuality(raster);
+    const declarations =
+      report.format === "epub" ? inspectCoverDeclarations(info) : null;
     await fs.mkdir(output, { recursive: true });
     const ownedBrowser = !options.browser && !options.sharedBrowser;
     const browser = await resolveCoverQaBrowser(options, signal);
@@ -261,8 +270,16 @@ export async function coverQa(
         server?.close(),
       ]);
     }
+    const renderPassed = cases.every((item) => item.status === "pass");
+    const tooSmallFinding = options.allowSmallCover
+      ? undefined
+      : quality.findings.find((f) => f.code === "COVER_TOO_SMALL");
+    const declarationFailed = Boolean(declarations?.findings.length);
     const result = {
-      status: cases.every((item) => item.status === "pass") ? "pass" : "fail",
+      status:
+        renderPassed && !tooSmallFinding && !declarationFailed
+          ? "pass"
+          : "fail",
       scope:
         report.format === "epub"
           ? "actual-epub-cover-browser-render"
@@ -270,15 +287,25 @@ export async function coverQa(
       artifactSha256: preloaded ? preloaded.sha256 : sha256(bytes!),
       imagePath: report.imagePath,
       cases,
+      quality,
+      ...(declarations ? { declarations } : {}),
       nativeReaderVerification: "not-run",
     };
     await json(path.join(output, "report.json"), result);
-    if (result.status !== "pass")
+    if (!renderPassed)
       fail(
         "COVER_RENDER",
         "Rendered cover is missing, cropped, stretched or overflows the viewport",
         result,
       );
+    if (declarationFailed)
+      fail(
+        "COVER_DECLARATION",
+        'EPUB cover lacks matching properties="cover-image" and <meta name="cover"/> declarations',
+        result,
+      );
+    if (tooSmallFinding)
+      fail("COVER_TOO_SMALL", tooSmallFinding.message, result);
     return result;
   } finally {
     await fs.rm(temporary, { recursive: true, force: true });

@@ -27,6 +27,7 @@ export {
   parseWeReadBookInfo,
   parseWeReadDetailHtml,
   parseWeReadSearch,
+  upgradeWeReadCoverUrl,
 } from "./catalog-parse.js";
 export type { CatalogOptions } from "./catalog/providers.js";
 export {

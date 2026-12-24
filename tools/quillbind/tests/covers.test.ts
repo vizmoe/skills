@@ -204,8 +204,8 @@ it.each([false, true])(
   },
 );
 it.each([
-  [120, 180],
-  [240, 100],
+  [450, 675],
+  [720, 300],
 ])(
   "publishes only after real EPUB format and rendered whole-cover checks (%sx%s)",
   async (width, height) => {
@@ -335,7 +335,7 @@ it.each(["png", "jxl"])(
     const root = await copyBook();
     temporary.push(root);
     const old = await image(80, 120),
-      cover = await image(160, 100);
+      cover = await image(480, 300);
     let page = old;
     if (extension === "jxl") {
       const folder = path.join(root, "codec");

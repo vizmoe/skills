@@ -4,8 +4,9 @@ import { isIP } from "node:net";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { readBookWalkerLock } from "./bookwalker.js";
-import { readCatalogLock } from "./catalog.js";
+import { readCatalogLock, upgradeWeReadCoverUrl } from "./catalog.js";
 import { coverImage, type CoverImage } from "./cover-image.js";
+import { inspectCoverQuality } from "./cover-quality.js";
 import { readEditionLock } from "./edition.js";
 import { checkAbort, fail } from "./errors.js";
 import { readSourceFile } from "./files.js";
@@ -153,9 +154,12 @@ async function resolveSelectionSource(
   );
 }
 
-async function fetchCoverBytes(url: string, options: CoverFetchOptions) {
-  if (process.env.CI && !options.fetcher)
-    fail("CI_NETWORK_DISABLED", "Live cover image requests are disabled in CI");
+async function fetchSingleCoverUrl(
+  url: string,
+  options: CoverFetchOptions,
+): Promise<
+  { ok: true; bytes: Buffer; finalUrl: string } | { ok: false; status: number }
+> {
   let current = coverAddress(url);
   for (let redirects = 0; redirects <= 5; redirects++) {
     checkAbort(options.signal);
@@ -179,14 +183,27 @@ async function fetchCoverBytes(url: string, options: CoverFetchOptions) {
       current = coverAddress(new URL(response.headers.location, current).href);
       continue;
     }
-    if (response.status !== 200)
-      fail(
-        "COVER_HTTP",
-        `Cover image request returned HTTP ${response.status}`,
-      );
-    return { bytes: response.bytes, finalUrl: current.href };
+    if (response.status !== 200) return { ok: false, status: response.status };
+    return { ok: true, bytes: response.bytes, finalUrl: current.href };
   }
   fail("COVER_REDIRECT", "Too many cover image redirects");
+}
+
+async function fetchCoverBytes(url: string, options: CoverFetchOptions) {
+  if (process.env.CI && !options.fetcher)
+    fail("CI_NETWORK_DISABLED", "Live cover image requests are disabled in CI");
+  const original = coverAddress(url).href;
+  const upgraded = upgradeWeReadCoverUrl(original);
+  if (upgraded && upgraded !== original) {
+    const hiRes = await fetchSingleCoverUrl(upgraded, options);
+    if (hiRes.ok) return { bytes: hiRes.bytes, finalUrl: hiRes.finalUrl };
+    if (![403, 404, 410].includes(hiRes.status))
+      fail("COVER_HTTP", `Cover image request returned HTTP ${hiRes.status}`);
+  }
+  const primary = await fetchSingleCoverUrl(original, options);
+  if (!primary.ok)
+    fail("COVER_HTTP", `Cover image request returned HTTP ${primary.status}`);
+  return { bytes: primary.bytes, finalUrl: primary.finalUrl };
 }
 
 function checkExtension(outputPath: string, image: CoverImage) {
@@ -311,12 +328,14 @@ export async function resolveCoverFetch(
         "COVER_MISMATCH",
         "Saved cover image bytes or dimensions differ from the cover lock",
       );
+    const quality = await inspectCoverQuality(existingBytes);
     return {
       status: "pass" as const,
       operation: "cover-fetch",
       output,
       lock: lockPath,
       image: lock.record.image,
+      quality,
       sourceUrl: lock.record.finalUrl,
       digest: lock.digest,
       mode: "offline" as const,
@@ -340,6 +359,7 @@ export async function resolveCoverFetch(
   const fetched = await fetchCoverBytes(selection.url, options);
   const image = await coverImage(fetched.bytes);
   checkExtension(output, image);
+  const quality = await inspectCoverQuality(fetched.bytes);
   const content = {
     schemaVersion: 1 as const,
     selection,
@@ -360,6 +380,7 @@ export async function resolveCoverFetch(
     output,
     lock: lockPath,
     image,
+    quality,
     sourceUrl: fetched.finalUrl,
     digest: lock.digest,
     mode: "online" as const,

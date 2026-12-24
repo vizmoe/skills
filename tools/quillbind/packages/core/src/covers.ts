@@ -12,7 +12,16 @@ import {
 } from "./metadata-file.js";
 import { patchZip } from "./zip-patch.js";
 import { coverImage, type CoverImage } from "./cover-image.js";
-import { coverClaims, epubCover } from "./cover-epub.js";
+import {
+  coverClaims,
+  epubCover,
+  inspectCoverDeclarations,
+  type CoverDeclarationReport,
+} from "./cover-epub.js";
+import {
+  inspectCoverQuality,
+  type CoverQualityReport,
+} from "./cover-quality.js";
 import { coverQa } from "./cover-qa.js";
 import { encodePage, jxlTools } from "./manga-jxl.js";
 import { boundedRead, mangaLimits } from "./manga-sources.js";
@@ -57,6 +66,28 @@ const planSchema = z
   })
   .strict();
 export type CoverPlan = z.infer<typeof planSchema>;
+interface CoverAuditFinding {
+  scope: "package" | "existing" | "candidate";
+  code: string;
+  severity: "error" | "warning";
+  message: string;
+}
+
+async function inspectExistingCoverQuality(
+  file: MetadataFile,
+  format: MetadataFormat,
+  declarations: CoverDeclarationReport | null,
+): Promise<CoverQualityReport | null> {
+  if (format !== "epub" || !declarations?.primaryImagePath) return null;
+  const entry = file.entries.get(declarations.primaryImagePath);
+  if (!entry) return null;
+  try {
+    return await inspectCoverQuality(entry.bytes);
+  } catch {
+    return null;
+  }
+}
+
 export async function auditCover(
   bytes: Buffer,
   format: MetadataFormat,
@@ -64,7 +95,30 @@ export async function auditCover(
 ): Promise<CoverPlan> {
   const file = openMetadata(bytes, format),
     claims =
-      format === "epub" ? coverClaims(bytes) : { images: [], documents: [] };
+      format === "epub" ? coverClaims(bytes) : { images: [], documents: [] },
+    declarations = format === "epub" ? inspectCoverDeclarations(bytes) : null,
+    existingQuality = await inspectExistingCoverQuality(
+      file,
+      format,
+      declarations,
+    ),
+    candidateQuality = options.image
+      ? await inspectCoverQuality(options.image)
+      : null;
+  const findings: CoverAuditFinding[] = [
+    ...(declarations?.findings.map((f) => ({
+      scope: "package" as const,
+      ...f,
+    })) ?? []),
+    ...(existingQuality?.findings.map((f) => ({
+      scope: "existing" as const,
+      ...f,
+    })) ?? []),
+    ...(candidateQuality?.findings.map((f) => ({
+      scope: "candidate" as const,
+      ...f,
+    })) ?? []),
+  ];
   return {
     schemaVersion: 1,
     operation: "cover",
@@ -75,6 +129,12 @@ export async function auditCover(
       options.modified ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
     inventory: {
       claims,
+      ...(declarations ? { declarations } : {}),
+      quality: {
+        existing: existingQuality,
+        candidate: candidateQuality,
+      },
+      findings,
       members: [...file.entries].map(([name, entry]) => ({
         name,
         sha256: sha256(entry.bytes),
@@ -294,13 +354,15 @@ function verifyCoverReadback(
   }
   if (plan.format !== "epub") return;
   const claims = coverClaims(output);
+  const declarations = inspectCoverDeclarations(output);
   if (
     stable(claims.images) !== stable([edits.imagePath]) ||
-    stable(claims.documents) !== stable([edits.documentPath])
+    stable(claims.documents) !== stable([edits.documentPath]) ||
+    !declarations.dualDeclared
   )
     fail(
       "COVER_READBACK",
-      "Cover declarations do not select the adopted image and page",
+      "Cover declarations do not select the adopted image and page with dual cover declaration parity",
     );
 }
 

@@ -382,7 +382,7 @@ async function verifyStagedVolume(
         },
         path.join(volumeReports, "cover"),
         signal,
-        { sharedBrowser, info: volumeInfo },
+        { sharedBrowser, info: volumeInfo, allowSmallCover: true },
       )
     : null;
   return {

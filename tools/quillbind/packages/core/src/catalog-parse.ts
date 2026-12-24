@@ -9,6 +9,7 @@ export {
   parseWeReadBookInfo,
   parseWeReadDetailHtml,
   parseWeReadSearch,
+  upgradeWeReadCoverUrl,
 } from "./catalog/weread.js";
 export { parseOpenBd } from "./catalog/openbd.js";
 export { parseNdlOpenSearch } from "./catalog/ndl.js";

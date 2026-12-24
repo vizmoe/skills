@@ -123,6 +123,9 @@ function buildKindleOpf(options: {
     ...(metadata.date
       ? [`<dc:date>${escapeXml(metadata.date)}</dc:date>`]
       : []),
+    ...(coverImageEntry
+      ? [`<meta name="cover" content="img-${coverImageEntry.index}"/>`]
+      : []),
     `<meta property="dcterms:modified">2000-01-01T00:00:00Z</meta>`,
     `<meta property="schema:accessMode">textual</meta>`,
     `<meta property="schema:accessModeSufficient">textual</meta>`,

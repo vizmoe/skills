@@ -22,6 +22,32 @@ import {
 } from "./shared.js";
 
 const detailHashPattern = /^[a-zA-Z0-9_-]{8,64}$/;
+const WEREAD_COVER_HOSTS = new Set([
+  "cdn.weread.qq.com",
+  "wfqqreader-1252317822.image.myqcloud.com",
+]);
+
+function isWeReadCoverUrl(url: URL): boolean {
+  const host = url.hostname.toLowerCase();
+  return (
+    WEREAD_COVER_HOSTS.has(host) ||
+    host.endsWith(".weread.qq.com") ||
+    (host.endsWith(".image.myqcloud.com") && url.pathname.includes("/cover/"))
+  );
+}
+
+/** Upgrade WeRead CDN thumbnail URLs (`/s_`, `/t1_`..`/t8_`) to high-resolution `/t9_` covers. */
+export function upgradeWeReadCoverUrl(raw: unknown): string | undefined {
+  const normalized = httpsCoverUrl(raw, true);
+  if (!normalized) return undefined;
+  const parsed = new URL(normalized);
+  if (!isWeReadCoverUrl(parsed)) return normalized;
+  parsed.pathname = parsed.pathname.replace(
+    /\/(?:s|t[1-8])_([^/]+)$/,
+    "/t9_$1",
+  );
+  return parsed.href;
+}
 
 export function extractWeReadDetailHash(
   bookInfo: Record<string, unknown>,
@@ -110,7 +136,7 @@ export function parseWeReadBookInfo(
       description: rawIntro
         ? cleanDescription(rawIntro).value || undefined
         : undefined,
-      coverUrl: httpsCoverUrl(info.cover),
+      coverUrl: upgradeWeReadCoverUrl(info.cover),
     },
   );
 }

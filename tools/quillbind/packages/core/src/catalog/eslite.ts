@@ -27,7 +27,7 @@ const ESLITE_US_DATE_RE =
   /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+\d{2}:\d{2}:\d{2})?$/;
 const ESLITE_SLASH_ROLE_RE =
   /\s*[/／]\s*(著|編|编|譯|译|繪|绘|編著|编著|主編|主编|圖|图|文)$/u;
-const ESLITE_PROMO_RE = /【迷誠品編輯推薦】|meet\.eslite\.com/iu;
+const ESLITE_PROMO_RE = /【[^】]*迷誠品[^】]*】|meet\.eslite\.com/iu;
 const TW_HK_ISBN_RE = /^(?:978957|978986|978626|978962|978988)/;
 const CN_ISBN_RE = /^9787/;
 const JAPANESE_KANA_RE = /[\u3040-\u309f\u30a0-\u30ff]/u;
@@ -75,6 +75,24 @@ function collectEsliteIsbns(candidates: unknown[]): string[] {
     if (normalized && !isbns.includes(normalized)) isbns.push(normalized);
   }
   return isbns;
+}
+
+function splitEsliteIsbns(
+  isbnCandidates: unknown[],
+  eanCandidate: unknown,
+  isEbook: boolean,
+): { printIsbns: string[]; electronicIsbns: string[]; allIsbns: string[] } {
+  const primary = collectEsliteIsbns(isbnCandidates);
+  const eanIsbn = normalizeIsbn(str(eanCandidate));
+  const allIsbns =
+    eanIsbn && !primary.includes(eanIsbn) ? [...primary, eanIsbn] : primary;
+  if (!isEbook) {
+    return { printIsbns: allIsbns, electronicIsbns: [], allIsbns };
+  }
+  if (eanIsbn && primary.length > 0 && !primary.includes(eanIsbn)) {
+    return { printIsbns: primary, electronicIsbns: [eanIsbn], allIsbns };
+  }
+  return { printIsbns: [], electronicIsbns: allIsbns, allIsbns };
 }
 
 function parseEsliteSpecLanguage(
@@ -138,17 +156,28 @@ function cleanEsliteDescriptionHtml(rawHtml: string): string | undefined {
   if (!rawHtml.trim()) return undefined;
   const $ = load(rawHtml, undefined, false);
   $("iframe, script, style").remove();
+  let seenPromo = false;
+  let hasContentBeforePromo = false;
   $("p, div").each((_, el) => {
     const node = $(el);
-    if (
-      ESLITE_PROMO_RE.test(node.text()) ||
+    if (node.find("p, div").length > 0) return;
+    const text = node.text().trim();
+    const isPromo =
+      ESLITE_PROMO_RE.test(text) ||
       node
         .find("a[href]")
         .toArray()
-        .some((a) => ESLITE_PROMO_RE.test($(a).attr("href") ?? ""))
-    ) {
+        .some((a) => ESLITE_PROMO_RE.test($(a).attr("href") ?? ""));
+    if (isPromo) {
+      seenPromo = true;
       node.remove();
+      return;
     }
+    if (seenPromo && hasContentBeforePromo) {
+      node.remove();
+      return;
+    }
+    if (text) hasContentBeforePromo = true;
   });
   const html = $.root().html() ?? "";
   return cleanDescription(html).value || undefined;
@@ -185,7 +214,11 @@ function parseEsliteSearchItem(rawHit: unknown): EsliteSearchHit | undefined {
   addEslitePeople(contributors, fields.illustrator, "ill");
 
   const isEbook = isEsliteEbook(fields.is_ebook);
-  const isbns = collectEsliteIsbns([fields.isbn, fields.isbn10, fields.ean]);
+  const { printIsbns, electronicIsbns, allIsbns } = splitEsliteIsbns(
+    [fields.isbn, fields.isbn10],
+    fields.ean,
+    isEbook,
+  );
   const guid = str(hit.id);
   const recordUrl =
     httpsCoverUrl(fields.url) ||
@@ -203,8 +236,8 @@ function parseEsliteSearchItem(rawHit: unknown): EsliteSearchHit | undefined {
       recordUrl,
       title,
       contributors,
-      printIsbns: isEbook ? [] : isbns,
-      electronicIsbns: isEbook ? isbns : [],
+      printIsbns,
+      electronicIsbns,
     },
     {
       subtitle:
@@ -212,7 +245,7 @@ function parseEsliteSearchItem(rawHit: unknown): EsliteSearchHit | undefined {
       originalTitle: cleanText(str(fields.original_name)) || undefined,
       publisher,
       date: normalizeEsliteDate(str(fields.manufacturer_date)),
-      language: parseEsliteSpecLanguage([], isbns, title),
+      language: parseEsliteSpecLanguage([], allIsbns, title),
       description: rawDesc
         ? cleanDescription(rawDesc).value || undefined
         : undefined,
@@ -248,11 +281,11 @@ export function parseEsliteProduct(
   addEslitePeople(contributors, product.painter, "ill");
 
   const isEbook = isEsliteEbook(product.is_ebook);
-  const isbns = collectEsliteIsbns([
-    product.isbn13,
-    product.isbn10,
+  const { printIsbns, electronicIsbns, allIsbns } = splitEsliteIsbns(
+    [product.isbn13, product.isbn10],
     product.ean,
-  ]);
+    isEbook,
+  );
   const guid = str(product.product_guid);
   const recordUrl = guid
     ? `https://www.eslite.com/product/${guid}`
@@ -265,8 +298,8 @@ export function parseEsliteProduct(
       recordUrl,
       title,
       contributors,
-      printIsbns: isEbook ? [] : isbns,
-      electronicIsbns: isEbook ? isbns : [],
+      printIsbns,
+      electronicIsbns,
     },
     {
       subtitle:
@@ -276,7 +309,7 @@ export function parseEsliteProduct(
       date: normalizeEsliteDate(str(product.manufacturer_date)),
       language: parseEsliteSpecLanguage(
         product.product_specifications,
-        isbns,
+        allIsbns,
         title,
       ),
       description: extractEsliteProductDescription(product),

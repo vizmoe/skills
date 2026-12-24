@@ -912,6 +912,75 @@ describe("catalog provider parsers and routing", () => {
       description: "第一段官方出版簡介。\n\n第二段官方出版簡介。",
       coverUrl: "https://s.eslite.com/upload/product/o/front.jpg",
     });
+
+    const wrappedDivProduct = parseEsliteProduct({
+      name: "百年孤寂",
+      author: "賈西亞．馬奎斯",
+      supplier: "皇冠文化",
+      manufacturer_date: "2018-01-29T00:00:00.000+08:00",
+      isbn13: twIsbn,
+      eslite_sn: "2681546275008",
+      product_guid: "1001110932681546275008",
+      is_ebook: false,
+      descriptions: [
+        {
+          product_description_type_id: 2,
+          name: "內容簡介",
+          description:
+            '<div><p>諾貝爾文學獎大師馬奎斯代表作。<br /><br />第二段官方出版簡介。</p><p><br /></p><p><b>【迷誠品編輯推薦】</b><a href="https://meet.eslite.com/tw/tc/videos/1">點此閱讀</a></p><p><b>EP475｜導讀播客</b></p><p><iframe src="https://open.spotify.com/embed/episode/1"></iframe></p><p><strong>【走進閱讀世界｜迷誠品:專文推薦】</strong></p></div><div><a href="https://meet.eslite.com/tw/tc/article/2">專文連結</a></div>',
+        },
+      ],
+    });
+    expect(wrappedDivProduct?.description).toBe(
+      "諾貝爾文學獎大師馬奎斯代表作。\n\n第二段官方出版簡介。",
+    );
+
+    const twEbookIsbn = isbn("978986000002");
+    const ebookSplitHits = parseEsliteSearch({
+      hits: {
+        hit: [
+          {
+            id: "ebook-split",
+            fields: {
+              name: "遠岸燈火 (電子書)",
+              author: ["林海音"],
+              manufacturer: ["大家出版"],
+              isbn: twIsbn,
+              ean: twEbookIsbn,
+              eslite_sn: "2682768667008",
+              is_ebook: true,
+              url: "https://www.eslite.com/product/ebook-split",
+            },
+          },
+        ],
+      },
+    });
+    expect(ebookSplitHits[0]?.entry.printIsbns).toEqual([twIsbn]);
+    expect(ebookSplitHits[0]?.entry.electronicIsbns).toEqual([twEbookIsbn]);
+
+    const ebookSplitProduct = parseEsliteProduct({
+      name: "遠岸燈火 (電子書)",
+      author: "林海音",
+      supplier: "大家出版",
+      isbn13: twIsbn,
+      ean: twEbookIsbn,
+      eslite_sn: "2682768667008",
+      is_ebook: true,
+    });
+    expect(ebookSplitProduct?.printIsbns).toEqual([twIsbn]);
+    expect(ebookSplitProduct?.electronicIsbns).toEqual([twEbookIsbn]);
+
+    const ebookOnlyProduct = parseEsliteProduct({
+      name: "無獨立EAN電子書",
+      author: "林海音",
+      supplier: "大家出版",
+      isbn13: twEbookIsbn,
+      ean: "",
+      eslite_sn: "2682687908008",
+      is_ebook: true,
+    });
+    expect(ebookOnlyProduct?.printIsbns).toEqual([]);
+    expect(ebookOnlyProduct?.electronicIsbns).toEqual([twEbookIsbn]);
   });
 
   it("parses Apple Books iTunes Search/Lookup JSON, selects regional storefront, and upgrades cover URLs", () => {
@@ -1564,6 +1633,83 @@ describe("catalog collection, locks, security and CLI", () => {
       provenance: { title: "eslite", description: "eslite" },
     });
     expect(readCatalogLock(JSON.stringify(esliteLock))).toEqual(esliteLock);
+
+    const twEbookIsbn = isbn("978986000002");
+    const esliteCoResolved = await collectCatalog(
+      {
+        title: "遠岸燈火",
+        providers: ["eslite"],
+        matchEvidence: evidence,
+      },
+      {
+        online: true,
+        fetcher: async ({ url }) => {
+          if (url.startsWith("https://athena.eslite.com/api/v2/search")) {
+            return response({
+              hits: {
+                hit: [
+                  {
+                    id: "print-hit",
+                    fields: {
+                      name: "遠岸燈火",
+                      isbn: twIsbn,
+                      ean: twIsbn,
+                      eslite_sn: "2682063593002",
+                      is_ebook: false,
+                      author: ["林海音"],
+                      manufacturer: ["大家出版"],
+                      url: "https://www.eslite.com/product/print-hit",
+                    },
+                  },
+                  {
+                    id: "ebook-hit",
+                    fields: {
+                      name: "遠岸燈火 (電子書)",
+                      isbn: twIsbn,
+                      ean: twEbookIsbn,
+                      eslite_sn: "2682768667008",
+                      is_ebook: true,
+                      author: ["林海音"],
+                      manufacturer: ["大家出版"],
+                      url: "https://www.eslite.com/product/ebook-hit",
+                    },
+                  },
+                ],
+              },
+            });
+          }
+          if (
+            url === "https://athena.eslite.com/api/v1/products/2682063593002"
+          ) {
+            return response({
+              name: "遠岸燈火",
+              author: "林海音",
+              supplier: "大家出版",
+              isbn13: twIsbn,
+              ean: twIsbn,
+              eslite_sn: "2682063593002",
+              is_ebook: false,
+            });
+          }
+          return response({
+            name: "遠岸燈火 (電子書)",
+            author: "林海音",
+            supplier: "大家出版",
+            isbn13: twIsbn,
+            ean: twEbookIsbn,
+            eslite_sn: "2682768667008",
+            is_ebook: true,
+          });
+        },
+      },
+    );
+    expect(esliteCoResolved.metadata.printIsbn).toBe(twIsbn);
+    expect(esliteCoResolved.metadata.electronicIsbn).toBe(twEbookIsbn);
+    expect(
+      esliteCoResolved.diagnostics.some(
+        (d) => d.code === "CATALOG_ISBN_AMBIGUOUS",
+      ),
+    ).toBe(false);
 
     const appleEnLock = await collectCatalog(
       {

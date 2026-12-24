@@ -675,3 +675,154 @@ it("removes dc:description via assignment and rejects self-authored or rewritten
     "豆瓣官方出版简介原文。",
   ]);
 });
+
+it("detects secondary contributor roles in dc:creator and migrates them cleanly to dc:contributor with EPUBCheck validation", async () => {
+  // 1. EPUB 3: author (aut) + translator (trl) + illustrator (ill) + editor (edt) + duplicate translator
+  const { root, bytes } = await book((document, metadata) => {
+    const existing = metadata.getElementsByTagNameNS(NS.dc, "creator")[0];
+    existing.textContent = "小林泰三";
+    existing.setAttribute("id", "c-aut");
+    metadata.appendChild(
+      meta(
+        document,
+        { refines: "#c-aut", property: "role", scheme: "marc:relators" },
+        "aut",
+      ),
+    );
+    for (const [id, name, role] of [
+      ["c-trl", "黄怡轶", "trl"],
+      ["c-trl-dup", "黄怡轶", "TRL"],
+      ["c-ill", "佐藤画师", "ill"],
+      ["c-edt", "王编辑", "edt"],
+    ] as const) {
+      metadata.appendChild(dc(document, "creator", name, id));
+      metadata.appendChild(
+        meta(
+          document,
+          { refines: `#${id}`, property: "role", scheme: "marc:relators" },
+          role,
+        ),
+      );
+    }
+  });
+
+  const plan = auditBibliography(bytes, { modified });
+  const findingSummary = Object.fromEntries(
+    plan.findings.map((f) => [f.target, [f.rule, f.proposed]]),
+  );
+  expect(findingSummary).toEqual({
+    "creator/1": [
+      "credit-element",
+      { action: "split", contributors: [{ name: "黄怡轶", role: "trl" }] },
+    ],
+    "creator/2": ["credit-duplicate", { action: "remove" }],
+    "creator/3": [
+      "credit-element",
+      { action: "split", contributors: [{ name: "佐藤画师", role: "ill" }] },
+    ],
+    "creator/4": [
+      "credit-element",
+      { action: "split", contributors: [{ name: "王编辑", role: "edt" }] },
+    ],
+  });
+
+  decide(plan);
+  const source = path.join(root, "trl-in-creator.epub");
+  const planFile = path.join(root, "trl-plan.json");
+  const output = path.join(root, "trl-cleaned.epub");
+  await fs.writeFile(source, bytes);
+  await fs.writeFile(planFile, JSON.stringify(plan));
+
+  const cleaned = await run(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      "packages/cli/src/index.ts",
+      "metadata",
+      "bibliography-clean",
+      source,
+      "--plan",
+      planFile,
+      "--output",
+      output,
+      "--json",
+    ],
+    { cwd: repoRoot, timeout: 300000 },
+  );
+  expect(cleaned.exitCode, cleaned.stdout + cleaned.stderr).toBe(0);
+  expect(JSON.parse(cleaned.stdout)).toMatchObject({
+    status: "pass",
+    validation: { status: "pass" },
+  });
+
+  const cleanedBytes = await fs.readFile(output);
+  expect(values(cleanedBytes, "creator")).toEqual(["小林泰三"]);
+  expect(values(cleanedBytes, "contributor")).toEqual([
+    "黄怡轶",
+    "佐藤画师",
+    "王编辑",
+  ]);
+  const afterDoc = inspectBytes(cleanedBytes, true).packageDocument;
+  const metas = elements(afterDoc, "meta", NS.opf);
+  const roleMap = new Map(
+    elements(afterDoc, "contributor", NS.dc).map((node) => {
+      const id = attr(node, "id");
+      const roleMeta = metas.find(
+        (m) =>
+          attr(m, "refines") === `#${id}` && attr(m, "property") === "role",
+      );
+      return [
+        node.textContent,
+        {
+          role: roleMeta?.textContent,
+          scheme: roleMeta ? attr(roleMeta, "scheme") : "",
+        },
+      ];
+    }),
+  );
+  expect(roleMap.get("黄怡轶")).toEqual({
+    role: "trl",
+    scheme: "marc:relators",
+  });
+  expect(roleMap.get("佐藤画师")).toEqual({
+    role: "ill",
+    scheme: "marc:relators",
+  });
+  expect(roleMap.get("王编辑")).toEqual({
+    role: "edt",
+    scheme: "marc:relators",
+  });
+  // Re-auditing the cleaned EPUB yields zero findings.
+  expect(auditBibliography(cleanedBytes, { modified }).findings).toEqual([]);
+
+  // 2. EPUB 2: dc:creator opf:role="trl" migrates to dc:contributor opf:role="trl"
+  const epub2 = await book((document, metadata) => {
+    const trl = dc(document, "creator", "穆迪");
+    trl.setAttributeNS(NS.opf, "opf:role", "trl");
+    metadata.appendChild(trl);
+  }, true);
+  const epub2Plan = auditBibliography(epub2.bytes, { modified });
+  expect(epub2Plan.findings).toEqual([
+    expect.objectContaining({
+      target: "creator/1",
+      rule: "credit-element",
+      proposed: {
+        action: "split",
+        contributors: [{ name: "穆迪", role: "trl" }],
+      },
+    }),
+  ]);
+  const epub2Applied = applyBibliography(epub2.bytes, decide(epub2Plan));
+  expect(values(epub2Applied.bytes, "creator")).toEqual(["Example Author"]);
+  const epub2Contribs = elements(
+    inspectBytes(epub2Applied.bytes, true).packageDocument,
+    "contributor",
+    NS.dc,
+  );
+  const mudi = epub2Contribs.find((n) => n.textContent === "穆迪")!;
+  expect(mudi.getAttributeNS(NS.opf, "role")).toBe("trl");
+  expect(auditBibliography(epub2Applied.bytes, { modified }).findings).toEqual(
+    [],
+  );
+});

@@ -154,6 +154,7 @@ function detectEpubCreditFinding(
   node: InventoryNode,
   parsed: Person[],
   known: Role | undefined,
+  normalizedRole: string | null,
   seenPeople: Set<string>,
   add: AddFinding,
 ) {
@@ -177,12 +178,22 @@ function detectEpubCreditFinding(
     );
     return;
   }
-  const key = `${trimmed}\u0000${node.role ?? ""}`;
-  if (seenPeople.has(key))
+  const key = `${trimmed}\u0000${normalizedRole ?? ""}`;
+  if (seenPeople.has(key)) {
     add(node, "credit-duplicate", "Credit repeats an earlier person and role", {
       action: "remove",
     });
+    return;
+  }
   seenPeople.add(key);
+  if (node.field === "creator" && known && known !== "aut") {
+    add(
+      node,
+      "credit-element",
+      `Secondary contributor role (${known}) belongs in dc:contributor, not dc:creator`,
+      { action: "split", contributors: parsed },
+    );
+  }
 }
 
 function detectPublisherOrImprintFinding(node: InventoryNode, add: AddFinding) {
@@ -349,11 +360,20 @@ function detectNodeFinding(
       return;
     case "creator":
     case "contributor": {
-      const known = roles.find((role) => role === node.role);
+      const normalizedRole = node.role?.trim().toLowerCase() ?? null;
+      const known = roles.find((role) => role === normalizedRole);
       const parsed = parseContributors(node.value, known ?? "aut").contributors;
       if (file.format === "cbz")
         detectCbzCreditFinding(node, parsed, locatedByKey, add);
-      else detectEpubCreditFinding(node, parsed, known, seenPeople, add);
+      else
+        detectEpubCreditFinding(
+          node,
+          parsed,
+          known,
+          normalizedRole,
+          seenPeople,
+          add,
+        );
       return;
     }
     case "publisher":

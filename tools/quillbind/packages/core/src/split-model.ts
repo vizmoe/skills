@@ -19,7 +19,10 @@ export const splitMetadataSchema = z
     language: text.refine(validLanguage),
     creators: z.array(
       z
-        .object({ name: text, role: z.enum(["aut", "trl", "ill", "edt"]) })
+        .object({
+          name: text,
+          role: z.enum(["aut", "trl", "ill", "edt", "ant", "art", "pht"]),
+        })
         .strict(),
     ),
     description: text.nullable(),

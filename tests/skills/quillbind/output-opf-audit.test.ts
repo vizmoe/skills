@@ -89,13 +89,13 @@ function buildZip(entries: Array<[string, Buffer, boolean?]>): Buffer {
   return Buffer.concat([...locals, centralBuf, eocd]);
 }
 
-type SyntheticCreator =
+type SyntheticCredit =
   string | { name: string; role?: string; epub2Role?: boolean };
 
 interface SyntheticEpubOptions {
   title: string;
-  creators?: SyntheticCreator[];
-  contributors?: string[];
+  creators?: SyntheticCredit[];
+  contributors?: SyntheticCredit[];
   language?: string;
   series?: { name: string; position?: string; type?: "series" | "set" };
   calibreSeries?: { name: string; index?: string };
@@ -108,23 +108,37 @@ interface SyntheticEpubOptions {
   };
 }
 
-function buildSyntheticEpub(opts: SyntheticEpubOptions): Buffer {
-  const creatorsXml = (opts.creators ?? ["Author"])
+function renderSyntheticCredits(
+  tag: "dc:creator" | "dc:contributor",
+  idPrefix: string,
+  entries: SyntheticCredit[],
+): string {
+  return entries
     .map((entry, idx) => {
-      if (typeof entry === "string") return `<dc:creator>${entry}</dc:creator>`;
+      if (typeof entry === "string") return `<${tag}>${entry}</${tag}>`;
       if (entry.role && entry.epub2Role) {
-        return `<dc:creator opf:role="${entry.role}">${entry.name}</dc:creator>`;
+        return `<${tag} opf:role="${entry.role}">${entry.name}</${tag}>`;
       }
       if (entry.role) {
-        const id = `creator-${idx + 1}`;
-        return `<dc:creator id="${id}">${entry.name}</dc:creator><meta refines="#${id}" property="role" scheme="marc:relators">${entry.role}</meta>`;
+        const id = `${idPrefix}-${idx + 1}`;
+        return `<${tag} id="${id}">${entry.name}</${tag}><meta refines="#${id}" property="role" scheme="marc:relators">${entry.role}</meta>`;
       }
-      return `<dc:creator>${entry.name}</dc:creator>`;
+      return `<${tag}>${entry.name}</${tag}>`;
     })
     .join("");
-  const contributorsXml = (opts.contributors ?? [])
-    .map((name) => `<dc:contributor>${name}</dc:contributor>`)
-    .join("");
+}
+
+function buildSyntheticEpub(opts: SyntheticEpubOptions): Buffer {
+  const creatorsXml = renderSyntheticCredits(
+    "dc:creator",
+    "creator",
+    opts.creators ?? ["Author"],
+  );
+  const contributorsXml = renderSyntheticCredits(
+    "dc:contributor",
+    "contributor",
+    opts.contributors ?? [],
+  );
   const seriesXml = opts.series
     ? `<meta property="belongs-to-collection" id="c01">${opts.series.name}</meta>` +
       `<meta refines="#c01" property="collection-type">${opts.series.type ?? "series"}</meta>` +
@@ -524,6 +538,7 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
     const simplifiedJpBytes = buildSyntheticEpub({
       title: "戏言系列 (01) 斩首循环",
       creators: ["西尾维新"],
+      contributors: [{ name: "丁丁虫", role: "trl" }],
       series: { name: "戏言系列", position: "1" },
       cover: {
         width: 600,
@@ -541,6 +556,7 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
       buildSyntheticEpub({
         title: "窗边的小豆豆",
         creators: ["西尾維新", "東野圭吾", "黒柳徹子", "森鷗外", "江戸川乱歩"],
+        contributors: [{ name: "赵玉皎", role: "trl" }],
         cover: {
           width: 600,
           height: 900,
@@ -653,7 +669,7 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
     expect(goodRes.payload.ok).toBe(true);
   });
 
-  it("filters translator MARC roles on dc:creator, supports 1-to-N multi-author split anthologies, and catches expanded simplified Japanese chars", async () => {
+  it("blocks dc:creator role=trl (OPF_TRANSLATOR_IN_CREATOR), accepts canonical dc:contributor role=trl, supports 1-to-N multi-author split anthologies, and catches expanded simplified Japanese chars", async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), "quillbind-opf-roles-split-"),
     );
@@ -661,13 +677,11 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
     const src = path.join(root, "src.epub");
     await fs.writeFile(src, "src");
 
-    // 1. EPUB 3 dc:creator with Chinese translator (role="trl") alongside Japanese author (role="aut")
+    // 1. Canonical EPUB 3: author in dc:creator (aut) + Chinese translator in dc:contributor (trl)
     const jpTranslatedBytes = buildSyntheticEpub({
       title: "破烂回收店",
-      creators: [
-        { name: "小林泰三", role: "aut" },
-        { name: "黄怡轶", role: "trl" },
-      ],
+      creators: [{ name: "小林泰三", role: "aut" }],
+      contributors: [{ name: "黄怡轶", role: "trl" }],
       cover: {
         width: 600,
         height: 900,
@@ -678,13 +692,11 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
     const jpTranslatedOut = path.join(root, "破烂回收店.epub");
     await fs.writeFile(jpTranslatedOut, jpTranslatedBytes);
 
-    // 2. EPUB 2 opf:role="trl" translator in dc:creator
+    // 2. Canonical EPUB 2 opf:role="trl" translator in dc:contributor
     const epub2TrlBytes = buildSyntheticEpub({
       title: "孤岛的来访者",
-      creators: [
-        { name: "方丈貴恵", role: "aut", epub2Role: true },
-        { name: "穆迪", role: "trl", epub2Role: true },
-      ],
+      creators: [{ name: "方丈貴恵", role: "aut", epub2Role: true }],
+      contributors: [{ name: "穆迪", role: "trl", epub2Role: true }],
       cover: {
         width: 600,
         height: 900,
@@ -721,11 +733,11 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
     await fs.writeFile(splitVol1Out, splitVol1Bytes);
     await fs.writeFile(splitVol2Out, splitVol2Bytes);
 
-    // Authentic 吴 -> 呉 with translator listed in dc:contributor and item.authors
+    // Authentic 吴 -> 呉 with translator properly encoded in dc:contributor role="trl"
     const wuOkBytes = buildSyntheticEpub({
       title: "吴清源回忆录",
       creators: [{ name: "呉清源", role: "aut" }],
-      contributors: ["陈翰希"],
+      contributors: [{ name: "陈翰希", role: "trl" }],
       cover: {
         width: 600,
         height: 900,
@@ -745,22 +757,24 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
         workflow: "narrow-request",
         items: [
           {
-            id: "jp-with-epub3-trl-creator",
+            id: "jp-with-epub3-trl-contributor",
             format: "epub",
             language: "zh-Hans-CN",
             source: { path: src, sha256: sha256("src") },
             final: { path: jpTranslatedOut, sha256: sha256(jpTranslatedBytes) },
             originalDisposition: "preserved-by-user",
             authors: [{ name: "小林泰三", origin: "japanese" }],
+            translators: ["黄怡轶"],
           },
           {
-            id: "jp-with-epub2-trl-creator",
+            id: "jp-with-epub2-trl-contributor",
             format: "epub",
             language: "zh-Hans-CN",
             source: { path: src, sha256: sha256("src") },
             final: { path: epub2TrlOut, sha256: sha256(epub2TrlBytes) },
             originalDisposition: "preserved-by-user",
             authors: [{ name: "方丈貴恵", origin: "japanese" }],
+            translators: [{ name: "穆迪", role: "trl" }],
           },
           {
             id: "multi-author-split-anthology",
@@ -797,7 +811,39 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
     expect(goodRes.rc).toBe(0);
     expect(goodRes.payload.ok).toBe(true);
 
-    // Bad cases: undeclared author in split volume, missing declared author across split union, and expanded simplified chars (吴, 诸)
+    // Bad cases: dc:creator role="trl" (EPUB 3 & EPUB 2), undeclared author in split volume, missing declared author across split union, and expanded simplified chars (吴, 诸)
+    const badEpub3TrlCreatorBytes = buildSyntheticEpub({
+      title: "破烂回收店",
+      creators: [
+        { name: "小林泰三", role: "aut" },
+        { name: "黄怡轶", role: "trl" },
+      ],
+      cover: {
+        width: 600,
+        height: 900,
+        includeProperty: true,
+        includeMeta: true,
+      },
+    });
+    const badEpub3TrlCreatorOut = path.join(root, "bad-epub3-trl-creator.epub");
+    await fs.writeFile(badEpub3TrlCreatorOut, badEpub3TrlCreatorBytes);
+
+    const badEpub2TrlCreatorBytes = buildSyntheticEpub({
+      title: "孤岛的来访者",
+      creators: [
+        { name: "方丈貴恵", role: "aut", epub2Role: true },
+        { name: "穆迪", role: "trl", epub2Role: true },
+      ],
+      cover: {
+        width: 600,
+        height: 900,
+        includeProperty: true,
+        includeMeta: true,
+      },
+    });
+    const badEpub2TrlCreatorOut = path.join(root, "bad-epub2-trl-creator.epub");
+    await fs.writeFile(badEpub2TrlCreatorOut, badEpub2TrlCreatorBytes);
+
     const undeclaredVolBytes = buildSyntheticEpub({
       title: "未声明作者卷",
       creators: [{ name: "陌生人", role: "aut" }],
@@ -817,6 +863,7 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
         { name: "吴清源", role: "aut" },
         { name: "诸葛太郎", role: "aut" },
       ],
+      contributors: [{ name: "陈翰希", role: "trl" }],
       cover: {
         width: 600,
         height: 900,
@@ -835,6 +882,30 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
         status: "completed",
         workflow: "narrow-request",
         items: [
+          {
+            id: "epub3-trl-in-creator",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            final: {
+              path: badEpub3TrlCreatorOut,
+              sha256: sha256(badEpub3TrlCreatorBytes),
+            },
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "小林泰三", origin: "japanese" }],
+          },
+          {
+            id: "epub2-trl-in-creator",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            final: {
+              path: badEpub2TrlCreatorOut,
+              sha256: sha256(badEpub2TrlCreatorBytes),
+            },
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "方丈貴恵", origin: "japanese" }],
+          },
           {
             id: "split-with-undeclared-volume-author",
             format: "epub",
@@ -876,6 +947,14 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
     );
     const badRes = await runAudit(badReport);
     expect(badRes.rc).toBe(1);
+    const trlInCreatorIssues = badRes.payload.issues.filter(
+      (i) => i.code === "OPF_TRANSLATOR_IN_CREATOR",
+    );
+    expect(trlInCreatorIssues).toHaveLength(2);
+    expect(trlInCreatorIssues.map((i) => i.creator)).toEqual([
+      "黄怡轶",
+      "穆迪",
+    ]);
     const splitIssues = badRes.payload.issues.filter(
       (i) => i.code === "OPF_CREATOR_MISMATCH",
     );
@@ -887,5 +966,268 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
     expect(
       simplifiedIssues.flatMap((i) => i.simplifiedChars as string[]),
     ).toEqual(expect.arrayContaining(["吴", "诸"]));
+  });
+
+  it("enforces translator completeness (OPF_TRANSLATOR_MISSING, OPF_TRANSLATOR_MISMATCH) and validates translatorDisposition without false positives on originals", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-opf-translators-"),
+    );
+    tempDirs.push(root);
+    const src = path.join(root, "src.epub");
+    await fs.writeFile(src, "src");
+
+    const cover = {
+      width: 600,
+      height: 900,
+      includeProperty: true,
+      includeMeta: true,
+    };
+
+    // Translated Chinese EPUB missing translator entirely
+    const missingTrlBytes = buildSyntheticEpub({
+      title: "解忧杂货店",
+      language: "zh-Hans-CN",
+      creators: [{ name: "東野圭吾", role: "aut" }],
+      cover,
+    });
+    const missingTrlOut = path.join(root, "解忧杂货店.epub");
+    await fs.writeFile(missingTrlOut, missingTrlBytes);
+
+    // Translated Chinese EPUB with UNROLED dc:contributor (missing MARC trl role)
+    const unroledContribBytes = buildSyntheticEpub({
+      title: "一九八四",
+      language: "zh-Hans-CN",
+      creators: [{ name: "George Orwell", role: "aut" }],
+      contributors: ["刘绍铭"],
+      cover,
+    });
+    const unroledContribOut = path.join(root, "一九八四.epub");
+    await fs.writeFile(unroledContribOut, unroledContribBytes);
+
+    // Foreign author writing directly in Chinese (吉井忍)
+    const directZhBytes = buildSyntheticEpub({
+      title: "东京八平米",
+      language: "zh-Hans-CN",
+      creators: [{ name: "吉井忍", role: "aut" }],
+      cover,
+    });
+    const directZhOut = path.join(root, "东京八平米.epub");
+    await fs.writeFile(directZhOut, directZhBytes);
+
+    // Non-translated Japanese original (dc:language=ja)
+    const jaOrigBytes = buildSyntheticEpub({
+      title: "容疑者Xの献身",
+      language: "ja",
+      creators: [{ name: "東野圭吾", role: "aut" }],
+      cover,
+    });
+    const jaOrigOut = path.join(root, "容疑者Xの献身.epub");
+    await fs.writeFile(jaOrigOut, jaOrigBytes);
+
+    // Non-translated English original (dc:language=en)
+    const enOrigBytes = buildSyntheticEpub({
+      title: "1984",
+      language: "en",
+      creators: [{ name: "George Orwell", role: "aut" }],
+      cover,
+    });
+    const enOrigOut = path.join(root, "1984.epub");
+    await fs.writeFile(enOrigOut, enOrigBytes);
+
+    // Split translated anthology with distinct translators per volume
+    const trlVol1Bytes = buildSyntheticEpub({
+      title: "短篇选 (01) 第一卷",
+      language: "zh-Hans-CN",
+      creators: [{ name: "村上春樹", role: "aut" }],
+      contributors: [{ name: "林少华", role: "trl" }],
+      series: { name: "短篇选", position: "1" },
+      cover,
+    });
+    const trlVol2Bytes = buildSyntheticEpub({
+      title: "短篇选 (02) 第二卷",
+      language: "zh-Hans-CN",
+      creators: [{ name: "村上春樹", role: "aut" }],
+      contributors: [{ name: "施小炜", role: "trl" }],
+      series: { name: "短篇选", position: "2" },
+      cover,
+    });
+    const trlVol1Out = path.join(root, "短篇选 (01) 第一卷.epub");
+    const trlVol2Out = path.join(root, "短篇选 (02) 第二卷.epub");
+    await fs.writeFile(trlVol1Out, trlVol1Bytes);
+    await fs.writeFile(trlVol2Out, trlVol2Bytes);
+
+    // Good report: valid dispositions, non-translated originals, and split translator union parity
+    const goodReport = path.join(root, "good-translators.json");
+    await fs.writeFile(
+      goodReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "narrow-request",
+        items: [
+          {
+            id: "direct-chinese-foreign-author",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            final: { path: directZhOut, sha256: sha256(directZhBytes) },
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "吉井忍", origin: "japanese" }],
+            translatorDisposition: {
+              disposition: "not-applicable",
+              evidence: "吉井忍直接以中文撰写本书，无译者。",
+            },
+          },
+          {
+            id: "unresolved-translator-with-sources",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            final: { path: missingTrlOut, sha256: sha256(missingTrlBytes) },
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "東野圭吾", origin: "japanese" }],
+            translatorDisposition: {
+              disposition: "unresolved",
+              attemptedSources: ["copyright-page", "douban", "weread"],
+              evidence: "版权页与书目源均未标注译者信息。",
+            },
+          },
+          {
+            id: "japanese-original-no-translator",
+            format: "epub",
+            language: "ja",
+            source: { path: src, sha256: sha256("src") },
+            final: { path: jaOrigOut, sha256: sha256(jaOrigBytes) },
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "東野圭吾", origin: "japanese" }],
+          },
+          {
+            id: "english-original-no-translator",
+            format: "epub",
+            language: "en",
+            source: { path: src, sha256: sha256("src") },
+            final: { path: enOrigOut, sha256: sha256(enOrigBytes) },
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "George Orwell", origin: "other" }],
+          },
+          {
+            id: "split-anthology-translator-union",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            finalOutputs: [
+              { path: trlVol1Out, sha256: sha256(trlVol1Bytes) },
+              { path: trlVol2Out, sha256: sha256(trlVol2Bytes) },
+            ],
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "村上春樹", origin: "japanese" }],
+            translators: ["林少华", "施小炜"],
+          },
+        ],
+      }),
+    );
+    const goodRes = await runAudit(goodReport);
+    expect(goodRes.payload.issues).toEqual([]);
+    expect(goodRes.rc).toBe(0);
+    expect(goodRes.payload.ok).toBe(true);
+
+    // Bad report: silent missing translators, unroled dc:contributor, mismatched item.translators, split missing union translator, and invalid translatorDisposition
+    const badReport = path.join(root, "bad-translators.json");
+    await fs.writeFile(
+      badReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "narrow-request",
+        items: [
+          {
+            id: "silent-missing-jp-translator",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            final: { path: missingTrlOut, sha256: sha256(missingTrlBytes) },
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "東野圭吾", origin: "japanese" }],
+          },
+          {
+            id: "unroled-contributor-for-western-author",
+            format: "epub",
+            language: "zh-Hans-CN",
+            authorSphere: "other",
+            source: { path: src, sha256: sha256("src") },
+            final: {
+              path: unroledContribOut,
+              sha256: sha256(unroledContribBytes),
+            },
+            originalDisposition: "preserved-by-user",
+          },
+          {
+            id: "declared-translator-mismatch",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            final: { path: trlVol1Out, sha256: sha256(trlVol1Bytes) },
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "村上春樹", origin: "japanese" }],
+            translators: ["赖明珠"],
+          },
+          {
+            id: "split-missing-declared-translator",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            finalOutputs: [
+              { path: trlVol1Out, sha256: sha256(trlVol1Bytes) },
+              { path: trlVol1Out, sha256: sha256(trlVol1Bytes) },
+            ],
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "村上春樹", origin: "japanese" }],
+            translators: ["林少华", "施小炜"],
+          },
+          {
+            id: "incomplete-unresolved-disposition",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            final: { path: missingTrlOut, sha256: sha256(missingTrlBytes) },
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "東野圭吾", origin: "japanese" }],
+            translatorDisposition: {
+              disposition: "unresolved",
+            },
+          },
+          {
+            id: "unknown-disposition",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            final: { path: directZhOut, sha256: sha256(directZhBytes) },
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "吉井忍", origin: "japanese" }],
+            translatorDisposition: {
+              disposition: "skipped",
+            },
+          },
+        ],
+      }),
+    );
+    const badRes = await runAudit(badReport);
+    expect(badRes.rc).toBe(1);
+    const badCodes = new Set(badRes.payload.issues.map((i) => i.code));
+    expect(badCodes).toEqual(
+      new Set([
+        "OPF_TRANSLATOR_MISSING",
+        "OPF_TRANSLATOR_MISMATCH",
+        "MISSING_TRANSLATOR_DISPOSITION_EVIDENCE",
+        "MISSING_TRANSLATOR_ATTEMPTED_SOURCES",
+        "UNKNOWN_TRANSLATOR_DISPOSITION",
+      ]),
+    );
+    expect(
+      badRes.payload.issues.filter((i) => i.code === "OPF_TRANSLATOR_MISSING"),
+    ).toHaveLength(4);
+    expect(
+      badRes.payload.issues.filter((i) => i.code === "OPF_TRANSLATOR_MISMATCH"),
+    ).toHaveLength(2);
   });
 });

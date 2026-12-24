@@ -120,6 +120,24 @@ describe("typed skill rules and vocabulary constants", () => {
         "original-edition-translation-when-target-missing",
       ],
     });
+    expect(bibliography.creditElements).toEqual({
+      primaryAuthorElement: "dc:creator",
+      primaryAuthorRoles: ["aut"],
+      secondaryContributorElement: "dc:contributor",
+      secondaryContributorRoles: ["trl", "ill", "edt", "ant", "art", "pht"],
+      roleEncoding: {
+        epub3: { property: "role", scheme: "marc:relators" },
+        epub2: { attribute: "opf:role" },
+      },
+      forbidTranslatorInCreator: true,
+    });
+    expect(bibliography.translatorDispositions).toEqual({
+      unresolved: { requiresEvidence: true, requiresAttemptedSources: true },
+      "not-applicable": {
+        requiresEvidence: true,
+        requiresAttemptedSources: false,
+      },
+    });
     expect(delivery.statuses.completed?.filesWritten).toBe(true);
     expect(delivery.statuses.blocked?.filesWritten).toBe(false);
     expect(delivery.statuses["plan-only"]).toBeUndefined();
@@ -204,8 +222,18 @@ describe("typed skill rules and vocabulary constants", () => {
     for (const script of [NAMING, TAGS, DELIVERY]) {
       const res = await runNode([script, "--schema"]);
       expect(res.exitCode, res.stderr).toBe(0);
-      const schema = JSON.parse(res.stdout) as { $schema?: string };
+      const schema = JSON.parse(res.stdout) as {
+        $schema?: string;
+        properties?: {
+          items?: { items?: { properties?: Record<string, unknown> } };
+        };
+      };
       expect(schema.$schema).toContain("json-schema.org");
+      if (script === DELIVERY) {
+        const itemProps = schema.properties?.items?.items?.properties ?? {};
+        expect(itemProps).toHaveProperty("translators");
+        expect(itemProps).toHaveProperty("translatorDisposition");
+      }
     }
 
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "quillbind-hint-"));

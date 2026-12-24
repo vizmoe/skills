@@ -677,6 +677,45 @@ it("can retain an unknown contributor as absent with recorded evidence instead o
   ).toEqual([]);
 });
 
+it("emits secondary contributor roles (trl, ill, edt, ant, art, pht) in dc:contributor with MARC role refinement and never in dc:creator", async () => {
+  const bytes = await anthology(),
+    plan = await reviewed(bytes);
+  plan.volumes[0].metadata.creators = [
+    { name: "小林泰三", role: "aut" },
+    { name: "黄怡轶", role: "trl" },
+    { name: "佐藤画师", role: "ill" },
+    { name: "王编辑", role: "edt" },
+    { name: "原著者", role: "ant" },
+    { name: "漫画家", role: "art" },
+    { name: "摄影师", role: "pht" },
+  ];
+  const result = await applySplit(bytes, plan);
+  const opf = inspectBytes(result.volumes[0].bytes, true).packageDocument;
+  expect(
+    elements(opf, "creator", NS.dc).map((node) => node.textContent),
+  ).toEqual(["小林泰三"]);
+  const metas = elements(opf, "meta", NS.opf);
+  const contributors = elements(opf, "contributor", NS.dc).map((node) => {
+    const id = attr(node, "id");
+    const roleMeta = metas.find(
+      (m) => attr(m, "refines") === `#${id}` && attr(m, "property") === "role",
+    );
+    return {
+      name: node.textContent,
+      role: roleMeta?.textContent,
+      scheme: roleMeta ? attr(roleMeta, "scheme") : "",
+    };
+  });
+  expect(contributors).toEqual([
+    { name: "黄怡轶", role: "trl", scheme: "marc:relators" },
+    { name: "佐藤画师", role: "ill", scheme: "marc:relators" },
+    { name: "王编辑", role: "edt", scheme: "marc:relators" },
+    { name: "原著者", role: "ant", scheme: "marc:relators" },
+    { name: "漫画家", role: "art", scheme: "marc:relators" },
+    { name: "摄影师", role: "pht", scheme: "marc:relators" },
+  ]);
+});
+
 it.each(["shared.xhtml", ""])(
   "treats fragmentless href=%s as a link to the original document beginning",
   async (destination) => {

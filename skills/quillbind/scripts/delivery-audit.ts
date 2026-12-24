@@ -421,7 +421,7 @@ async function auditDeliveryItem(
       context.orgRules,
     ),
     ...auditItemScriptAndLayoutConversion(rawItem, label),
-    ...(await auditItemOutputEpubs(rawItem, label)),
+    ...(await auditItemOutputEpubs(rawItem, label, context.bibRules)),
   );
   return issues;
 }

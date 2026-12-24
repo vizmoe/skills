@@ -23,11 +23,21 @@ export interface ChineseMetadataScriptRule {
   converter: string;
 }
 
+export interface SynopsisPolicyRule {
+  allowedOrigins: readonly string[];
+  forbidSelfAuthored: boolean;
+  forbidRewrite: boolean;
+  missingFallback: string;
+  allowOriginalEditionTranslationWhenTargetMissing: boolean;
+  allowedTransforms: readonly string[];
+}
+
 export interface BibliographyRules {
   isbnDispositions: Record<string, IsbnDispositionRule>;
   editionClasses: Record<string, EditionClassRule>;
   authorNaming: Record<string, AuthorNamingRule>;
   chineseMetadataScript: Record<string, ChineseMetadataScriptRule>;
+  synopsisPolicy: SynopsisPolicyRule;
 }
 
 export interface DeliveryStatusRule {
@@ -134,6 +144,25 @@ export const BIBLIOGRAPHY_RULES: BibliographyRules = {
     title: { target: "zh-cn", converter: "zhconvert:china" },
     description: { target: "zh-cn", converter: "zhconvert:china" },
     "chinese-sphere-author": { target: "zh-cn", converter: "zhconvert:china" },
+  },
+  synopsisPolicy: {
+    allowedOrigins: [
+      "embedded-opf",
+      "catalog-lock",
+      "edition-lock",
+      "bookwalker-lock",
+      "translated-from-original-lock",
+      "none",
+    ],
+    forbidSelfAuthored: true,
+    forbidRewrite: true,
+    missingFallback: "leave-empty",
+    allowOriginalEditionTranslationWhenTargetMissing: true,
+    allowedTransforms: [
+      "mechanical-clean",
+      "zhconvert-china",
+      "original-edition-translation-when-target-missing",
+    ],
   },
 };
 

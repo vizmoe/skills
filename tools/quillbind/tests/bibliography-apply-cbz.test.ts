@@ -188,5 +188,17 @@ describe("applyBibliographyCbz", () => {
     expect(readComicField(updated.bytes, "Penciller")).toBe("Artist B");
     expect(readComicField(updated.bytes, "Editor")).toBe("Editor C");
     expect(readComicField(updated.bytes, "Notes")).toBe("Keep me");
+
+    const removeSummaryPlan = makePlan([
+      {
+        field: "description",
+        action: "remove",
+        evidence: "No upstream synopsis; leave empty",
+      },
+    ]);
+    const cleared = applyBibliographyCbz(updated.bytes, removeSummaryPlan, []);
+    expect(cleared.report.changed).toBe(true);
+    expect(readComicField(cleared.bytes, "Summary")).toBeUndefined();
+    expect(readComicField(cleared.bytes, "Title")).toBe("New Title");
   });
 });

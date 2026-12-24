@@ -385,7 +385,12 @@ async function auditDeliveryItem(
   issues.push(
     ...auditItemIsbn(rawItem.isbn, format, label, context.bibRules),
     ...auditItemEditionClass(rawItem, label, context.bibRules),
-    ...auditItemSynopsis(rawItem, label),
+    ...(await auditItemSynopsis(
+      rawItem,
+      label,
+      context.bibRules,
+      context.reportWorkflow,
+    )),
     ...(await auditItemAuthorAndZhCnPolicy(rawItem, label, context.bibRules)),
     ...(await auditItemPdfEvidence(
       rawItem,

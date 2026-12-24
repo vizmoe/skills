@@ -89,9 +89,13 @@ function buildZip(entries: Array<[string, Buffer, boolean?]>): Buffer {
   return Buffer.concat([...locals, centralBuf, eocd]);
 }
 
+type SyntheticCreator =
+  string | { name: string; role?: string; epub2Role?: boolean };
+
 interface SyntheticEpubOptions {
   title: string;
-  creators?: string[];
+  creators?: SyntheticCreator[];
+  contributors?: string[];
   language?: string;
   series?: { name: string; position?: string; type?: "series" | "set" };
   calibreSeries?: { name: string; index?: string };
@@ -106,7 +110,20 @@ interface SyntheticEpubOptions {
 
 function buildSyntheticEpub(opts: SyntheticEpubOptions): Buffer {
   const creatorsXml = (opts.creators ?? ["Author"])
-    .map((c) => `<dc:creator>${c}</dc:creator>`)
+    .map((entry, idx) => {
+      if (typeof entry === "string") return `<dc:creator>${entry}</dc:creator>`;
+      if (entry.role && entry.epub2Role) {
+        return `<dc:creator opf:role="${entry.role}">${entry.name}</dc:creator>`;
+      }
+      if (entry.role) {
+        const id = `creator-${idx + 1}`;
+        return `<dc:creator id="${id}">${entry.name}</dc:creator><meta refines="#${id}" property="role" scheme="marc:relators">${entry.role}</meta>`;
+      }
+      return `<dc:creator>${entry.name}</dc:creator>`;
+    })
+    .join("");
+  const contributorsXml = (opts.contributors ?? [])
+    .map((name) => `<dc:contributor>${name}</dc:contributor>`)
     .join("");
   const seriesXml = opts.series
     ? `<meta property="belongs-to-collection" id="c01">${opts.series.name}</meta>` +
@@ -135,6 +152,7 @@ function buildSyntheticEpub(opts: SyntheticEpubOptions): Buffer {
     <dc:title>${opts.title}</dc:title>
     <dc:language>${opts.language ?? "zh-Hans-CN"}</dc:language>
     ${creatorsXml}
+    ${contributorsXml}
     <meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>
     ${seriesXml}
     ${calibreSeriesXml}
@@ -633,5 +651,241 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
     const goodRes = await runAudit(goodReport, installedDelivery);
     expect(goodRes.rc).toBe(0);
     expect(goodRes.payload.ok).toBe(true);
+  });
+
+  it("filters translator MARC roles on dc:creator, supports 1-to-N multi-author split anthologies, and catches expanded simplified Japanese chars", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-opf-roles-split-"),
+    );
+    tempDirs.push(root);
+    const src = path.join(root, "src.epub");
+    await fs.writeFile(src, "src");
+
+    // 1. EPUB 3 dc:creator with Chinese translator (role="trl") alongside Japanese author (role="aut")
+    const jpTranslatedBytes = buildSyntheticEpub({
+      title: "破烂回收店",
+      creators: [
+        { name: "小林泰三", role: "aut" },
+        { name: "黄怡轶", role: "trl" },
+      ],
+      cover: {
+        width: 600,
+        height: 900,
+        includeProperty: true,
+        includeMeta: true,
+      },
+    });
+    const jpTranslatedOut = path.join(root, "破烂回收店.epub");
+    await fs.writeFile(jpTranslatedOut, jpTranslatedBytes);
+
+    // 2. EPUB 2 opf:role="trl" translator in dc:creator
+    const epub2TrlBytes = buildSyntheticEpub({
+      title: "孤岛的来访者",
+      creators: [
+        { name: "方丈貴恵", role: "aut", epub2Role: true },
+        { name: "穆迪", role: "trl", epub2Role: true },
+      ],
+      cover: {
+        width: 600,
+        height: 900,
+        includeProperty: true,
+        includeMeta: true,
+      },
+    });
+    const epub2TrlOut = path.join(root, "孤岛的来访者.epub");
+    await fs.writeFile(epub2TrlOut, epub2TrlBytes);
+
+    // 3. Multi-author 1-to-N split anthology (union of per-volume authors == item.authors)
+    const splitVol1Bytes = buildSyntheticEpub({
+      title: "翻译似临画",
+      creators: [{ name: "傅雷", role: "aut" }],
+      cover: {
+        width: 600,
+        height: 900,
+        includeProperty: true,
+        includeMeta: true,
+      },
+    });
+    const splitVol2Bytes = buildSyntheticEpub({
+      title: "谈翻译",
+      creators: [{ name: "金克木", role: "aut" }],
+      cover: {
+        width: 600,
+        height: 900,
+        includeProperty: true,
+        includeMeta: true,
+      },
+    });
+    const splitVol1Out = path.join(root, "翻译似临画.epub");
+    const splitVol2Out = path.join(root, "谈翻译.epub");
+    await fs.writeFile(splitVol1Out, splitVol1Bytes);
+    await fs.writeFile(splitVol2Out, splitVol2Bytes);
+
+    // Authentic 吴 -> 呉 with translator listed in dc:contributor and item.authors
+    const wuOkBytes = buildSyntheticEpub({
+      title: "吴清源回忆录",
+      creators: [{ name: "呉清源", role: "aut" }],
+      contributors: ["陈翰希"],
+      cover: {
+        width: 600,
+        height: 900,
+        includeProperty: true,
+        includeMeta: true,
+      },
+    });
+    const wuOkOut = path.join(root, "吴清源回忆录.epub");
+    await fs.writeFile(wuOkOut, wuOkBytes);
+
+    const goodReport = path.join(root, "good-roles-split.json");
+    await fs.writeFile(
+      goodReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "narrow-request",
+        items: [
+          {
+            id: "jp-with-epub3-trl-creator",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            final: { path: jpTranslatedOut, sha256: sha256(jpTranslatedBytes) },
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "小林泰三", origin: "japanese" }],
+          },
+          {
+            id: "jp-with-epub2-trl-creator",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            final: { path: epub2TrlOut, sha256: sha256(epub2TrlBytes) },
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "方丈貴恵", origin: "japanese" }],
+          },
+          {
+            id: "multi-author-split-anthology",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            finalOutputs: [
+              { path: splitVol1Out, sha256: sha256(splitVol1Bytes) },
+              { path: splitVol2Out, sha256: sha256(splitVol2Bytes) },
+            ],
+            originalDisposition: "preserved-by-user",
+            authors: [
+              { name: "傅雷", origin: "chinese-sphere" },
+              { name: "金克木", origin: "chinese-sphere" },
+            ],
+          },
+          {
+            id: "authentic-wu-kanji",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            final: { path: wuOkOut, sha256: sha256(wuOkBytes) },
+            originalDisposition: "preserved-by-user",
+            authors: [
+              { name: "呉清源", origin: "japanese" },
+              { name: "陈翰希", origin: "chinese-sphere" },
+            ],
+          },
+        ],
+      }),
+    );
+    const goodRes = await runAudit(goodReport);
+    expect(goodRes.payload.issues).toEqual([]);
+    expect(goodRes.rc).toBe(0);
+    expect(goodRes.payload.ok).toBe(true);
+
+    // Bad cases: undeclared author in split volume, missing declared author across split union, and expanded simplified chars (吴, 诸)
+    const undeclaredVolBytes = buildSyntheticEpub({
+      title: "未声明作者卷",
+      creators: [{ name: "陌生人", role: "aut" }],
+      cover: {
+        width: 600,
+        height: 900,
+        includeProperty: true,
+        includeMeta: true,
+      },
+    });
+    const undeclaredVolOut = path.join(root, "未声明作者卷.epub");
+    await fs.writeFile(undeclaredVolOut, undeclaredVolBytes);
+
+    const wuBadBytes = buildSyntheticEpub({
+      title: "回忆录",
+      creators: [
+        { name: "吴清源", role: "aut" },
+        { name: "诸葛太郎", role: "aut" },
+      ],
+      cover: {
+        width: 600,
+        height: 900,
+        includeProperty: true,
+        includeMeta: true,
+      },
+    });
+    const wuBadOut = path.join(root, "回忆录.epub");
+    await fs.writeFile(wuBadOut, wuBadBytes);
+
+    const badReport = path.join(root, "bad-roles-split.json");
+    await fs.writeFile(
+      badReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "narrow-request",
+        items: [
+          {
+            id: "split-with-undeclared-volume-author",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            finalOutputs: [
+              { path: splitVol1Out, sha256: sha256(splitVol1Bytes) },
+              { path: undeclaredVolOut, sha256: sha256(undeclaredVolBytes) },
+            ],
+            originalDisposition: "preserved-by-user",
+            authors: [{ name: "傅雷", origin: "chinese-sphere" }],
+          },
+          {
+            id: "split-missing-union-author",
+            format: "epub",
+            language: "zh-Hans-CN",
+            source: { path: src, sha256: sha256("src") },
+            finalOutputs: [
+              { path: splitVol1Out, sha256: sha256(splitVol1Bytes) },
+              { path: splitVol1Out, sha256: sha256(splitVol1Bytes) },
+            ],
+            originalDisposition: "preserved-by-user",
+            authors: [
+              { name: "傅雷", origin: "chinese-sphere" },
+              { name: "金克木", origin: "chinese-sphere" },
+            ],
+          },
+          {
+            id: "expanded-simplified-jp-chars",
+            format: "epub",
+            language: "zh-Hans-CN",
+            authorSphere: "japanese",
+            source: { path: src, sha256: sha256("src") },
+            final: { path: wuBadOut, sha256: sha256(wuBadBytes) },
+            originalDisposition: "preserved-by-user",
+          },
+        ],
+      }),
+    );
+    const badRes = await runAudit(badReport);
+    expect(badRes.rc).toBe(1);
+    const splitIssues = badRes.payload.issues.filter(
+      (i) => i.code === "OPF_CREATOR_MISMATCH",
+    );
+    expect(splitIssues.length).toBeGreaterThanOrEqual(2);
+    const simplifiedIssues = badRes.payload.issues.filter(
+      (i) => i.code === "OPF_JAPANESE_AUTHOR_SIMPLIFIED",
+    );
+    expect(simplifiedIssues).toHaveLength(2);
+    expect(
+      simplifiedIssues.flatMap((i) => i.simplifiedChars as string[]),
+    ).toEqual(expect.arrayContaining(["吴", "诸"]));
   });
 });

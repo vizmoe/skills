@@ -319,6 +319,7 @@ export {
   resolveCatalog,
   selectCatalogProviders,
   upgradeWeReadCoverUrl,
+  wereadCoverCandidateUrls,
   catalogProviders,
   catalogProviderNames,
 } from "./catalog.js";

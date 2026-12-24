@@ -9,7 +9,7 @@ import { inspectEpubOpf, type EpubOpfSummary } from "./audit-epub-opf.ts";
  * simplified-Chinese conversions of Japanese author names such as 西尾维新.
  */
 const PRC_SIMPLIFIED_FOR_JA_RE =
-  /[\u8ba0-\u8be9\u7ea0-\u7f2a\u9485-\u9576\u8d1d-\u8d63\u8f66-\u8f9a\u9a6c-\u9aa7\u9e1f-\u9e74\u95e8-\u961b\u89c1-\u89ca\u98ce-\u98da\u9875-\u989e\u97e6-\u97ec\u9c7c-\u9cc7长飞东树龙岛泽边桥宫黑步户极沟仓冻砾坚义达陆辽启彻荣凑时书华兰卫冈剑勋历厉发圣樱润滨濑爱环现电畅矶祯笔笃简联聪胜腾艺节莲莹苏萧萨蓝蚀阳阴际陈隐雾齐乡刘孙张杨赵郑邓罗卢乔远连进迟迈帅师归灵焕灿烧热为习买]/gu;
+  /[\u8ba0-\u8c36\u7ea0-\u7f2a\u9485-\u9576\u8d1d-\u8d63\u8f66-\u8f9a\u9a6c-\u9aa7\u9e1f-\u9e74\u95e8-\u961b\u89c1-\u89ca\u98ce-\u98da\u9875-\u989e\u97e6-\u97ec\u9c7c-\u9cc7长飞东树龙岛泽边桥宫黑步户极沟仓冻砾坚义达陆辽启彻荣凑时书华兰卫冈剑勋历厉发圣樱润滨濑爱环现电畅矶祯笔笃简联聪胜腾艺节莲莹苏萧萨蓝蚀阳阴际陈隐雾齐乡刘孙张杨赵郑邓罗卢乔远连进迟迈帅师归灵焕灿烧热为习买吴刚创开汤岚图阶药显盐]/gu;
 
 const SERIES_STEM_RE =
   /^(.+?)\s+\((\d{2,}(?:\.\d+)?(?:-\d{2})?)\)(?:\s+(.+))?$/u;
@@ -335,38 +335,65 @@ function isJapaneseAuthorItem(item: Record<string, unknown>): {
   return { isJapaneseSphere, explicitChineseAuthors };
 }
 
-function auditOpfCreators(
+function extractDeclaredAuthorNames(item: Record<string, unknown>): string[] {
+  if (!Array.isArray(item.authors) || item.authors.length === 0) return [];
+  return item.authors
+    .filter(
+      (raw): raw is Record<string, unknown> =>
+        object(raw) && typeof raw.name === "string" && Boolean(raw.name.trim()),
+    )
+    .map((raw) => (raw.name as string).normalize("NFC").trim());
+}
+
+function extractAuthorRoleCreators(opf: EpubOpfSummary): string[] {
+  return opf.creatorEntries
+    .filter((entry) => entry.role === null || entry.role === "aut")
+    .map((entry) => entry.name.normalize("NFC").trim())
+    .filter(Boolean);
+}
+
+function extractAllOpfCredits(opf: EpubOpfSummary): string[] {
+  return [
+    ...opf.creators.map((c) => c.normalize("NFC").trim()),
+    ...opf.contributors.map((c) => c.normalize("NFC").trim()),
+  ].filter(Boolean);
+}
+
+function auditOpfCreatorsForSingleOutput(
   opf: EpubOpfSummary,
   outputPath: string,
+  declaredNames: string[],
+  isMultiOutput: boolean,
   item: Record<string, unknown>,
   label: string,
-): AuditIssue[] {
+): { issues: AuditIssue[]; authorCreators: string[]; allCredits: string[] } {
   const issues: AuditIssue[] = [];
-  const opfCreators = opf.creators
-    .map((c) => c.normalize("NFC").trim())
-    .filter(Boolean);
+  const authorCreators = extractAuthorRoleCreators(opf);
+  const allCredits = extractAllOpfCredits(opf);
 
-  if (Array.isArray(item.authors) && item.authors.length > 0) {
-    const declaredNames = item.authors
-      .filter(
-        (raw): raw is Record<string, unknown> =>
-          object(raw) &&
-          typeof raw.name === "string" &&
-          Boolean(raw.name.trim()),
-      )
-      .map((raw) => (raw.name as string).normalize("NFC").trim());
-    if (declaredNames.length > 0) {
-      const opfSet = new Set(opfCreators);
-      const declaredSet = new Set(declaredNames);
-      const missingInOpf = declaredNames.filter((n) => !opfSet.has(n));
-      const extraInOpf = opfCreators.filter((n) => !declaredSet.has(n));
+  if (declaredNames.length > 0) {
+    const creditSet = new Set(allCredits);
+    const declaredSet = new Set(declaredNames);
+    const extraInOpf = authorCreators.filter((n) => !declaredSet.has(n));
+    if (isMultiOutput) {
+      if (authorCreators.length === 0 || extraInOpf.length > 0) {
+        issues.push({
+          code: "OPF_CREATOR_MISMATCH",
+          item: label,
+          path: outputPath,
+          declared: declaredNames,
+          actual: authorCreators,
+        });
+      }
+    } else {
+      const missingInOpf = declaredNames.filter((n) => !creditSet.has(n));
       if (missingInOpf.length > 0 || extraInOpf.length > 0) {
         issues.push({
           code: "OPF_CREATOR_MISMATCH",
           item: label,
           path: outputPath,
           declared: declaredNames,
-          actual: opfCreators,
+          actual: authorCreators,
         });
       }
     }
@@ -375,8 +402,10 @@ function auditOpfCreators(
   const { isJapaneseSphere, explicitChineseAuthors } =
     isJapaneseAuthorItem(item);
   if (isJapaneseSphere) {
-    for (const creator of opfCreators) {
-      if (explicitChineseAuthors.has(creator)) continue;
+    for (const entry of opf.creatorEntries) {
+      if (entry.role === "trl") continue;
+      const creator = entry.name.normalize("NFC").trim();
+      if (!creator || explicitChineseAuthors.has(creator)) continue;
       const simplifiedChars = findSimplifiedChineseCharsForJapanese(creator);
       if (simplifiedChars.length > 0) {
         issues.push({
@@ -389,7 +418,7 @@ function auditOpfCreators(
       }
     }
   }
-  return issues;
+  return { issues, authorCreators, allCredits };
 }
 
 function collectOutputEpubPaths(item: Record<string, unknown>): string[] {
@@ -417,10 +446,15 @@ export async function auditItemOutputEpubs(
   const issues: AuditIssue[] = [];
   const reportedCoverCodes = new Set<string>();
   const outputPaths = collectOutputEpubPaths(item);
+  const declaredNames = extractDeclaredAuthorNames(item);
+  const isMultiOutput = outputPaths.length > 1;
+  const inspectedCreditUnion = new Set<string>();
+  let inspectedCount = 0;
 
   for (const outputPath of outputPaths) {
     const opf = await inspectEpubOpf(outputPath);
     if (!opf) continue;
+    inspectedCount += 1;
     issues.push(...auditOpfSeriesTitle(opf, outputPath, item, label));
     const coverIssues = [
       ...auditOpfCoverDeclarations(opf, outputPath, label),
@@ -428,7 +462,37 @@ export async function auditItemOutputEpubs(
     ];
     for (const issue of coverIssues) reportedCoverCodes.add(issue.code);
     issues.push(...coverIssues);
-    issues.push(...auditOpfCreators(opf, outputPath, item, label));
+    const creatorResult = auditOpfCreatorsForSingleOutput(
+      opf,
+      outputPath,
+      declaredNames,
+      isMultiOutput,
+      item,
+      label,
+    );
+    issues.push(...creatorResult.issues);
+    for (const credit of creatorResult.allCredits) {
+      inspectedCreditUnion.add(credit);
+    }
+  }
+
+  if (
+    isMultiOutput &&
+    declaredNames.length > 0 &&
+    inspectedCount === outputPaths.length
+  ) {
+    const missingAcrossOutputs = declaredNames.filter(
+      (name) => !inspectedCreditUnion.has(name),
+    );
+    if (missingAcrossOutputs.length > 0) {
+      issues.push({
+        code: "OPF_CREATOR_MISMATCH",
+        item: label,
+        declared: declaredNames,
+        actual: [...inspectedCreditUnion],
+        missing: missingAcrossOutputs,
+      });
+    }
   }
 
   issues.push(

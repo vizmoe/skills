@@ -448,6 +448,9 @@ export function writePackageOpfAndContainer(args: {
     ? `urn:isbn:${cleanIsbn}`
     : `urn:sha256:${spec.source.sha256}`;
 
+  const coverManifestItem = manifestItems.find((m) =>
+    m.properties?.includes("cover-image"),
+  );
   const metaXml = [
     `<dc:identifier id="publication-id">${e(primaryId)}</dc:identifier>`,
     ...(cleanIsbn
@@ -483,6 +486,9 @@ export function writePackageOpfAndContainer(args: {
         ]
       : []),
     ...spec.metadata.tags.map((t) => `<dc:subject>${e(t)}</dc:subject>`),
+    ...(coverManifestItem
+      ? [`<meta name="cover" content="${e(coverManifestItem.id)}"/>`]
+      : []),
     `<meta property="dcterms:modified">${modified}</meta>`,
     `<meta property="rendition:layout">reflowable</meta>`,
     `<meta property="rendition:spread">none</meta>`,

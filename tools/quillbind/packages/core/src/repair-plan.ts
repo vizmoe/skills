@@ -61,6 +61,7 @@ const preservedNoteSafeRules = new Set([
   "metadata-attr",
   "accessibility-discovery",
   "opf2-guide",
+  "cover-declaration",
 ]);
 const bodyDefaultMetrics = new Set([
   "font",
@@ -203,12 +204,51 @@ function planUnsupportedAndVersionActions(
     );
 }
 
+function planCoverDeclarationActions(info: EpubInspection, add: AddPlanAction) {
+  const coverImageItems = info.manifest.filter(
+    (item) =>
+      item.properties.includes("cover-image") &&
+      item.mediaType.startsWith("image/"),
+  );
+  const metaCovers = elements(info.packageDocument, "meta", NS.opf).filter(
+    (el) => attr(el, "name") === "cover",
+  );
+  if (coverImageItems.length === 1 && metaCovers.length === 0) {
+    add(
+      "cover-declaration",
+      "safe",
+      info.packagePath,
+      `Add <meta name="cover" content="${coverImageItems[0].id}"/> to match properties="cover-image"`,
+    );
+    return;
+  }
+  if (coverImageItems.length === 0 && metaCovers.length === 1) {
+    const targetId = attr(metaCovers[0], "content").trim();
+    const target = info.manifest.find(
+      (item) => item.id === targetId && item.mediaType.startsWith("image/"),
+    );
+    if (
+      target &&
+      !attr(metaCovers[0], "id") &&
+      !attr(metaCovers[0], "refines")
+    ) {
+      add(
+        "cover-declaration",
+        "safe",
+        info.packagePath,
+        `Add properties="cover-image" on manifest item "${target.id}" to match <meta name="cover"/>`,
+      );
+    }
+  }
+}
+
 function planPackageActions(
   info: EpubInspection,
   preserveNotes: boolean,
   add: AddPlanAction,
 ) {
   planUnsupportedAndVersionActions(info, preserveNotes, add);
+  planCoverDeclarationActions(info, add);
   const nav = info.manifest.find((m) => m.properties.includes("nav"));
   if (!nav || !info.entries.has(nav.path))
     add(

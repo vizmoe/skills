@@ -19,6 +19,184 @@ const uri = (from: string, to: string) =>
     .split("/")
     .map(encodeURIComponent)
     .join("/");
+
+export type CoverDeclarationFindingCode =
+  | "COVER_META_MISSING"
+  | "COVER_PROPERTY_MISSING"
+  | "COVER_DECLARATION_MISMATCH"
+  | "COVER_DECLARATION_DUPLICATE";
+
+export interface CoverDeclarationFinding {
+  code: CoverDeclarationFindingCode;
+  severity: "error";
+  message: string;
+}
+
+export interface CoverDeclarationReport {
+  version: string;
+  coverImageItems: { id: string; path: string; mediaType: string }[];
+  metaCoverEntries: {
+    content: string;
+    path: string | null;
+    mediaType: string | null;
+  }[];
+  dualDeclared: boolean;
+  primaryImagePath: string | null;
+  findings: CoverDeclarationFinding[];
+}
+
+export function inspectCoverDeclarations(
+  input: Buffer | EpubInspection,
+): CoverDeclarationReport {
+  const info: EpubInspection = Buffer.isBuffer(input)
+    ? inspectBytes(input, true)
+    : input;
+  const coverImageItems = info.manifest
+    .filter((item) => item.properties.includes("cover-image"))
+    .map((item) => ({
+      id: item.id,
+      path: item.path,
+      mediaType: item.mediaType,
+    }));
+  const metaCoverEntries = elements(info.packageDocument, "meta", NS.opf)
+    .filter((node) => attr(node, "name") === "cover")
+    .map((node) => {
+      const content = attr(node, "content").trim();
+      const target = info.manifest.find((item) => item.id === content);
+      return {
+        content,
+        path: target?.path ?? null,
+        mediaType: target?.mediaType ?? null,
+      };
+    });
+
+  const findings: CoverDeclarationFinding[] = [];
+  const hasAny = coverImageItems.length > 0 || metaCoverEntries.length > 0;
+  if (coverImageItems.length > 1) {
+    findings.push({
+      code: "COVER_DECLARATION_DUPLICATE",
+      severity: "error",
+      message: `Multiple manifest items declare properties="cover-image" (${coverImageItems.map((i) => i.id).join(", ")})`,
+    });
+  }
+  if (metaCoverEntries.length > 1) {
+    findings.push({
+      code: "COVER_DECLARATION_DUPLICATE",
+      severity: "error",
+      message: `Multiple <meta name="cover"/> elements declared (${metaCoverEntries.map((m) => m.content).join(", ")})`,
+    });
+  }
+  for (const item of coverImageItems) {
+    if (!item.mediaType.startsWith("image/")) {
+      findings.push({
+        code: "COVER_DECLARATION_MISMATCH",
+        severity: "error",
+        message: `Manifest item "${item.id}" with properties="cover-image" is not an image (${item.mediaType})`,
+      });
+    }
+  }
+  for (const meta of metaCoverEntries) {
+    if (!meta.path || !meta.mediaType?.startsWith("image/")) {
+      findings.push({
+        code: "COVER_DECLARATION_MISMATCH",
+        severity: "error",
+        message: `<meta name="cover" content="${meta.content}"/> does not reference a manifest image item`,
+      });
+    }
+  }
+  if (info.version === "3.0" && hasAny) {
+    if (coverImageItems.length > 0 && metaCoverEntries.length === 0) {
+      findings.push({
+        code: "COVER_META_MISSING",
+        severity: "error",
+        message: `EPUB 3 cover "${coverImageItems[0].id}" declares properties="cover-image" without <meta name="cover" content="${coverImageItems[0].id}"/>`,
+      });
+    } else if (metaCoverEntries.length > 0 && coverImageItems.length === 0) {
+      findings.push({
+        code: "COVER_PROPERTY_MISSING",
+        severity: "error",
+        message: `EPUB 3 cover "${metaCoverEntries[0].content}" declares <meta name="cover"/> without properties="cover-image" on the manifest item`,
+      });
+    } else if (
+      coverImageItems.length === 1 &&
+      metaCoverEntries.length === 1 &&
+      coverImageItems[0].id !== metaCoverEntries[0].content
+    ) {
+      findings.push({
+        code: "COVER_DECLARATION_MISMATCH",
+        severity: "error",
+        message: `properties="cover-image" (${coverImageItems[0].id}) and <meta name="cover" content="${metaCoverEntries[0].content}"/> reference different manifest items`,
+      });
+    }
+  }
+
+  const dualDeclared =
+    hasAny &&
+    findings.length === 0 &&
+    (info.version === "3.0"
+      ? coverImageItems.length === 1 &&
+        metaCoverEntries.length === 1 &&
+        coverImageItems[0].id === metaCoverEntries[0].content
+      : metaCoverEntries.length === 1);
+
+  const primaryImagePath =
+    coverImageItems.length === 1 &&
+    coverImageItems[0].mediaType.startsWith("image/")
+      ? coverImageItems[0].path
+      : metaCoverEntries.length === 1 &&
+          metaCoverEntries[0].path &&
+          metaCoverEntries[0].mediaType?.startsWith("image/")
+        ? metaCoverEntries[0].path
+        : null;
+
+  return {
+    version: info.version,
+    coverImageItems,
+    metaCoverEntries,
+    dualDeclared,
+    primaryImagePath,
+    findings,
+  };
+}
+
+export function applyCoverDeclarationRepair(
+  info: EpubInspection,
+  packageDoc: Document,
+  metadata: Element,
+  manifest: Element,
+): void {
+  const coverImageItems = info.manifest.filter(
+    (item) =>
+      item.properties.includes("cover-image") &&
+      item.mediaType.startsWith("image/"),
+  );
+  const metaCovers = elements(packageDoc, "meta", NS.opf).filter(
+    (node) => attr(node, "name") === "cover",
+  );
+  if (coverImageItems.length === 1 && metaCovers.length === 0) {
+    const meta = packageDoc.createElementNS(NS.opf, "meta");
+    meta.setAttribute("name", "cover");
+    meta.setAttribute("content", coverImageItems[0].id);
+    metadata.appendChild(meta);
+    return;
+  }
+  if (coverImageItems.length === 0 && metaCovers.length === 1) {
+    const targetId = attr(metaCovers[0], "content").trim();
+    const target = info.manifest.find(
+      (item) => item.id === targetId && item.mediaType.startsWith("image/"),
+    );
+    if (!target) return;
+    const itemEl = elements(manifest, "item", NS.opf).find(
+      (node) => attr(node, "id") === target.id,
+    );
+    if (!itemEl) return;
+    const props = tokens(attr(itemEl, "properties"));
+    if (!props.includes("cover-image")) {
+      props.push("cover-image");
+      itemEl.setAttribute("properties", props.join(" "));
+    }
+  }
+}
 export function coverClaims(bytes: Buffer) {
   const info = inspectBytes(bytes, true);
   const images = [

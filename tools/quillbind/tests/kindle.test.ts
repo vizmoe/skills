@@ -279,6 +279,14 @@ it("converts MOBI 6 and AZW3 (KF8) to valid EPUB 3.4 and passes EPUBCheck and br
       (n) => n.textContent,
     ),
   ).toContain("9780306406157");
+  expect(mobiInfo.manifest.find((m) => m.id === "img-1")?.properties).toContain(
+    "cover-image",
+  );
+  expect(
+    elements(mobiInfo.packageDocument, "meta", NS.opf)
+      .filter((el) => attr(el, "name") === "cover")
+      .map((el) => attr(el, "content")),
+  ).toEqual(["img-1"]);
 
   const azw3Result = await convertKindleToEpub(azw3Path, { output: azw3Out });
   expect(azw3Result.status).toBe("pass");

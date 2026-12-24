@@ -298,6 +298,21 @@ function populatePackageMetadata(
   appendSeriesMetadata(document, metadata, version, volume, newId, meta);
 }
 
+function appendCoverMeta(
+  document: XmlDocument,
+  metadata: Element,
+  selectedItems: EpubInspection["manifest"],
+  cover: SplitVolume["metadata"]["cover"],
+) {
+  if (!cover) return;
+  const coverItem = selectedItems.find((item) => item.path === cover.image);
+  if (!coverItem) return;
+  const node = document.createElementNS(NS.opf, "meta");
+  node.setAttribute("name", "cover");
+  node.setAttribute("content", coverItem.id);
+  metadata.appendChild(node);
+}
+
 function appendSeriesMetadata(
   document: XmlDocument,
   metadata: Element,
@@ -532,6 +547,7 @@ export function splitPackage(
   const manifest = elements(document, "manifest", NS.opf)[0];
   const spine = elements(document, "spine", NS.opf)[0];
   populatePackageMetadata(document, metadata, "3.0", volume, modified, newId);
+  appendCoverMeta(document, metadata, selectedItems, cover);
   const notePaths = [...documents.keys()].filter(
     (name) => !readingPaths.includes(name),
   );

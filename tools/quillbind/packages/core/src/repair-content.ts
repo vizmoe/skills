@@ -80,17 +80,35 @@ export function fingerprint(
           (el) =>
             !(
               el.localName === "meta" &&
-              [
-                "dcterms:modified",
-                "schema:accessMode",
-                "schema:accessModeSufficient",
-                "schema:accessibilityFeature",
-                "schema:accessibilityHazard",
-                "schema:accessibilitySummary",
-              ].includes(attr(el, "property"))
+              (attr(el, "name") === "cover" ||
+                [
+                  "dcterms:modified",
+                  "schema:accessMode",
+                  "schema:accessModeSufficient",
+                  "schema:accessibilityFeature",
+                  "schema:accessibilityHazard",
+                  "schema:accessibilitySummary",
+                ].includes(attr(el, "property")))
             ),
         )
         .map((el) => serialize(el))
     : [];
-  return { spine, resources, documents, protectedMetadata: metadata };
+  const coverTargets = [
+    ...new Set([
+      ...info.manifest
+        .filter((m) => m.properties.includes("cover-image"))
+        .map((m) => m.id),
+      ...elements(info.packageDocument, "meta", NS.opf)
+        .filter((el) => attr(el, "name") === "cover")
+        .map((el) => attr(el, "content").trim())
+        .filter(Boolean),
+    ]),
+  ].sort((a, b) => a.localeCompare(b, "en"));
+  return {
+    spine,
+    resources,
+    documents,
+    protectedMetadata: metadata,
+    coverTargets,
+  };
 }

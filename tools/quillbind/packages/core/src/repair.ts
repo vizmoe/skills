@@ -4,16 +4,13 @@ import {
   type RepairPlan,
   type RepairAction,
 } from "./repair-plan.js";
+export { planFromBytes, type RepairPlan, type RepairAction };
 import { fingerprint } from "./repair-content.js";
+import { applyCoverDeclarationRepair } from "./cover-epub.js";
 import { imageCenteringRepairs } from "./repair-images.js";
 import { externalHyperlink } from "./hyperlinks.js";
 import { missingFontFaces, missingFontSources } from "./repair-fonts.js";
 import { repairableCss } from "./repair-css.js";
-export {
-  planFromBytes,
-  type RepairPlan,
-  type RepairAction,
-} from "./repair-plan.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Document as XmlDocument, Element } from "@xmldom/xmldom";
@@ -535,6 +532,8 @@ export function applyRepair(
     );
   applyPackageLevelRepairs(info, entries, changes, has, packageDoc, metadata);
   applyManifestRepairs(info, packageDoc, manifest, changes, has);
+  if (has("cover-declaration"))
+    applyCoverDeclarationRepair(info, packageDoc, metadata, manifest);
   if (has("navigation"))
     applyNavigationRepair(info, entries, packageDoc, manifest);
   applyDocumentRepairs(info, entries, has);

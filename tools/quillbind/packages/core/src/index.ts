@@ -318,6 +318,7 @@ export {
   readCatalogLock,
   resolveCatalog,
   selectCatalogProviders,
+  upgradeWeReadCoverUrl,
   catalogProviders,
   catalogProviderNames,
 } from "./catalog.js";
@@ -420,5 +421,23 @@ export {
   auditCover,
   applyCover,
 } from "./covers.js";
+export {
+  inspectCoverDeclarations,
+  type CoverDeclarationFinding,
+  type CoverDeclarationFindingCode,
+  type CoverDeclarationReport,
+} from "./cover-epub.js";
+export {
+  inspectCoverQuality,
+  evaluateCoverQualityMetrics,
+  COVER_MIN_SHORT_EDGE,
+  COVER_MIN_LONG_EDGE,
+  COVER_RECOMMENDED_WIDTH,
+  COVER_RECOMMENDED_HEIGHT,
+  type CoverQualityFinding,
+  type CoverQualityFindingCode,
+  type CoverQualityMetrics,
+  type CoverQualityReport,
+} from "./cover-quality.js";
 export { auditFileSplit, auditSplit, applySplit, splitEpub } from "./split.js";
 export type { SplitPlan } from "./split.js";

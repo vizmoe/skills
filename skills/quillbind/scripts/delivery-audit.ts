@@ -38,6 +38,7 @@ import { formatDeliveryMarkdown } from "./audit-markdown.ts";
 import { auditItemTranslationEvidence } from "./audit-translation.ts";
 import { auditItemImageLayoutEvidence } from "./audit-layout.ts";
 import { auditItemAdScreening } from "./audit-ads.ts";
+import { auditItemOutputEpubs } from "./audit-outputs.ts";
 import {
   auditItemAuthorAndZhCnPolicy,
   auditItemEditionClass,
@@ -420,6 +421,7 @@ async function auditDeliveryItem(
       context.orgRules,
     ),
     ...auditItemScriptAndLayoutConversion(rawItem, label),
+    ...(await auditItemOutputEpubs(rawItem, label)),
   );
   return issues;
 }

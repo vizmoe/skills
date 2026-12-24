@@ -208,6 +208,39 @@ export function deliveryAuditSchema() {
               },
             },
             zhconvertLock: { type: "string" },
+            series: {
+              oneOf: [
+                { type: "string" },
+                {
+                  type: "object",
+                  properties: {
+                    name: { type: "string" },
+                    position: { type: ["string", "null"] },
+                  },
+                },
+              ],
+            },
+            namingBasis: { enum: NAMING_RULES.bases },
+            authorSphere: {
+              enum: Object.keys(BIBLIOGRAPHY_RULES.authorNaming),
+            },
+            originalLanguage: { type: "string" },
+            coverAudit: { type: "string" },
+            coverQa: { type: "string" },
+            coverCheck: {
+              type: "object",
+              properties: {
+                disposition: {
+                  enum: ["retained-low-res", "confirmed-authentic-cover"],
+                },
+                attemptedSources: {
+                  type: "array",
+                  items: { type: "string" },
+                },
+                reason: { type: "string" },
+                visualReview: { type: "string" },
+              },
+            },
           },
         },
       },

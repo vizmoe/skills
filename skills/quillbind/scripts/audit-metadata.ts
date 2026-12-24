@@ -5,6 +5,7 @@ import {
   readEvidenceJson,
   type AuditIssue,
 } from "./audit-shared.ts";
+import { findSimplifiedChineseCharsForJapanese } from "./audit-outputs.ts";
 
 const provenanceNoise =
   /(?:录入本|掃描版|扫描版|自制电子书|自製電子書|未找到\s*ISBN|无\s*ISBN|跳过\s*ISBN|https?:\/\/)/iu;
@@ -492,6 +493,19 @@ function auditSingleAuthor(
         },
       ]
     : [];
+  if (rule.target === "ja") {
+    const simplifiedChars = findSimplifiedChineseCharsForJapanese(name);
+    if (simplifiedChars.length > 0) {
+      issues.push({
+        code: "JAPANESE_AUTHOR_SIMPLIFIED_CHINESE",
+        item: label,
+        author: name,
+        origin,
+        expected: rule.target,
+        simplifiedChars,
+      });
+    }
+  }
   return { issues, needsZhconvertLock: false, nonChineseAuthor };
 }
 

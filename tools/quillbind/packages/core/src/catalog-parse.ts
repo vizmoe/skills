@@ -1,4 +1,15 @@
 export { cleanCatalogPerson } from "./catalog/shared.js";
+export {
+  parseDoubanHtml,
+  parseDoubanRexxarBook,
+  parseDoubanRexxarSearch,
+} from "./catalog/douban.js";
+export {
+  extractWeReadDetailHash,
+  parseWeReadBookInfo,
+  parseWeReadDetailHtml,
+  parseWeReadSearch,
+} from "./catalog/weread.js";
 export { parseOpenBd } from "./catalog/openbd.js";
 export { parseNdlOpenSearch } from "./catalog/ndl.js";
 export { parseCiniiJson } from "./catalog/cinii.js";

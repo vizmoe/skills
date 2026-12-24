@@ -120,8 +120,9 @@ const TEXT_AD_RULES: readonly TextRule[] = [
     code: "TEXT_WECHAT_PUBLIC_PROMO",
     category: "piracy-ad",
     severity: "error",
-    pattern: /(?:微信)?公众号/gu,
+    pattern: /(?:微信)?(?:公众号|公眾號|公[zZ]号|公[zZ]號)/gu,
     contextCheck: (fullText, index, matchText) =>
+      /[zZ]/.test(matchText) ||
       hasNearbyCue(
         fullText,
         index,
@@ -149,7 +150,7 @@ const TEXT_AD_RULES: readonly TextRule[] = [
     category: "piracy-ad",
     severity: "error",
     pattern:
-      /(?:\bepubw\.com\b|kindlefere\.com|kindle\s*伴侣|bookfere\.com|sanqiu\.cc|三秋[君菌]|盗书者|sharebooks4you|t\.me\/sharebooks|搬书匠|\bsobooks(?:\.cc|\.net|\.org)?\b|苦瓜书盘|鸠摩搜书|熊猫搜书|我的小书屋|知轩藏书|\bireadweek(?:\.com)?\b|(?<![每本下上])周读(?![一了过完书])|\b(?:z-lib\.|z-library|1lib\.)|掌门下山打酱油)/giu,
+      /(?:\bepubw\.com\b|kindlefere\.com|kindle\s*伴侣|bookfere\.com|sanqiu\.cc|sanqiujun|三秋[君菌]|盗书者|sharebooks4you|t\.me\/sharebooks|搬书匠|\bsobooks(?:\.cc|\.net|\.org)?\b|苦瓜书盘|鸠摩搜书|熊猫搜书|我的小书屋|知轩藏书|\bireadweek(?:\.com)?\b|(?<![每本下上])周读(?![一了过完书])|\b(?:z-lib\.|z-library|1lib\.)|掌门下山打酱油)/giu,
   },
   {
     code: "TEXT_PIRACY_SITE",
@@ -163,7 +164,8 @@ const TEXT_AD_RULES: readonly TextRule[] = [
     code: "TEXT_PROMO_PHRASE",
     category: "piracy-ad",
     severity: "error",
-    pattern: /免费电子书下载|更多精品书籍|长按识别二维码|微信搜一搜/gu,
+    pattern:
+      /免费电子书下载|更多精品书籍|更多好书分享|长按识别二维码|微[xX信]搜一搜/gu,
   },
   {
     code: "TEXT_NETDISK_PROMO",
@@ -198,7 +200,7 @@ const DESCRIPTION_POLLUTION_RE =
   /本书简介[:：]|内容简介[:：]|编辑推荐|媒体推荐|名家推荐|名人推荐|【编辑推荐】|(?:^|\n)\s*★\s*\S|★[^\n]*★/u;
 
 const PROMO_FILENAME_RE =
-  /(?:book-pirate|qrcode|qr[_-]?code|wechat|weixin|gongzhonghao|sanqiu|sharebooks|epubw|kindlefere|tsdm|lightnovel|promo[_-]?qr|ad[_-]?page)/i;
+  /(?:book-pirate|qrcode|qr[_-]?code|wechat|weixin|gongzhonghao|(?:^|[/_-])gzh(?:[_.-]|$|\d)|sanqiu|sharebooks|epubw|kindlefere|tsdm|lightnovel|promo[_-]?qr|ad[_-]?page)/i;
 
 const RASTER_EXT_RE = /\.(?:jpe?g|png|webp|gif|bmp|avif|jxl)$/i;
 

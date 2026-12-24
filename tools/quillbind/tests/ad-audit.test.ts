@@ -231,7 +231,7 @@ describe("EPUB third-party ad & promo screening", () => {
       publisher: "人民文学出版社",
       description: "一部描写历史与哲学的长篇小说。",
       chapterText:
-        "Roonil Wazlib 写下笔记，愿让这本书伴你奔跑一生。鸠摩罗什翻译佛经，作者曾在公众号上发表过一篇访谈，站点主管在微信群里通知开会。",
+        "Roonil Wazlib 写下笔记，愿让这本书伴你奔跑一生。鸠摩罗什翻译佛经，作者曾在公众号上发表过一篇访谈，站点主管在微信群里通知开会。Hangzhou and Guangzhou are major cities; 于是哀公号之五日。",
     });
     await fs.writeFile(epubPath, bytes);
 
@@ -245,5 +245,69 @@ describe("EPUB third-party ad & promo screening", () => {
     expect(cli.code).toBe(0);
     const parsed = JSON.parse(cli.stdout) as { status: string };
     expect(parsed.status).toBe("pass");
+  });
+
+  it("catches obfuscated WeChat handles, sanqiujun, Z-Library attribution, and GZH promo filenames", async () => {
+    const dir = await makeTempDir("quillbind-ad-obf-");
+    const epubPath = path.join(dir, "obfuscated.epub");
+    const manifestItems = [
+      `<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>`,
+      `<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>`,
+      `<item id="gzh1" href="Images/GZH.jpg" media-type="image/jpeg"/>`,
+      `<item id="gzh2" href="Images/GZH_qb1.jpg" media-type="image/jpeg"/>`,
+      `<item id="hz" href="Images/hangzhou.jpg" media-type="image/jpeg"/>`,
+    ];
+    const archiveMap = new Map<string, Uint8Array>([
+      ["mimetype", Buffer.from("application/epub+zip", "utf8")],
+      [
+        "META-INF/container.xml",
+        Buffer.from(
+          `<?xml version="1.0" encoding="utf-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`,
+          "utf8",
+        ),
+      ],
+      [
+        "EPUB/nav.xhtml",
+        Buffer.from(
+          `<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN"><head><title>目录</title></head><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">第一章</a></li></ol></nav></body></html>`,
+          "utf8",
+        ),
+      ],
+      [
+        "EPUB/ch1.xhtml",
+        Buffer.from(
+          `<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN"><head><title>第一章</title></head><body><main><p>公z号fenxiang：三秋君</p><p>更多好书分享关注公众号：sanqiujun</p><p>本书由Z-Library出品并制作与发行</p><p><img src="Images/hangzhou.jpg" alt="杭州"/></p></main></body></html>`,
+          "utf8",
+        ),
+      ],
+      ["EPUB/Images/GZH.jpg", TINY_JPEG],
+      ["EPUB/Images/GZH_qb1.jpg", TINY_JPEG],
+      ["EPUB/Images/hangzhou.jpg", TINY_JPEG],
+      [
+        "EPUB/package.opf",
+        Buffer.from(
+          `<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:uuid:00000000-0000-4000-8000-000000000265</dc:identifier><dc:title>混淆测试</dc:title><dc:language>zh-CN</dc:language><meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata><manifest>${manifestItems.join("\n")}</manifest><spine><itemref idref="ch1"/></spine></package>`,
+          "utf8",
+        ),
+      ],
+    ]);
+    await fs.writeFile(epubPath, packArchive(archiveMap, 0));
+
+    const report = await auditEpubAds(epubPath);
+    expect(report.status).toBe("fail");
+    const matches = report.textFindings.map((f) => f.match.toLowerCase());
+    expect(matches).toEqual(
+      expect.arrayContaining([
+        "公z号",
+        "sanqiujun",
+        "z-library",
+        "更多好书分享",
+      ]),
+    );
+    const flaggedFiles = report.imageFindings.map((f) => f.filename);
+    expect(flaggedFiles).toEqual(
+      expect.arrayContaining(["GZH.jpg", "GZH_qb1.jpg"]),
+    );
+    expect(flaggedFiles).not.toContain("hangzhou.jpg");
   });
 });

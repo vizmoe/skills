@@ -502,6 +502,22 @@ describe("EPUB 3 dual cover declaration and cover quality enforcement", () => {
       "https://cdn.weread.qq.com/weread/cover/t9_3300099999.jpg",
     );
 
+    const qqmailHits = parseWeReadSearch({
+      books: [
+        {
+          bookInfo: {
+            bookId: "3300003093",
+            title: "世纪三部曲",
+            cover:
+              "https://rescdn.qqmail.com/weread/cover/93/3300003093/t6_3300003093.jpg",
+          },
+        },
+      ],
+    });
+    expect(qqmailHits[0]?.entry.coverUrl).toBe(
+      "https://rescdn.qqmail.com/weread/cover/93/3300003093/t9_3300003093.jpg",
+    );
+
     // cover-fetch upgrades /s_ -> /t9_
     const dir = await tempDir();
     const hiResJpg = await makeColorCover(800, 1200);
@@ -561,6 +577,44 @@ describe("EPUB 3 dual cover declaration and cover quality enforcement", () => {
     ]);
     expect(fetchedFallback.sourceUrl).toBe(
       "https://cdn.weread.qq.com/weread/cover/76/YueWen_123/s_YueWen_123.jpg",
+    );
+
+    // cover-fetch falls back /t9_ -> /t6_ -> /s_ when a catalog lock already holds /t9_
+    const t9SelPath = path.join(dir, "t9-sel.json");
+    await fs.writeFile(
+      t9SelPath,
+      JSON.stringify({
+        url: "https://rescdn.qqmail.com/weread/cover/93/3300003093/t9_3300003093.jpg",
+        matchEvidence: ["WeRead catalog lock cover"],
+      }),
+    );
+    const requestedDowngrade: string[] = [];
+    const fetchedDowngrade = await resolveCoverFetch(t9SelPath, {
+      output: path.join(dir, "downgrade.jpg"),
+      online: true,
+      fetcher: async ({ url }) => {
+        requestedDowngrade.push(url);
+        if (url.includes("/t9_") || url.includes("/t6_")) {
+          return {
+            status: 404,
+            headers: {} as Record<string, string>,
+            bytes: Buffer.alloc(0),
+          };
+        }
+        return {
+          status: 200,
+          headers: { "content-type": "image/jpeg" } as Record<string, string>,
+          bytes: hiResJpg,
+        };
+      },
+    });
+    expect(requestedDowngrade).toEqual([
+      "https://rescdn.qqmail.com/weread/cover/93/3300003093/t9_3300003093.jpg",
+      "https://rescdn.qqmail.com/weread/cover/93/3300003093/t6_3300003093.jpg",
+      "https://rescdn.qqmail.com/weread/cover/93/3300003093/s_3300003093.jpg",
+    ]);
+    expect(fetchedDowngrade.sourceUrl).toBe(
+      "https://rescdn.qqmail.com/weread/cover/93/3300003093/s_3300003093.jpg",
     );
   });
 });

@@ -24,16 +24,28 @@ import {
 const detailHashPattern = /^[a-zA-Z0-9_-]{8,64}$/;
 const WEREAD_COVER_HOSTS = new Set([
   "cdn.weread.qq.com",
+  "rescdn.qqmail.com",
   "wfqqreader-1252317822.image.myqcloud.com",
 ]);
+const WEREAD_COVER_SIZE_RE = /\/(?:s|t[1-9])_([^/]+)$/;
 
 function isWeReadCoverUrl(url: URL): boolean {
   const host = url.hostname.toLowerCase();
   return (
     WEREAD_COVER_HOSTS.has(host) ||
     host.endsWith(".weread.qq.com") ||
+    (host.endsWith(".qqmail.com") && url.pathname.includes("/weread/cover/")) ||
     (host.endsWith(".image.myqcloud.com") && url.pathname.includes("/cover/"))
   );
+}
+
+function rewriteWeReadCoverSize(
+  parsed: URL,
+  prefix: "t9" | "t6" | "s",
+): string {
+  const copy = new URL(parsed.href);
+  copy.pathname = copy.pathname.replace(WEREAD_COVER_SIZE_RE, `/${prefix}_$1`);
+  return copy.href;
 }
 
 /** Upgrade WeRead CDN thumbnail URLs (`/s_`, `/t1_`..`/t8_`) to high-resolution `/t9_` covers. */
@@ -47,6 +59,30 @@ export function upgradeWeReadCoverUrl(raw: unknown): string | undefined {
     "/t9_$1",
   );
   return parsed.href;
+}
+
+/** Return prioritized WeRead cover candidates (`/t9_` first, then original, `/t6_`, `/s_` fallbacks). */
+export function wereadCoverCandidateUrls(rawUrl: string): string[] {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return [rawUrl];
+  }
+  if (
+    !isWeReadCoverUrl(parsed) ||
+    !WEREAD_COVER_SIZE_RE.test(parsed.pathname)
+  ) {
+    return [rawUrl];
+  }
+  return [
+    ...new Set([
+      rewriteWeReadCoverSize(parsed, "t9"),
+      parsed.href,
+      rewriteWeReadCoverSize(parsed, "t6"),
+      rewriteWeReadCoverSize(parsed, "s"),
+    ]),
+  ];
 }
 
 export function extractWeReadDetailHash(

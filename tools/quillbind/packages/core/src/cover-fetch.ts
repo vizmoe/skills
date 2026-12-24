@@ -4,7 +4,7 @@ import { isIP } from "node:net";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { readBookWalkerLock } from "./bookwalker.js";
-import { readCatalogLock, upgradeWeReadCoverUrl } from "./catalog.js";
+import { readCatalogLock, wereadCoverCandidateUrls } from "./catalog.js";
 import { coverImage, type CoverImage } from "./cover-image.js";
 import { inspectCoverQuality } from "./cover-quality.js";
 import { readEditionLock } from "./edition.js";
@@ -193,17 +193,18 @@ async function fetchCoverBytes(url: string, options: CoverFetchOptions) {
   if (process.env.CI && !options.fetcher)
     fail("CI_NETWORK_DISABLED", "Live cover image requests are disabled in CI");
   const original = coverAddress(url).href;
-  const upgraded = upgradeWeReadCoverUrl(original);
-  if (upgraded && upgraded !== original) {
-    const hiRes = await fetchSingleCoverUrl(upgraded, options);
-    if (hiRes.ok) return { bytes: hiRes.bytes, finalUrl: hiRes.finalUrl };
-    if (![403, 404, 410].includes(hiRes.status))
-      fail("COVER_HTTP", `Cover image request returned HTTP ${hiRes.status}`);
+  const candidates = wereadCoverCandidateUrls(original);
+  let lastStatus = 0;
+  for (let i = 0; i < candidates.length; i++) {
+    const attempt = await fetchSingleCoverUrl(candidates[i], options);
+    if (attempt.ok) return { bytes: attempt.bytes, finalUrl: attempt.finalUrl };
+    lastStatus = attempt.status;
+    if (i < candidates.length - 1 && [403, 404, 410].includes(attempt.status)) {
+      continue;
+    }
+    fail("COVER_HTTP", `Cover image request returned HTTP ${attempt.status}`);
   }
-  const primary = await fetchSingleCoverUrl(original, options);
-  if (!primary.ok)
-    fail("COVER_HTTP", `Cover image request returned HTTP ${primary.status}`);
-  return { bytes: primary.bytes, finalUrl: primary.finalUrl };
+  fail("COVER_HTTP", `Cover image request returned HTTP ${lastStatus}`);
 }
 
 function checkExtension(outputPath: string, image: CoverImage) {

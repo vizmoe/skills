@@ -7,6 +7,11 @@ export interface OpfSeriesEntry {
   position: string | null;
 }
 
+export interface OpfCreatorEntry {
+  name: string;
+  role: string | null;
+}
+
 export interface OpfCoverImageItem {
   id: string;
   path: string;
@@ -29,6 +34,8 @@ export interface EpubOpfSummary {
   version: string;
   titles: string[];
   creators: string[];
+  creatorEntries: OpfCreatorEntry[];
+  contributors: string[];
   languages: string[];
   series: OpfSeriesEntry[];
   coverImageItems: OpfCoverImageItem[];
@@ -279,9 +286,7 @@ function extractMetaTags(metadataXml: string): ParsedMetaTag[] {
   return results;
 }
 
-function extractSeriesEntries(metas: ParsedMetaTag[]): OpfSeriesEntry[] {
-  const series: OpfSeriesEntry[] = [];
-  const seen = new Set<string>();
+function buildRefinesMap(metas: ParsedMetaTag[]): Map<string, ParsedMetaTag[]> {
   const refinesMap = new Map<string, ParsedMetaTag[]>();
   for (const meta of metas) {
     const refines = meta.attrs.refines?.trim();
@@ -292,6 +297,42 @@ function extractSeriesEntries(metas: ParsedMetaTag[]): OpfSeriesEntry[] {
       refinesMap.set(targetId, list);
     }
   }
+  return refinesMap;
+}
+
+function extractCreatorEntries(
+  metadataXml: string,
+  refinesMap: Map<string, ParsedMetaTag[]>,
+): OpfCreatorEntry[] {
+  const re =
+    /<(?:[A-Za-z_][\w.-]*:)?creator\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?creator\s*>/gu;
+  const results: OpfCreatorEntry[] = [];
+  for (const match of metadataXml.matchAll(re)) {
+    const attrs = parseXmlAttrs(match[1] ?? "");
+    const name = decodeXmlEntities((match[2] ?? "").replace(/<[^>]+>/gu, ""))
+      .normalize("NFC")
+      .trim();
+    if (!name) continue;
+    const id = attrs.id?.trim() ?? "";
+    const refinements = id ? (refinesMap.get(id) ?? []) : [];
+    const refinedRole = refinements
+      .find((r) => r.attrs.property === "role")
+      ?.text.toLowerCase();
+    const attrRole = (attrs["opf:role"] ?? attrs.role ?? "")
+      .trim()
+      .toLowerCase();
+    const role = refinedRole || attrRole || null;
+    results.push({ name, role });
+  }
+  return results;
+}
+
+function extractSeriesEntries(
+  metas: ParsedMetaTag[],
+  refinesMap: Map<string, ParsedMetaTag[]>,
+): OpfSeriesEntry[] {
+  const series: OpfSeriesEntry[] = [];
+  const seen = new Set<string>();
   for (const meta of metas) {
     if (meta.attrs.property !== "belongs-to-collection" || meta.attrs.refines) {
       continue;
@@ -382,10 +423,13 @@ function parseOpfXml(
     )?.[1] ?? "";
 
   const titles = extractTagTexts(metaSection, "title");
-  const creators = extractTagTexts(metaSection, "creator");
+  const contributors = extractTagTexts(metaSection, "contributor");
   const languages = extractTagTexts(metaSection, "language");
   const metas = extractMetaTags(metaSection);
-  const series = extractSeriesEntries(metas);
+  const refinesMap = buildRefinesMap(metas);
+  const creatorEntries = extractCreatorEntries(metaSection, refinesMap);
+  const creators = creatorEntries.map((entry) => entry.name);
+  const series = extractSeriesEntries(metas, refinesMap);
   const manifestItems = extractManifestItems(manifestSection, packagePath);
   const byId = new Map(manifestItems.map((item) => [item.id, item]));
 
@@ -421,6 +465,8 @@ function parseOpfXml(
     version,
     titles,
     creators,
+    creatorEntries,
+    contributors,
     languages,
     series,
     coverImageItems,

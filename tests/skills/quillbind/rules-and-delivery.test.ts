@@ -107,6 +107,7 @@ describe("typed skill rules and vocabulary constants", () => {
         "catalog-lock",
         "edition-lock",
         "bookwalker-lock",
+        "verified-upstream",
         "translated-from-original-lock",
         "none",
       ],
@@ -233,6 +234,16 @@ describe("typed skill rules and vocabulary constants", () => {
         const itemProps = schema.properties?.items?.items?.properties ?? {};
         expect(itemProps).toHaveProperty("translators");
         expect(itemProps).toHaveProperty("translatorDisposition");
+        const synopsisProps = (
+          itemProps.synopsis as {
+            properties?: {
+              origin?: { enum?: string[] };
+              sourceUrl?: unknown;
+            };
+          }
+        )?.properties;
+        expect(synopsisProps?.origin?.enum).toContain("verified-upstream");
+        expect(synopsisProps).toHaveProperty("sourceUrl");
       }
     }
 
@@ -2977,5 +2988,242 @@ describe("installed standalone delivery-audit helper", () => {
     const goodRes = await runDeliveryCli(["audit", "--input", goodReport]);
     expect(goodRes.rc).toBe(0);
     expect(goodRes.payload.ok).toBe(true);
+  });
+
+  it("accepts verified-upstream bookstore/publisher synopses and flexible original-edition snapshots while still blocking self-authored or missing-URL entries", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-verified-upstream-"),
+    );
+    tempDirs.push(root);
+    const src = path.join(root, "book.epub");
+    const out = path.join(root, "book-out.epub");
+    await fs.writeFile(src, "src-bytes");
+    await fs.writeFile(out, "out-bytes");
+    const baseItem = {
+      format: "epub",
+      language: "zh-Hans-CN",
+      source: { path: src, sha256: sha256("src-bytes") },
+      final: { path: out, sha256: sha256("out-bytes") },
+      originalDisposition: "preserved-by-user",
+      anthologyScreening: {
+        disposition: "single-volume",
+        evidence: ["Single retail volume."],
+      },
+    };
+    const requiredActions = [
+      "snapshot-and-triage",
+      "supplement-bibliography",
+      "clean-ratings",
+      "align-tags",
+      "normalize-series",
+      "standardize-naming",
+      "validate-audit-and-cleanup",
+    ];
+
+    const verbatimSnap = path.join(root, "books-tw-verbatim.json");
+    await fs.writeFile(
+      verbatimSnap,
+      JSON.stringify({
+        sourceUrl: "https://www.books.com.tw/products/0010893558",
+        description: "这是博客来官方出版简介原文。",
+      }),
+    );
+
+    const hantSnap = path.join(root, "bookrep-hant.json");
+    await fs.writeFile(
+      hantSnap,
+      JSON.stringify({
+        sourceUrl:
+          "https://www.bookrep.com.tw/?md=gwindex&cl=book&at=bookcontent&id=15650",
+        description: "這是繁體官方出版簡介原文。",
+      }),
+    );
+
+    const simplifiedConverted = "这是繁体官方出版简介原文。";
+    const zhconvertLockPath = path.join(root, "zhconvert.lock.json");
+    await fs.writeFile(
+      zhconvertLockPath,
+      JSON.stringify({
+        kind: "quillbind-metadata-zhconvert",
+        provider: "https://zhconvert.org/",
+        target: "china",
+        converter: "China",
+        language: "zh-Hans-CN",
+        revision: "dict-test-r1",
+        sourceFields: { description: "這是繁體官方出版簡介原文。" },
+        fields: { description: simplifiedConverted },
+        entries: [
+          {
+            field: "description",
+            text: simplifiedConverted,
+            outputSha256: sha256(simplifiedConverted),
+          },
+        ],
+        digest: "c".repeat(64),
+      }),
+    );
+
+    const origSnap = path.join(root, "publisher-orig-en.json");
+    await fs.writeFile(
+      origSnap,
+      JSON.stringify({
+        sourceUrl: "https://books.apple.com/us/book/dune/id597944491",
+        description: "Original publisher blurb from Apple Books.",
+      }),
+    );
+
+    // 1. Accepts verified-upstream (URL-only, URL + verbatim snapshot, URL + zh-Hant snapshot + zhconvertLock)
+    //    and translated-from-original-lock backed by verified sourceUrl + saved original text snapshot
+    const goodReport = path.join(root, "good-upstream.json");
+    await fs.writeFile(
+      goodReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "general-organization",
+        actionsExecuted: requiredActions,
+        items: [
+          {
+            ...baseItem,
+            id: "upstream-url-only",
+            synopsis: {
+              origin: "verified-upstream",
+              sourceUrl: "https://readmoo.com/book/210123456000101",
+              script: "zh-cn",
+              value: "读墨官方出版简介原文。",
+            },
+          },
+          {
+            ...baseItem,
+            id: "upstream-with-snapshot",
+            synopsis: {
+              origin: "verified-upstream",
+              sourceUrl: "https://www.books.com.tw/products/0010893558",
+              lockPath: verbatimSnap,
+              script: "zh-cn",
+              value: "这是博客来官方出版简介原文。",
+            },
+          },
+          {
+            ...baseItem,
+            id: "upstream-zhconvert",
+            zhconvertLock: zhconvertLockPath,
+            synopsis: {
+              origin: "verified-upstream",
+              sourceUrl:
+                "https://www.bookrep.com.tw/?md=gwindex&cl=book&at=bookcontent&id=15650",
+              lockPath: hantSnap,
+              sourceScript: "zh-Hant",
+              script: "zh-cn",
+              value: simplifiedConverted,
+            },
+          },
+          {
+            ...baseItem,
+            id: "translated-from-upstream-snapshot",
+            bookType: "ordinary",
+            synopsis: {
+              origin: "translated-from-original-lock",
+              sourceUrl: "https://books.apple.com/us/book/dune/id597944491",
+              lockPath: origSnap,
+              sourceLanguage: "en",
+              script: "zh-cn",
+              translated: true,
+              translationSource:
+                "https://books.apple.com/us/book/dune/id597944491",
+              attemptedTargetSources: ["douban", "weread", "eslite"],
+              value: "原版出版社英文简介的忠实中译文。",
+            },
+          },
+        ],
+      }),
+    );
+    const goodRes = await runDeliveryCli(["audit", "--input", goodReport]);
+    expect(goodRes.rc).toBe(0);
+    expect(goodRes.payload.ok).toBe(true);
+
+    // 2. Rejects missing sourceUrl, non-HTTPS/private sourceUrl, self-authored evidence,
+    //    snapshot text mismatch, and unsigned original-edition snapshot without sourceUrl
+    const badReport = path.join(root, "bad-upstream.json");
+    await fs.writeFile(
+      badReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        workflow: "general-organization",
+        actionsExecuted: requiredActions,
+        items: [
+          {
+            ...baseItem,
+            id: "missing-source-url",
+            synopsis: {
+              origin: "verified-upstream",
+              value: "没有来源链接的简介。",
+            },
+          },
+          {
+            ...baseItem,
+            id: "insecure-source-url",
+            synopsis: {
+              origin: "verified-upstream",
+              sourceUrl: "http://127.0.0.1/local-book",
+              value: "本地非公网链接的简介。",
+            },
+          },
+          {
+            ...baseItem,
+            id: "self-authored-with-url",
+            synopsis: {
+              origin: "verified-upstream",
+              sourceUrl: "https://www.books.com.tw/products/0010893558",
+              evidence:
+                "Summarized from publisher page and rewritten concisely",
+              value: "自行浓缩改写的简介。",
+            },
+          },
+          {
+            ...baseItem,
+            id: "snapshot-mismatch",
+            synopsis: {
+              origin: "verified-upstream",
+              sourceUrl: "https://www.books.com.tw/products/0010893558",
+              lockPath: verbatimSnap,
+              value: "与快照原文不一致的简介。",
+            },
+          },
+          {
+            ...baseItem,
+            id: "translated-unsigned-missing-url",
+            bookType: "ordinary",
+            synopsis: {
+              origin: "translated-from-original-lock",
+              lockPath: origSnap,
+              sourceLanguage: "en",
+              translated: true,
+              translationSource: "Apple Books",
+              attemptedTargetSources: ["douban", "weread", "eslite"],
+              value: "缺少原版 sourceUrl 的译文。",
+            },
+          },
+        ],
+      }),
+    );
+    const badRes = await runDeliveryCli(["audit", "--input", badReport]);
+    expect(badRes.rc).toBe(1);
+    const badIssues = badRes.payload.issues as Array<{
+      code: string;
+      item?: string;
+    }>;
+    expect(new Set(badIssues.map((i) => i.code))).toEqual(
+      new Set([
+        "SYNOPSIS_SOURCE_URL_REQUIRED",
+        "SYNOPSIS_SOURCE_URL_INVALID",
+        "SYNOPSIS_SELF_AUTHORED_OR_REWRITTEN",
+        "SYNOPSIS_LOCK_MISMATCH",
+      ]),
+    );
+    expect(
+      badIssues.filter((i) => i.code === "SYNOPSIS_SOURCE_URL_REQUIRED").length,
+    ).toBe(2);
   });
 });

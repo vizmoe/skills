@@ -171,6 +171,7 @@ export function deliveryAuditSchema() {
                   enum: [...BIBLIOGRAPHY_RULES.synopsisPolicy.allowedOrigins],
                 },
                 value: { type: "string" },
+                sourceUrl: { type: "string" },
                 lockPath: { type: "string" },
                 sourceLanguage: { type: "string" },
                 sourceScript: { type: "string" },

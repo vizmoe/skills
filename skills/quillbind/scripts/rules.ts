@@ -175,6 +175,7 @@ export const BIBLIOGRAPHY_RULES: BibliographyRules = {
       "catalog-lock",
       "edition-lock",
       "bookwalker-lock",
+      "verified-upstream",
       "translated-from-original-lock",
       "none",
     ],

@@ -1,9 +1,21 @@
 export { cleanCatalogPerson } from "./catalog/shared.js";
 export {
+  parseAppleBooks,
+  selectAppleBooksCountry,
+  upgradeAppleBooksCoverUrl,
+  type AppleBooksCountry,
+} from "./catalog/apple-books.js";
+export { parseCiniiJson } from "./catalog/cinii.js";
+export {
   parseDoubanHtml,
   parseDoubanRexxarBook,
   parseDoubanRexxarSearch,
 } from "./catalog/douban.js";
+export {
+  parseEsliteProduct,
+  parseEsliteSearch,
+  type EsliteSearchHit,
+} from "./catalog/eslite.js";
 export {
   extractWeReadDetailHash,
   parseWeReadBookInfo,
@@ -14,7 +26,6 @@ export {
 } from "./catalog/weread.js";
 export { parseOpenBd } from "./catalog/openbd.js";
 export { parseNdlOpenSearch } from "./catalog/ndl.js";
-export { parseCiniiJson } from "./catalog/cinii.js";
 export { parseLocSruMods } from "./catalog/loc.js";
 export {
   parseOpenLibraryBooks,

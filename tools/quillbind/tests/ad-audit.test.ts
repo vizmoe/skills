@@ -276,7 +276,7 @@ describe("EPUB third-party ad & promo screening", () => {
       [
         "EPUB/ch1.xhtml",
         Buffer.from(
-          `<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN"><head><title>第一章</title></head><body><main><p>公z号fenxiang：三秋君</p><p>更多好书分享关注公众号：sanqiujun</p><p>本书由Z-Library出品并制作与发行</p><p><img src="Images/hangzhou.jpg" alt="杭州"/></p></main></body></html>`,
+          `<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN"><head><title>第一章</title></head><body><main><p>公z号fenxiang：三秋君</p><p>更多好书分享关注公众号：sanqiujun</p><p>本书由Z-Library出品并制作与发行，由epubBuilder生成，欢迎访问http://www.cnepub.com</p><p><img src="Images/hangzhou.jpg" alt="杭州"/></p></main></body></html>`,
           "utf8",
         ),
       ],
@@ -302,6 +302,8 @@ describe("EPUB third-party ad & promo screening", () => {
         "sanqiujun",
         "z-library",
         "更多好书分享",
+        "cnepub.com",
+        "epubbuilder",
       ]),
     );
     const flaggedFiles = report.imageFindings.map((f) => f.filename);

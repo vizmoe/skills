@@ -150,7 +150,7 @@ const TEXT_AD_RULES: readonly TextRule[] = [
     category: "piracy-ad",
     severity: "error",
     pattern:
-      /(?:\bepubw\.com\b|kindlefere\.com|kindle\s*伴侣|bookfere\.com|sanqiu\.cc|sanqiujun|三秋[君菌]|盗书者|sharebooks4you|t\.me\/sharebooks|搬书匠|\bsobooks(?:\.cc|\.net|\.org)?\b|苦瓜书盘|鸠摩搜书|熊猫搜书|我的小书屋|知轩藏书|\bireadweek(?:\.com)?\b|(?<![每本下上])周读(?![一了过完书])|\b(?:z-lib\.|z-library|1lib\.)|掌门下山打酱油)/giu,
+      /(?:\bepubw\.com\b|kindlefere\.com|kindle\s*伴侣|bookfere\.com|sanqiu\.cc|sanqiujun|三秋[君菌]|盗书者|sharebooks4you|t\.me\/sharebooks|搬书匠|\bsobooks(?:\.cc|\.net|\.org)?\b|苦瓜书盘|鸠摩搜书|熊猫搜书|我的小书屋|知轩藏书|\bireadweek(?:\.com)?\b|(?<![每本下上])周读(?![一了过完书])|\b(?:z-lib\.|z-library|1lib\.)|掌门下山打酱油|\bcnepub\.com\b|\bepubbuilder\b)/giu,
   },
   {
     code: "TEXT_PIRACY_SITE",

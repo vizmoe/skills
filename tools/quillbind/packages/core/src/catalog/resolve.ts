@@ -444,7 +444,10 @@ export function readCatalogLock(source: string): CatalogLock {
     .strictObject({
       schemaVersion: z.literal(1),
       query: catalogQuerySchema,
-      providers: z.array(z.enum(catalogProviders)).min(1).max(8),
+      providers: z
+        .array(z.enum(catalogProviders))
+        .min(1)
+        .max(catalogProviders.length),
       requests: z.array(catalogRequestSchema).max(100),
       records: z.array(catalogEntrySchema).max(200),
       metadata: z.unknown(),

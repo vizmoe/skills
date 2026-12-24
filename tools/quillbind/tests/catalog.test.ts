@@ -5,10 +5,13 @@ import path from "node:path";
 import {
   catalogAddress,
   collectCatalog,
+  parseAppleBooks,
   parseCiniiJson,
   parseDoubanHtml,
   parseDoubanRexxarBook,
   parseDoubanRexxarSearch,
+  parseEsliteProduct,
+  parseEsliteSearch,
   parseGoogleBooks,
   parseLocSruMods,
   parseNdlOpenSearch,
@@ -19,7 +22,9 @@ import {
   parseWeReadSearch,
   readCatalogLock,
   resolveCatalog,
+  selectAppleBooksCountry,
   selectCatalogProviders,
+  upgradeAppleBooksCoverUrl,
 } from "../packages/core/src/catalog.js";
 import type {
   NovelFetcher,
@@ -295,40 +300,71 @@ describe("catalog provider parsers and routing", () => {
         isbn: jpIsbn,
         matchEvidence: evidence,
       }),
-    ).toEqual(["openbd", "ndl", "cinii", "openlibrary"]);
+    ).toEqual(["openbd", "ndl", "cinii", "apple-books", "openlibrary"]);
     expect(
       selectCatalogProviders({
         title: "静かな港",
         language: "ja",
         matchEvidence: evidence,
       }),
-    ).toEqual(["ndl", "cinii", "openlibrary"]);
+    ).toEqual(["ndl", "cinii", "apple-books", "openlibrary"]);
     expect(
       selectCatalogProviders({
         isbn: cnIsbn,
         matchEvidence: evidence,
       }),
-    ).toEqual(["douban", "openlibrary", "cinii", "loc", "ndl"]);
+    ).toEqual(["douban", "eslite", "openlibrary", "cinii", "loc", "ndl"]);
     expect(
       selectCatalogProviders({
         isbn: cnIsbn,
         title: "远岸灯火",
         matchEvidence: evidence,
       }),
-    ).toEqual(["douban", "weread", "openlibrary", "cinii", "loc", "ndl"]);
+    ).toEqual([
+      "douban",
+      "weread",
+      "eslite",
+      "openlibrary",
+      "cinii",
+      "loc",
+      "ndl",
+    ]);
     expect(
       selectCatalogProviders({
         isbn: twIsbn,
         matchEvidence: evidence,
       }),
-    ).toEqual(["douban", "openlibrary", "cinii", "loc", "ndl"]);
+    ).toEqual(["eslite", "douban", "openlibrary", "cinii", "loc", "ndl"]);
+    expect(
+      selectCatalogProviders({
+        title: "鬼地方",
+        language: "zh-Hant-TW",
+        matchEvidence: evidence,
+      }),
+    ).toEqual([
+      "eslite",
+      "douban",
+      "weread",
+      "openlibrary",
+      "cinii",
+      "loc",
+      "ndl",
+    ]);
     expect(
       selectCatalogProviders({
         title: "远岸灯火",
         language: "zh-Hans-CN",
         matchEvidence: evidence,
       }),
-    ).toEqual(["douban", "weread", "openlibrary", "cinii", "loc", "ndl"]);
+    ).toEqual([
+      "douban",
+      "weread",
+      "eslite",
+      "openlibrary",
+      "cinii",
+      "loc",
+      "ndl",
+    ]);
     expect(
       selectCatalogProviders({
         isbn: cnIsbn,
@@ -344,7 +380,7 @@ describe("catalog provider parsers and routing", () => {
         },
         { hasGoogleBooksKey: true },
       ),
-    ).toEqual(["loc", "openlibrary", "cinii", "google-books"]);
+    ).toEqual(["loc", "openlibrary", "apple-books", "cinii", "google-books"]);
   });
 
   it("parses openBD ONIX fields, roles, dates, and TextType 03 synopsis while ignoring TOC and bio", () => {
@@ -746,6 +782,243 @@ describe("catalog provider parsers and routing", () => {
       "https://weread.qq.com/web/bookDetail/epoch12345678",
     );
     expect(epochEntry?.date).toBeUndefined();
+  });
+
+  it("parses Eslite v2 search hits and v1 product JSON with roles, high-res cover, and clean verbatim synopsis", () => {
+    const searchHits = parseEsliteSearch({
+      hits: {
+        start: 0,
+        found: "2",
+        hit: [
+          {
+            id: "1001236652682063593002",
+            fields: {
+              name: "遠岸燈火",
+              sub_title: "海岸紀事",
+              original_name: "Distant Lights",
+              author: ["林海音"],
+              translator: "陳墨",
+              editor: "海風編輯部/ 編",
+              illustrator: "川邊彩",
+              manufacturer: ["大家出版"],
+              manufacturer_date: "09/05/2021 00:00:00",
+              isbn: twIsbn,
+              ean: twIsbn,
+              eslite_sn: "2682063593002",
+              is_ebook: false,
+              url: "https://www.eslite.com/product/1001236652682063593002",
+              product_photo_url:
+                "/upload/product/o/2682063593002/20210902095750915609.jpg",
+              description: "搜尋預覽簡介...",
+            },
+          },
+        ],
+      },
+    });
+    expect(searchHits).toHaveLength(1);
+    expect(searchHits[0].esliteSn).toBe("2682063593002");
+    expect(searchHits[0].isEbook).toBe(false);
+    expect(searchHits[0].entry).toMatchObject({
+      provider: "eslite",
+      recordId: "eslite:2682063593002",
+      recordUrl: "https://www.eslite.com/product/1001236652682063593002",
+      title: "遠岸燈火",
+      subtitle: "海岸紀事",
+      originalTitle: "Distant Lights",
+      contributors: [
+        { name: "林海音", role: "aut" },
+        { name: "陳墨", role: "trl" },
+        { name: "海風編輯部", role: "edt" },
+        { name: "川邊彩", role: "ill" },
+      ],
+      publisher: "大家出版",
+      date: "2021-09-05",
+      printIsbns: [twIsbn],
+      coverUrl:
+        "https://s.eslite.com/upload/product/o/2682063593002/20210902095750915609.jpg",
+    });
+
+    const product = parseEsliteProduct({
+      id: 8088818,
+      name: "遠岸燈火",
+      sub_title: "海岸紀事",
+      original_name: "Distant Lights",
+      author: "法蘭克．赫伯特",
+      translator: "蘇益群",
+      compiler: "海風編輯部/ 編",
+      painter: "川邊彩",
+      supplier: "大家出版",
+      manufacturer_date: "2021-09-05T00:00:00.000+08:00",
+      isbn13: twIsbn,
+      ean: "8667106527217",
+      eslite_sn: "2682063593002",
+      product_guid: "1001236652682063593002",
+      is_book: true,
+      is_ebook: false,
+      product_specifications: [
+        { name: "1:中文/繁體", tag_name: "語言", tag: "language" },
+      ],
+      photos: [
+        {
+          position: 2,
+          is_active: true,
+          original_path: "https://s.eslite.com/upload/product/o/back.jpg",
+        },
+        {
+          position: 1,
+          is_active: true,
+          large_path:
+            "https://s2.eslite.com/unsafe/fit-in/x900/s.eslite.com/upload/product/o/front.jpg",
+          original_path: "https://s.eslite.com/upload/product/o/front.jpg",
+        },
+      ],
+      descriptions: [
+        {
+          product_description_type_id: 7,
+          name: "產品目錄",
+          description: "<p>第一章 啟程</p>",
+        },
+        {
+          product_description_type_id: 2,
+          name: "內容簡介",
+          description:
+            '<div>第一段官方出版簡介。<br /><br />第二段官方出版簡介。</div><p><b>【迷誠品編輯推薦】<br />精選書單</b><a href="https://meet.eslite.com/tw/tc/article/1">點此閱讀</a></p><div><iframe src="https://youtube.com/embed/abc"></iframe></div>',
+        },
+        {
+          product_description_type_id: 6,
+          name: "作者介紹",
+          description: "<p>作者生平。</p>",
+        },
+      ],
+    });
+    expect(product).toMatchObject({
+      provider: "eslite",
+      recordId: "eslite:2682063593002",
+      recordUrl: "https://www.eslite.com/product/1001236652682063593002",
+      title: "遠岸燈火",
+      subtitle: "海岸紀事",
+      originalTitle: "Distant Lights",
+      contributors: [
+        { name: "法蘭克．赫伯特", role: "aut" },
+        { name: "蘇益群", role: "trl" },
+        { name: "海風編輯部", role: "edt" },
+        { name: "川邊彩", role: "ill" },
+      ],
+      publisher: "大家出版",
+      date: "2021-09-05",
+      printIsbns: [twIsbn],
+      electronicIsbns: [],
+      language: "zh-Hant",
+      description: "第一段官方出版簡介。\n\n第二段官方出版簡介。",
+      coverUrl: "https://s.eslite.com/upload/product/o/front.jpg",
+    });
+  });
+
+  it("parses Apple Books iTunes Search/Lookup JSON, selects regional storefront, and upgrades cover URLs", () => {
+    expect(
+      selectAppleBooksCountry({
+        title: "ノルウェイの森",
+        matchEvidence: evidence,
+      }),
+    ).toBe("jp");
+    expect(
+      selectAppleBooksCountry({ isbn: jpIsbn, matchEvidence: evidence }),
+    ).toBe("jp");
+    expect(
+      selectAppleBooksCountry({
+        title: "Dune",
+        language: "en-GB",
+        matchEvidence: evidence,
+      }),
+    ).toBe("gb");
+    expect(
+      selectAppleBooksCountry({ title: "Dune", matchEvidence: evidence }),
+    ).toBe("us");
+
+    expect(
+      upgradeAppleBooksCoverUrl(
+        "https://is1-ssl.mzstatic.com/image/thumb/Publication122/v4/85/70/2f/cover.jpg/100x100bb.jpg",
+      ),
+    ).toBe(
+      "https://is1-ssl.mzstatic.com/image/thumb/Publication122/v4/85/70/2f/cover.jpg/1200x1200bb.jpg",
+    );
+
+    const usEntries = parseAppleBooks(
+      {
+        resultCount: 2,
+        results: [
+          {
+            kind: "ebook",
+            trackId: 597944491,
+            trackName: "Systems in Practice",
+            artistName: "Mara Kleppmann & Chris Riccomini",
+            releaseDate: "2021-03-15T07:00:00Z",
+            trackViewUrl:
+              "https://books.apple.com/us/book/systems-in-practice/id597944491?uo=4",
+            artworkUrl100:
+              "https://is1-ssl.mzstatic.com/image/thumb/Publication122/v4/cover.jpg/100x100bb.jpg",
+            description:
+              "<b>An engineering treatise.</b><br /><br />Explores <i>durable</i> storage.",
+          },
+          {
+            kind: "audiobook",
+            trackId: 999999,
+            trackName: "Ignored Audio Edition",
+            artistName: "Mara Kleppmann",
+          },
+        ],
+      },
+      { country: "us", lookupIsbn: enIsbn },
+    );
+    expect(usEntries).toHaveLength(1);
+    expect(usEntries[0]).toMatchObject({
+      provider: "apple-books",
+      recordId: "apple-books:597944491",
+      recordUrl:
+        "https://books.apple.com/us/book/systems-in-practice/id597944491?uo=4",
+      title: "Systems in Practice",
+      contributors: [
+        { name: "Mara Kleppmann", role: "aut" },
+        { name: "Chris Riccomini", role: "aut" },
+      ],
+      date: "2021-03-15",
+      printIsbns: [enIsbn],
+      language: "en",
+      description: "An engineering treatise.\n\nExplores durable storage.",
+      coverUrl:
+        "https://is1-ssl.mzstatic.com/image/thumb/Publication122/v4/cover.jpg/1200x1200bb.jpg",
+    });
+
+    const jpEntries = parseAppleBooks(
+      {
+        resultCount: 1,
+        results: [
+          {
+            kind: "ebook",
+            trackId: 1444616580,
+            trackName: "静かな港",
+            artistName: "港花子",
+            releaseDate: "2023-05-12T13:02:55Z",
+            trackViewUrl: "https://books.apple.com/jp/book/id1444616580?uo=4",
+            artworkUrl60:
+              "https://is1-ssl.mzstatic.com/image/thumb/Publication118/v4/jp.jpg/60x60bb.jpg",
+            description: "灯台守の娘が故郷へ戻る物語。",
+          },
+        ],
+      },
+      { country: "jp" },
+    );
+    expect(jpEntries[0]).toMatchObject({
+      provider: "apple-books",
+      recordId: "apple-books:1444616580",
+      title: "静かな港",
+      contributors: [{ name: "港花子", role: "aut" }],
+      date: "2023-05-12",
+      language: "ja",
+      description: "灯台守の娘が故郷へ戻る物語。",
+      coverUrl:
+        "https://is1-ssl.mzstatic.com/image/thumb/Publication118/v4/jp.jpg/1200x1200bb.jpg",
+    });
   });
 });
 
@@ -1181,5 +1454,208 @@ describe("catalog collection, locks, security and CLI", () => {
       description: "微信读书完整出版简介。",
       provenance: { description: "weread" },
     });
+  });
+
+  it("collects Taiwan/HK metadata from Eslite and global/JP ebooks from Apple Books with SSRF allowlists", async () => {
+    expect(() =>
+      catalogAddress("eslite", "https://evil.example.com/api/v2/search"),
+    ).toThrow();
+    expect(() =>
+      catalogAddress("apple-books", "https://evil.example.com/search"),
+    ).toThrow();
+
+    const esliteUrls: string[] = [];
+    const esliteLock = await collectCatalog(
+      {
+        isbn: twIsbn,
+        providers: ["eslite"],
+        matchEvidence: evidence,
+      },
+      {
+        online: true,
+        fetcher: async ({ url }) => {
+          esliteUrls.push(url);
+          if (url.startsWith("https://athena.eslite.com/api/v2/search")) {
+            return response({
+              hits: {
+                start: 0,
+                found: "2",
+                hit: [
+                  {
+                    id: "ebook-hit",
+                    fields: {
+                      name: "遠岸燈火 (電子書)",
+                      isbn: twIsbn,
+                      eslite_sn: "2682063599999",
+                      is_ebook: true,
+                      author: ["林海音"],
+                      manufacturer: ["大家出版"],
+                      url: "https://www.eslite.com/product/ebook-hit",
+                    },
+                  },
+                  {
+                    id: "print-hit",
+                    fields: {
+                      name: "遠岸燈火",
+                      isbn: twIsbn,
+                      eslite_sn: "2682063593002",
+                      is_ebook: false,
+                      author: ["林海音"],
+                      translator: "陳墨",
+                      manufacturer: ["大家出版"],
+                      url: "https://www.eslite.com/product/print-hit",
+                    },
+                  },
+                ],
+              },
+            });
+          }
+          if (
+            url === "https://athena.eslite.com/api/v1/products/2682063593002"
+          ) {
+            return response({
+              name: "遠岸燈火",
+              author: "林海音",
+              translator: "陳墨",
+              supplier: "大家出版",
+              manufacturer_date: "2021-09-05T00:00:00.000+08:00",
+              isbn13: twIsbn,
+              eslite_sn: "2682063593002",
+              product_guid: "print-hit",
+              is_ebook: false,
+              product_specifications: [
+                { name: "1:中文/繁體", tag_name: "語言", tag: "language" },
+              ],
+              photos: [
+                {
+                  position: 1,
+                  is_active: true,
+                  original_path: "https://s.eslite.com/upload/product/o/tw.jpg",
+                },
+              ],
+              descriptions: [
+                {
+                  product_description_type_id: 2,
+                  name: "內容簡介",
+                  description: "<p>誠品完整繁體出版簡介。</p>",
+                },
+              ],
+            });
+          }
+          return response({}, "application/json", 404);
+        },
+      },
+    );
+    expect(esliteUrls).toContain(
+      "https://athena.eslite.com/api/v1/products/2682063593002",
+    );
+    expect(esliteLock.metadata).toMatchObject({
+      title: "遠岸燈火",
+      contributors: [
+        { name: "林海音", role: "aut" },
+        { name: "陳墨", role: "trl" },
+      ],
+      publisher: "大家出版",
+      date: "2021-09-05",
+      printIsbn: twIsbn,
+      language: "zh-Hant",
+      description: "誠品完整繁體出版簡介。",
+      coverUrl: "https://s.eslite.com/upload/product/o/tw.jpg",
+      provenance: { title: "eslite", description: "eslite" },
+    });
+    expect(readCatalogLock(JSON.stringify(esliteLock))).toEqual(esliteLock);
+
+    const appleEnLock = await collectCatalog(
+      {
+        title: "Dune",
+        author: "Frank Herbert",
+        language: "en",
+        providers: ["apple-books"],
+        matchEvidence: evidence,
+      },
+      {
+        online: true,
+        fetcher: async () =>
+          response({
+            resultCount: 2,
+            results: [
+              {
+                kind: "ebook",
+                trackId: 597944491,
+                trackName: "Dune",
+                artistName: "Frank Herbert",
+                releaseDate: "1975-09-01T07:00:00Z",
+                trackViewUrl:
+                  "https://books.apple.com/us/book/dune/id597944491",
+                artworkUrl100:
+                  "https://is1-ssl.mzstatic.com/image/thumb/dune.jpg/100x100bb.jpg",
+                description: "Original Dune synopsis.",
+              },
+              {
+                kind: "ebook",
+                trackId: 1500880281,
+                trackName: "DUNE: The Graphic Novel, Book 1: Dune",
+                artistName: "Frank Herbert, Brian Herbert & Bill Sienkiewicz",
+                releaseDate: "2020-11-24T08:00:00Z",
+                trackViewUrl:
+                  "https://books.apple.com/us/book/dune-graphic/id1500880281",
+                description: "Graphic novel adaptation.",
+              },
+            ],
+          }),
+      },
+    );
+    expect(appleEnLock.records).toHaveLength(1);
+    expect(appleEnLock.diagnostics).toEqual([]);
+    expect(appleEnLock.metadata.contributors).toEqual([
+      { name: "Frank Herbert", role: "aut" },
+    ]);
+
+    const appleUrls: string[] = [];
+    const appleJpLock = await collectCatalog(
+      {
+        title: "静かな港",
+        author: "港花子",
+        language: "ja",
+        providers: ["apple-books"],
+        matchEvidence: evidence,
+      },
+      {
+        online: true,
+        fetcher: async ({ url }) => {
+          appleUrls.push(url);
+          return response({
+            resultCount: 1,
+            results: [
+              {
+                kind: "ebook",
+                trackId: 1444616580,
+                trackName: "静かな港",
+                artistName: "港花子",
+                releaseDate: "2023-05-12T07:00:00Z",
+                trackViewUrl:
+                  "https://books.apple.com/jp/book/id1444616580?uo=4",
+                artworkUrl100:
+                  "https://is1-ssl.mzstatic.com/image/thumb/jp.jpg/100x100bb.jpg",
+                description: "公式の日本語電子書籍あらすじ。",
+              },
+            ],
+          });
+        },
+      },
+    );
+    expect(appleUrls[0]).toContain("country=jp");
+    expect(appleUrls[0]).toContain("media=ebook");
+    expect(appleJpLock.metadata).toMatchObject({
+      title: "静かな港",
+      contributors: [{ name: "港花子", role: "aut" }],
+      date: "2023-05-12",
+      language: "ja",
+      description: "公式の日本語電子書籍あらすじ。",
+      coverUrl:
+        "https://is1-ssl.mzstatic.com/image/thumb/jp.jpg/1200x1200bb.jpg",
+      provenance: { description: "apple-books" },
+    });
+    expect(readCatalogLock(JSON.stringify(appleJpLock))).toEqual(appleJpLock);
   });
 });

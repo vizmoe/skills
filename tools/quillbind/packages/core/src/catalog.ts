@@ -14,10 +14,13 @@ export {
 export {
   cleanCatalogPerson,
   extractWeReadDetailHash,
+  parseAppleBooks,
   parseCiniiJson,
   parseDoubanHtml,
   parseDoubanRexxarBook,
   parseDoubanRexxarSearch,
+  parseEsliteProduct,
+  parseEsliteSearch,
   parseGoogleBooks,
   parseLocSruMods,
   parseNdlOpenSearch,
@@ -27,8 +30,12 @@ export {
   parseWeReadBookInfo,
   parseWeReadDetailHtml,
   parseWeReadSearch,
+  selectAppleBooksCountry,
+  upgradeAppleBooksCoverUrl,
   upgradeWeReadCoverUrl,
   wereadCoverCandidateUrls,
+  type AppleBooksCountry,
+  type EsliteSearchHit,
 } from "./catalog-parse.js";
 export type { CatalogOptions } from "./catalog/providers.js";
 export {

@@ -11,6 +11,8 @@ const text = z.string().trim().min(1).max(100000);
 export const catalogProviders = [
   "douban",
   "weread",
+  "eslite",
+  "apple-books",
   "openbd",
   "ndl",
   "cinii",
@@ -23,6 +25,8 @@ export type CatalogProvider = (typeof catalogProviders)[number];
 export const catalogProviderNames: Record<CatalogProvider, string> = {
   douban: "Douban Books",
   weread: "WeRead",
+  eslite: "Eslite Bookstore",
+  "apple-books": "Apple Books",
   openbd: "openBD",
   ndl: "National Diet Library Search",
   cinii: "CiNii Books",
@@ -34,6 +38,8 @@ export const catalogProviderNames: Record<CatalogProvider, string> = {
 export const catalogHosts: Record<CatalogProvider, readonly string[]> = {
   douban: ["book.douban.com", "m.douban.com"],
   weread: ["weread.qq.com"],
+  eslite: ["athena.eslite.com"],
+  "apple-books": ["itunes.apple.com"],
   openbd: ["api.openbd.jp"],
   ndl: ["ndlsearch.ndl.go.jp"],
   cinii: ["ci.nii.ac.jp"],
@@ -56,7 +62,11 @@ export const catalogQuerySchema = z
         "Invalid language",
       )
       .optional(),
-    providers: z.array(z.enum(catalogProviders)).min(1).max(8).optional(),
+    providers: z
+      .array(z.enum(catalogProviders))
+      .min(1)
+      .max(catalogProviders.length)
+      .optional(),
     matchEvidence: z.array(text).min(1).max(20),
   })
   .refine(
@@ -140,8 +150,13 @@ export interface CatalogLock {
   digest: string;
 }
 
+const isMainlandChineseIsbn = (isbn: string) => isbn.startsWith("9787");
+const isTwHkChineseIsbn = (isbn: string) =>
+  /^(?:978957|978986|978626|978962|978988)/.test(isbn);
 const isChineseIsbn = (isbn: string) =>
-  /^(?:9787|978957|978986|978626|978962|978988)/.test(isbn);
+  isMainlandChineseIsbn(isbn) || isTwHkChineseIsbn(isbn);
+const isTwHkLanguage = (language: string | undefined) =>
+  Boolean(language && /^zh-(?:hant(?:-[a-z]{2})?|tw|hk|mo)$/i.test(language));
 const isJapaneseIsbn = (isbn: string) => isbn.startsWith("9784");
 
 export function selectCatalogProviders(
@@ -166,18 +181,22 @@ export function selectCatalogProviders(
     language?.startsWith("ja-")
   ) {
     selected = isbn
-      ? ["openbd", "ndl", "cinii", "openlibrary"]
-      : ["ndl", "cinii", "openlibrary"];
+      ? ["openbd", "ndl", "cinii", "apple-books", "openlibrary"]
+      : ["ndl", "cinii", "apple-books", "openlibrary"];
+  } else if ((isbn && isTwHkChineseIsbn(isbn)) || isTwHkLanguage(language)) {
+    selected = query.title
+      ? ["eslite", "douban", "weread", "openlibrary", "cinii", "loc", "ndl"]
+      : ["eslite", "douban", "openlibrary", "cinii", "loc", "ndl"];
   } else if (
     (isbn && isChineseIsbn(isbn)) ||
     language === "zh" ||
     language?.startsWith("zh-")
   ) {
     selected = query.title
-      ? ["douban", "weread", "openlibrary", "cinii", "loc", "ndl"]
-      : ["douban", "openlibrary", "cinii", "loc", "ndl"];
+      ? ["douban", "weread", "eslite", "openlibrary", "cinii", "loc", "ndl"]
+      : ["douban", "eslite", "openlibrary", "cinii", "loc", "ndl"];
   } else {
-    selected = ["loc", "openlibrary", "cinii"];
+    selected = ["loc", "openlibrary", "apple-books", "cinii"];
   }
   if (options.hasGoogleBooksKey && !selected.includes("google-books"))
     selected.push("google-books");

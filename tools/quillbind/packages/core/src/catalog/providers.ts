@@ -15,12 +15,18 @@ import {
 import { checkAbort, fail } from "../errors.js";
 import { sha256 } from "../hash.js";
 import { fetchNovel, type NovelFetcher } from "../novel-http.js";
+import { parseAppleBooks, selectAppleBooksCountry } from "./apple-books.js";
 import { parseCiniiJson } from "./cinii.js";
 import {
   parseDoubanHtml,
   parseDoubanRexxarBook,
   parseDoubanRexxarSearch,
 } from "./douban.js";
+import {
+  parseEsliteProduct,
+  parseEsliteSearch,
+  type EsliteSearchHit,
+} from "./eslite.js";
 import { parseGoogleBooks } from "./google-books.js";
 import { parseLocSruMods } from "./loc.js";
 import { parseNdlOpenSearch } from "./ndl.js";
@@ -483,6 +489,139 @@ async function queryWeRead(
   return entries;
 }
 
+function titleMatchesExact(
+  candidateTitle: string,
+  wantedTitle: string,
+): boolean {
+  const wanted = comparable(wantedTitle);
+  const candidate = comparable(candidateTitle);
+  return Boolean(wanted && candidate && candidate === wanted);
+}
+
+function selectEsliteTargets(
+  hits: EsliteSearchHit[],
+  query: CatalogQuery,
+): EsliteSearchHit[] {
+  if (query.isbn) {
+    const matched = hits.filter(
+      (hit) =>
+        hit.entry.printIsbns.includes(query.isbn!) ||
+        hit.entry.electronicIsbns.includes(query.isbn!),
+    );
+    const printMatched = matched.filter((hit) => !hit.isEbook);
+    return (printMatched.length ? printMatched : matched).slice(0, 2);
+  }
+  const exact = query.title
+    ? hits.filter((hit) => titleMatchesExact(hit.entry.title, query.title!))
+    : [];
+  const preferred = exact.length
+    ? exact
+    : query.title
+      ? hits.filter((hit) => titleMatchesPrefix(hit.entry.title, query.title!))
+      : hits;
+  const pool = [...(preferred.length ? preferred : hits)].sort(
+    (a, b) => Number(a.isEbook) - Number(b.isEbook),
+  );
+  return pool.slice(0, 3);
+}
+
+async function queryEslite(
+  query: CatalogQuery,
+  options: CatalogOptions,
+  requests: CatalogRequestRecord[],
+): Promise<CatalogEntry[]> {
+  const term =
+    query.isbn ?? [query.title, query.author].filter(Boolean).join(" ");
+  if (!term) return [];
+  const searchUrl = new URL("https://athena.eslite.com/api/v2/search");
+  searchUrl.searchParams.set("q", term);
+  const { response } = await requestCatalog(
+    "eslite",
+    searchUrl.href,
+    "application/json",
+    options,
+    requests,
+  );
+  if (response.status !== 200)
+    fail("CATALOG_HTTP", `Eslite returned HTTP ${response.status}`);
+  const hits = parseEsliteSearch(parseJsonBody("eslite", response.bytes));
+  const targets = selectEsliteTargets(hits, query);
+  const entries: CatalogEntry[] = [];
+  for (const hit of targets) {
+    const detailUrl = `https://athena.eslite.com/api/v1/products/${hit.esliteSn}`;
+    const { response: detailRes } = await requestCatalog(
+      "eslite",
+      detailUrl,
+      "application/json",
+      options,
+      requests,
+    );
+    if (detailRes.status === 200) {
+      const enriched = parseEsliteProduct(
+        parseJsonBody("eslite", detailRes.bytes),
+        hit.entry.recordUrl,
+      );
+      if (enriched) {
+        entries.push(enriched);
+        continue;
+      }
+    }
+    entries.push(hit.entry);
+  }
+  return entries;
+}
+
+async function queryAppleBooks(
+  query: CatalogQuery,
+  options: CatalogOptions,
+  requests: CatalogRequestRecord[],
+): Promise<CatalogEntry[]> {
+  const country = selectAppleBooksCountry(query);
+  if (query.isbn) {
+    const lookupUrl = new URL("https://itunes.apple.com/lookup");
+    lookupUrl.searchParams.set("isbn", query.isbn);
+    lookupUrl.searchParams.set("country", country);
+    const { response } = await requestCatalog(
+      "apple-books",
+      lookupUrl.href,
+      "application/json",
+      options,
+      requests,
+    );
+    if (response.status !== 200)
+      fail("CATALOG_HTTP", `Apple Books returned HTTP ${response.status}`);
+    return parseAppleBooks(parseJsonBody("apple-books", response.bytes), {
+      country,
+      lookupIsbn: query.isbn,
+    });
+  }
+  const term = [query.title, query.author].filter(Boolean).join(" ");
+  if (!term) return [];
+  const searchUrl = new URL("https://itunes.apple.com/search");
+  searchUrl.searchParams.set("media", "ebook");
+  searchUrl.searchParams.set("country", country);
+  searchUrl.searchParams.set("limit", "10");
+  searchUrl.searchParams.set("term", term);
+  const { response } = await requestCatalog(
+    "apple-books",
+    searchUrl.href,
+    "application/json",
+    options,
+    requests,
+  );
+  if (response.status !== 200)
+    fail("CATALOG_HTTP", `Apple Books returned HTTP ${response.status}`);
+  const entries = parseAppleBooks(
+    parseJsonBody("apple-books", response.bytes),
+    { country },
+  );
+  if (!query.title) return entries;
+  const exact = entries.filter((entry) =>
+    titleMatchesExact(entry.title, query.title!),
+  );
+  return exact.length ? exact : entries;
+}
+
 export async function queryProvider(
   provider: CatalogProvider,
   query: CatalogQuery,
@@ -494,6 +633,10 @@ export async function queryProvider(
       return queryDouban(query, options, requests);
     case "weread":
       return queryWeRead(query, options, requests);
+    case "eslite":
+      return queryEslite(query, options, requests);
+    case "apple-books":
+      return queryAppleBooks(query, options, requests);
     case "openbd":
       return queryOpenBd(query, options, requests);
     case "ndl":

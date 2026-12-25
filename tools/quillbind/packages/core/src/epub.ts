@@ -9,9 +9,30 @@ import type { EpubInspection, ManifestItem } from "./epub-types.js";
 
 export type { ManifestItem, EpubInspection } from "./epub-types.js";
 
+export interface InspectOptions {
+  skipDocuments?: boolean;
+  stripBom?: boolean;
+  skipRemoteResources?: boolean;
+}
+
+function decodeXmlBytes(bytes: Uint8Array, stripBom?: boolean): string {
+  const text = Buffer.from(bytes).toString("utf8");
+  return stripBom ? text.replace(/^\uFEFF/u, "") : text;
+}
+
+function isErrorCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === code
+  );
+}
+
 function parseManifestDocuments(
   manifest: ManifestItem[],
   entries: Map<string, ZipEntry>,
+  stripBom?: boolean,
 ): Map<string, XmlDocument> {
   const documents = new Map<string, XmlDocument>();
   for (const item of manifest) {
@@ -23,7 +44,10 @@ function parseManifestDocuments(
     ) {
       documents.set(
         item.path,
-        contentXml(entries.get(item.path)!.bytes.toString(), item.path),
+        contentXml(
+          decodeXmlBytes(entries.get(item.path)!.bytes, stripBom),
+          item.path,
+        ),
       );
     }
   }
@@ -43,10 +67,16 @@ function isFixedLayoutPackage(packageDocument: XmlDocument): boolean {
   );
 }
 
-function hasUnsupportedEncryption(entries: Map<string, ZipEntry>): boolean {
+function hasUnsupportedEncryption(
+  entries: Map<string, ZipEntry>,
+  stripBom?: boolean,
+): boolean {
   const encryptionEntry = entries.get("META-INF/encryption.xml");
   if (!encryptionEntry) return false;
-  const encryption = xml(encryptionEntry.bytes.toString(), "encryption.xml");
+  const encryption = xml(
+    decodeXmlBytes(encryptionEntry.bytes, stripBom),
+    "encryption.xml",
+  );
   const methods = elements(encryption, "EncryptionMethod").map((el) =>
     attr(el, "Algorithm"),
   );
@@ -63,6 +93,7 @@ function detectUnsupportedFeatures(params: {
   manifest: ManifestItem[];
   documents: Map<string, XmlDocument>;
   skipDocuments?: boolean;
+  stripBom?: boolean;
 }): string[] {
   const unsupported: string[] = [];
   if (params.rootfileCount > 1) unsupported.push("multiple-renditions");
@@ -76,7 +107,7 @@ function detectUnsupportedFeatures(params: {
     }).length
   )
     unsupported.push("interactive-content");
-  if (hasUnsupportedEncryption(params.entries))
+  if (hasUnsupportedEncryption(params.entries, params.stripBom))
     unsupported.push("encrypted-content");
   return unsupported;
 }
@@ -84,12 +115,12 @@ function detectUnsupportedFeatures(params: {
 export function inspectEntries(
   bytes: Uint8Array,
   entries: Map<string, ZipEntry>,
-  options: { skipDocuments?: boolean } = {},
+  options: InspectOptions = {},
 ): EpubInspection {
   const container = entries.get("META-INF/container.xml");
   if (!container) fail("OCF_CONTAINER", "Missing container.xml");
   const rootfiles = elements(
-    xml(container.bytes.toString(), "container.xml"),
+    xml(decodeXmlBytes(container.bytes, options.stripBom), "container.xml"),
     "rootfile",
     NS.container,
   );
@@ -97,20 +128,39 @@ export function inspectEntries(
   const packagePath = attr(rootfiles[0], "full-path");
   const packageEntry = entries.get(packagePath);
   if (!packageEntry) fail("OPF_MISSING", "Package rootfile does not exist");
-  const packageDocument = xml(packageEntry.bytes.toString(), packagePath);
-  const manifest = elements(packageDocument, "item", NS.opf).map((el) => ({
-    id: attr(el, "id"),
-    href: attr(el, "href"),
-    path: localTarget(packagePath, attr(el, "href")).path,
-    mediaType: attr(el, "media-type"),
-    properties: attr(el, "properties").split(/\s+/).filter(Boolean),
-  }));
+  const packageDocument = xml(
+    decodeXmlBytes(packageEntry.bytes, options.stripBom),
+    packagePath,
+  );
+  const manifest: ManifestItem[] = [];
+  for (const el of elements(packageDocument, "item", NS.opf)) {
+    const href = attr(el, "href");
+    let resolvedPath: string;
+    try {
+      resolvedPath = localTarget(packagePath, href).path;
+    } catch (error) {
+      if (
+        options.skipRemoteResources &&
+        isErrorCode(error, "REMOTE_RESOURCE")
+      ) {
+        continue;
+      }
+      throw error;
+    }
+    manifest.push({
+      id: attr(el, "id"),
+      href,
+      path: resolvedPath,
+      mediaType: attr(el, "media-type"),
+      properties: attr(el, "properties").split(/\s+/).filter(Boolean),
+    });
+  }
   const spine = elements(packageDocument, "itemref", NS.opf).map((el) =>
     attr(el, "idref"),
   );
   const documents = options.skipDocuments
     ? new Map<string, XmlDocument>()
-    : parseManifestDocuments(manifest, entries);
+    : parseManifestDocuments(manifest, entries, options.stripBom);
   const unsupported = detectUnsupportedFeatures({
     rootfileCount: rootfiles.length,
     packageDocument,
@@ -118,6 +168,7 @@ export function inspectEntries(
     manifest,
     documents,
     skipDocuments: options.skipDocuments,
+    stripBom: options.stripBom,
   });
   return {
     sha256: sha256(bytes),
@@ -138,7 +189,8 @@ export function inspectEntries(
 export function inspectBytes(
   bytes: Uint8Array,
   strict = false,
+  options: InspectOptions = {},
 ): EpubInspection {
   const entries = unpack(bytes, { strictOcf: strict });
-  return inspectEntries(bytes, entries);
+  return inspectEntries(bytes, entries, options);
 }

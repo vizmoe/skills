@@ -18,6 +18,7 @@ export {
   normalizeDate,
   normalizeIsbn,
   normalizeLanguage,
+  normalizeSubtitleColon,
   seriesPosition,
   type CleanedDescription,
   type CleanedTitle,

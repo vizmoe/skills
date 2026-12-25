@@ -8,6 +8,11 @@ import {
   auditOpfTranslatorsForSingleOutput,
   auditTranslatorDisposition,
 } from "./audit-translators.ts";
+import {
+  auditStandaloneOpfSubtitles,
+  auditSubtitleDisposition,
+  extractLockSubtitles,
+} from "./audit-subtitles.ts";
 
 /**
  * PRC-only Simplified Chinese characters verified to have zero overlap with
@@ -47,6 +52,29 @@ function hasDeclaredItemSeries(item: Record<string, unknown>): boolean {
     object(item.series) &&
     typeof item.series.name === "string" &&
     Boolean(item.series.name.trim())
+  );
+}
+
+function isSeriesOutput(
+  opf: EpubOpfSummary,
+  outputPath: string,
+  item: Record<string, unknown>,
+): boolean {
+  const filenameStem = path
+    .basename(outputPath, path.extname(outputPath))
+    .normalize("NFC")
+    .trim();
+  const opfTitle = (opf.titles[0] ?? "").normalize("NFC").trim();
+  const hasNamingPlan =
+    Boolean(item.namingPlan) ||
+    typeof item.namingBasis === "string" ||
+    (object(item.naming) && typeof item.naming.basis === "string");
+  return (
+    SERIES_STEM_RE.test(filenameStem) ||
+    SERIES_STEM_RE.test(opfTitle) ||
+    opf.series.length > 0 ||
+    hasDeclaredItemSeries(item) ||
+    hasNamingPlan
   );
 }
 
@@ -480,7 +508,16 @@ export async function auditItemOutputEpubs(
     auditDeclaredTranslators(item, label);
   const { issues: dispositionIssues, hasValidDisposition } =
     auditTranslatorDisposition(item, label, bibRules);
-  issues.push(...declaredTrlIssues, ...dispositionIssues);
+  const {
+    issues: subtitleDispositionIssues,
+    hasValidDisposition: hasValidSubtitleDisposition,
+  } = auditSubtitleDisposition(item, label, bibRules);
+  const lockSubtitles = await extractLockSubtitles(item);
+  issues.push(
+    ...declaredTrlIssues,
+    ...dispositionIssues,
+    ...subtitleDispositionIssues,
+  );
 
   const isMultiOutput = outputPaths.length > 1;
   const inspectedCreditUnion = new Set<string>();
@@ -492,6 +529,18 @@ export async function auditItemOutputEpubs(
     if (!opf) continue;
     inspectedCount += 1;
     issues.push(...auditOpfSeriesTitle(opf, outputPath, item, label));
+    if (!isSeriesOutput(opf, outputPath, item)) {
+      issues.push(
+        ...(await auditStandaloneOpfSubtitles({
+          opf,
+          outputPath,
+          lockSubtitles,
+          hasValidDisposition: hasValidSubtitleDisposition,
+          item,
+          label,
+        })),
+      );
+    }
     const coverIssues = [
       ...auditOpfCoverDeclarations(opf, outputPath, label),
       ...auditOpfCoverDimensions(opf, outputPath, item, label),

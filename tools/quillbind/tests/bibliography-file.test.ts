@@ -826,3 +826,48 @@ it("detects secondary contributor roles in dc:creator and migrates them cleanly 
     [],
   );
 });
+
+it("audits standalone subtitle colon formatting without mangling numerals or URLs", async () => {
+  const cjkBad = await book((_, metadata) => {
+    metadata.getElementsByTagNameNS(NS.dc, "title")[0].textContent =
+      "人类简史: 从动物到上帝";
+  });
+  const cjkPlan = auditBibliography(cjkBad.bytes, { modified });
+  expect(cjkPlan.findings).toEqual([
+    expect.objectContaining({
+      target: "title/0",
+      rule: "title-subtitle-colon",
+      before: "人类简史: 从动物到上帝",
+      proposed: { action: "replace", value: "人类简史：从动物到上帝" },
+    }),
+  ]);
+
+  const latinBad = await book((_, metadata) => {
+    metadata.getElementsByTagNameNS(NS.dc, "title")[0].textContent =
+      "Sapiens：A Brief History";
+  });
+  const latinPlan = auditBibliography(latinBad.bytes, { modified });
+  expect(latinPlan.findings).toEqual([
+    expect.objectContaining({
+      target: "title/0",
+      rule: "title-subtitle-colon",
+      before: "Sapiens：A Brief History",
+      proposed: { action: "replace", value: "Sapiens: A Brief History" },
+    }),
+  ]);
+
+  const safeTitles = [
+    "人类简史：从动物到上帝",
+    "Sapiens: A Brief History",
+    "中国近代史 1924:1949",
+    "比例 1:1 的世界",
+    "参考 https://example.com:8080/book",
+    "Guide to https://example.com:8080",
+  ];
+  for (const title of safeTitles) {
+    const clean = await book((_, metadata) => {
+      metadata.getElementsByTagNameNS(NS.dc, "title")[0].textContent = title;
+    });
+    expect(auditBibliography(clean.bytes, { modified }).findings).toEqual([]);
+  }
+});

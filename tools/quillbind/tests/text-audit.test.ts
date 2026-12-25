@@ -405,4 +405,69 @@ describe("EPUB prose text audit (audit-text)", () => {
     expect(cliHuman.stderr).toContain("Text audit: FAIL");
     expect(cliHuman.stderr).toContain("QUOTE_EDGE_ORPHAN");
   });
+
+  it("still scans prose paragraphs with body classes like chapter-text, part-body, scene-text, and author-note", async () => {
+    const dir = await makeTempDir("quillbind-text-body-classes-");
+    const epubPath = path.join(dir, "body-classes.epub");
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes([
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: [
+            `<p class="chapter-text">她说：“这是第一句，</p>`,
+            `<p class="chapter-text">这是第二句。”</p>`,
+            `<p class="part-body">正文中意外出现了孤立前引号。“</p>`,
+            `<p class="scene-text">真的吗？”</p>`,
+            `<p class="author-note">作者按语里也出现了逗号断行，</p>`,
+            `<p class="author-note">不应该被静默跳过。</p>`,
+            `<p class="chapter-num">第一章</p>`,
+            `<p class="scene-break">* * *</p>`,
+            `<p class="author">张三，</p>`,
+          ].join("\n"),
+        },
+      ]),
+    );
+
+    const report = await auditEpubText(epubPath);
+    expect(report.summary.paragraphsScanned).toBe(6);
+    expect(report.summary.highCount).toBe(3);
+    expect(report.findings.map((f) => f.code)).toEqual([
+      "QUOTE_UNBALANCED_PAIR",
+      "QUOTE_EDGE_ORPHAN",
+      "COMMA_TRAILING_BREAK",
+    ]);
+  });
+
+  it("scans inline 注N: footnotes exclusively in scanFootnotes without double-counting or duplicate prose findings", async () => {
+    const dir = await makeTempDir("quillbind-text-inline-fn-");
+    const epubPath = path.join(dir, "inline-fn.epub");
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes([
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: [
+            `<p>正文正常结束。</p>`,
+            `<p>注1: 一条被截断且带未闭合引号的注释“土壇場まで行かないと</p>`,
+            `<p>紧跟其后的另一段正文结束了。”</p>`,
+            `<p>注2: 另一条截断于逗号的注释，</p>`,
+            `<p>正文最后一句正常结束。</p>`,
+          ].join("\n"),
+        },
+      ]),
+    );
+
+    const report = await auditEpubText(epubPath);
+    expect(report.summary.paragraphsScanned).toBe(5);
+    expect(report.summary.highCount).toBe(2);
+    expect(report.findings.map((f) => f.code)).toEqual([
+      "FOOTNOTE_UNCLOSED_TAIL",
+      "FOOTNOTE_UNCLOSED_TAIL",
+    ]);
+  });
 });

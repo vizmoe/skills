@@ -121,7 +121,7 @@ const NON_PROSE_ANCESTORS = new Set([
 ]);
 
 const NON_PROSE_CLASS_RE =
-  /(?:^|[-_\s])(?:poem|verse|poetry|waka|haiku|lyric|song|caption|figcaption|toc|index|biblio|bibliography|copyright|colophon|signature|author|date|title|subtitle|heading|head|chapter|part|scene)(?:[-_\s]|$)/i;
+  /(?:^|\s)(?:author|date|head|chapter|part|scene)(?:\s|$)|(?:^|[-_\s])(?:poem|verse|poetry|waka|haiku|lyric|song|caption|figcaption|toc|index|biblio|bibliography|copyright|colophon|signature|title|subtitle|heading|chapter-num(?:ber)?|part-num(?:ber)?|scene-break|section-break)(?:[-_\s]|$)/i;
 
 const VERSE_CONTAINER_CLASS_RE =
   /(?:^|[-_\s])(?:poem|verse|poetry|waka|haiku|lyric|song|epigraph)(?:[-_\s]|$)/i;
@@ -464,7 +464,7 @@ function scanProseParagraphs(
   for (const p of elements(body, "p")) {
     if (isNonProseParagraph(p)) continue;
     const text = normalizeInlineText(extractText(p, false));
-    if (!text) continue;
+    if (!text || FOOTNOTE_PREFIX_RE.test(text)) continue;
     const textNoSup = normalizeInlineText(extractText(p, true));
     paragraphs.push({ element: p, parent: p.parentNode, text, textNoSup });
   }
@@ -546,7 +546,14 @@ function isFootnoteCandidate(
 function hasClosingQuoteInNextSibling(
   el: Element,
   family: QuoteFamily,
+  inNotesDoc: boolean,
 ): boolean {
+  const inContainer = hasAncestor(
+    el,
+    (ancestor) =>
+      isFootnoteContainerElement(ancestor) || isNotesSectionElement(ancestor),
+  );
+  if (!inContainer && !inNotesDoc) return false;
   let cur: Node | null = el.nextSibling;
   while (cur) {
     if (cur.nodeType === 1) {
@@ -555,6 +562,7 @@ function hasClosingQuoteInNextSibling(
         cur = cur.nextSibling;
         continue;
       }
+      if (FOOTNOTE_PREFIX_RE.test(nextText)) return false;
       return (
         countChar(nextText, family.close) > countChar(nextText, family.open)
       );
@@ -598,7 +606,7 @@ function scanFootnotes(
     if (text.length < 6) continue;
 
     const unclosed = hasUnclosedQuote(text);
-    if (unclosed && !hasClosingQuoteInNextSibling(el, unclosed)) {
+    if (unclosed && !hasClosingQuoteInNextSibling(el, unclosed, inNotesDoc)) {
       findings.push({
         code: "FOOTNOTE_UNCLOSED_TAIL",
         severity: "high",

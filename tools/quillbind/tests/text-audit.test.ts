@@ -1,0 +1,473 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { auditEpubText } from "../packages/core/src/text-audit.js";
+import { sha256 } from "../packages/core/src/hash.js";
+import { packArchive } from "../packages/core/src/zip.js";
+import { runCli } from "../packages/cli/src/runner.js";
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(
+    tempDirs
+      .splice(0)
+      .map((dir) => fs.rm(dir, { recursive: true, force: true })),
+  );
+});
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+interface TestDoc {
+  id: string;
+  href: string;
+  title: string;
+  body: string;
+  properties?: string;
+  epubType?: string;
+  inSpine?: boolean;
+}
+
+function buildEpubBytes(docs: TestDoc[]): Uint8Array {
+  const manifestItems = docs.map((d) => {
+    const props = d.properties ? ` properties="${d.properties}"` : "";
+    return `<item id="${d.id}" href="${d.href}" media-type="application/xhtml+xml"${props}/>`;
+  });
+  const spineItems = docs
+    .filter((d) => d.inSpine !== false)
+    .map((d) => `<itemref idref="${d.id}"/>`);
+
+  const files: Array<{ name: string; data: string }> = [
+    { name: "mimetype", data: "application/epub+zip" },
+    {
+      name: "META-INF/container.xml",
+      data: `<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`,
+    },
+    {
+      name: "EPUB/package.opf",
+      data: `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:00000000-0000-4000-8000-000000000285</dc:identifier>
+    <dc:title>文本审计测试</dc:title>
+    <dc:language>zh-CN</dc:language>
+    <meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>
+  </metadata>
+  <manifest>${manifestItems.join("\n")}</manifest>
+  <spine>${spineItems.join("\n")}</spine>
+</package>`,
+    },
+  ];
+
+  for (const d of docs) {
+    const bodyAttr = d.epubType ? ` epub:type="${d.epubType}"` : "";
+    files.push({
+      name: `EPUB/${d.href}`,
+      data: `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN">
+<head><title>${d.title}</title></head>
+<body${bodyAttr}>${d.body}</body>
+</html>`,
+    });
+  }
+
+  return packArchive(
+    new Map(files.map((f) => [f.name, Buffer.from(f.data, "utf8")])),
+    0,
+  );
+}
+
+async function execCli(argv: string[]) {
+  let stdout = "";
+  let stderr = "";
+  const code = await runCli(argv, {
+    stdout: (chunk) => {
+      stdout += chunk;
+    },
+    stderr: (chunk) => {
+      stderr += chunk;
+    },
+    signal: new AbortController().signal,
+  });
+  return { code, stdout, stderr };
+}
+
+describe("EPUB prose text audit (audit-text)", () => {
+  it("detects QUOTE_EDGE_ORPHAN for “”, 「」, and 『』 edge quotes", async () => {
+    const dir = await makeTempDir("quillbind-text-orphan-");
+    const epubPath = path.join(dir, "orphan.epub");
+    const bytes = buildEpubBytes([
+      {
+        id: "ch1",
+        href: "ch1.xhtml",
+        title: "第一章",
+        body: [
+          `<p>我一时语塞，不习惯这样的交谈。“</p>`,
+          `<p>像我这样的？什么？”</p>`,
+          `<p>“嗯。”七美皱着眉点头，“他是想挖苦你啦。</p>`,
+          `<p>”我“嗯”了一声，把皮夹塞进口袋。</p>`,
+          `<p>窓の外は静かだった。「</p>`,
+          `<p>もう夜ですね」と言った。</p>`,
+          `<p>彼は笑った。</p>`,
+          `<p>』とその声は響いた。</p>`,
+        ].join("\n"),
+      },
+    ]);
+    await fs.writeFile(epubPath, bytes);
+
+    const beforeHash = sha256(bytes);
+    const report = await auditEpubText(epubPath);
+    const afterHash = sha256(await fs.readFile(epubPath));
+
+    expect(afterHash).toBe(beforeHash);
+    expect(report.operation).toBe("epub-text-audit");
+    expect(report.status).toBe("fail");
+    expect(report.summary.highCount).toBe(4);
+    expect(report.findings.every((f) => f.code === "QUOTE_EDGE_ORPHAN")).toBe(
+      true,
+    );
+    expect(report.findings.every((f) => f.severity === "high")).toBe(true);
+  });
+
+  it("detects QUOTE_UNBALANCED_PAIR for “”, 「」, and 『』 without double-reporting orphans", async () => {
+    const dir = await makeTempDir("quillbind-text-unbal-");
+    const epubPath = path.join(dir, "unbalanced.epub");
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes([
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: [
+            `<p>“上杉先生，你忘了吗？正是因为</p>`,
+            `<p>这个我才去找你的呀。是为了制作游戏啊。”</p>`,
+            `<p>「昨日までの雨はやみ、今朝は空が</p>`,
+            `<p>とてもきれいに晴れていました」と答えた。</p>`,
+            `<p>『これは古い本からの引用であり</p>`,
+            `<p>とても大切な一節です』と書き留めた。</p>`,
+            `<p>“您还真是‘不到黄河心不死’呢。好吧，那我接着说——</p>`,
+            `<p>あきらめない”。当时我还不知道原来中文里也有意思相近的成语。</p>`,
+          ].join("\n"),
+        },
+      ]),
+    );
+
+    const report = await auditEpubText(epubPath);
+    expect(report.status).toBe("fail");
+    expect(report.summary.highCount).toBe(4);
+    expect(
+      report.findings.every((f) => f.code === "QUOTE_UNBALANCED_PAIR"),
+    ).toBe(true);
+  });
+
+  it("detects COMMA_TRAILING_BREAK for CJK comma and dunhao between prose paragraphs", async () => {
+    const dir = await makeTempDir("quillbind-text-comma-");
+    const epubPath = path.join(dir, "comma.epub");
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes([
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: [
+            `<p>“啊——”她凝视着我的脸，塌下肩膀，发出了脱力的声音，</p>`,
+            `<p>“……太好了。”</p>`,
+            `<p>桌子上散落着旧信件、照片、干花和几枚生锈的钥匙、</p>`,
+            `<p>以及一本边缘已经发黄的笔记本。</p>`,
+            `<p>亲爱的朋友，</p>`,
+            `<p>见信如晤。</p>`,
+          ].join("\n"),
+        },
+      ]),
+    );
+
+    const report = await auditEpubText(epubPath);
+    expect(report.status).toBe("fail");
+    expect(report.summary.highCount).toBe(2);
+    expect(
+      report.findings.every((f) => f.code === "COMMA_TRAILING_BREAK"),
+    ).toBe(true);
+  });
+
+  it("detects FOOTNOTE_UNCLOSED_TAIL in dedicated note docs and inline footnote blocks", async () => {
+    const dir = await makeTempDir("quillbind-text-footnote-");
+    const epubPath = path.join(dir, "footnotes.epub");
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes([
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: [
+            `<p>正文内容结束。</p>`,
+            `<aside epub:type="footnote" id="fn1"><p>这里是一条被截断的脚注，包含未闭合引号“土壇場まで行かないと</p></aside>`,
+            `<div role="doc-footnote" id="fn2"><p>另一条被截断于逗号的脚注，后面缺失了内容，</p></div>`,
+            `<aside epub:type="footnote" id="fn3"><p>这是一条完整且正常的脚注，见《史记》卷八。</p></aside>`,
+          ].join("\n"),
+        },
+        {
+          id: "notes",
+          href: "notes.xhtml",
+          title: "注释",
+          body: [
+            `<p id="1_0"><a href="ch1.xhtml">注1: </a>完整的注释内容，以句号结尾。</p>`,
+            `<p class="spacer">&#160;</p>`,
+            `<p id="1_1"><a href="ch1.xhtml">注2: </a>日文写作“土壇場まで行かないと</p>`,
+            `<p id="1_2"><a href="ch1.xhtml">注3: </a>东京大学教授</p>`,
+          ].join("\n"),
+        },
+      ]),
+    );
+
+    const report = await auditEpubText(epubPath);
+    expect(report.status).toBe("fail");
+    expect(report.summary.highCount).toBe(3);
+    expect(
+      report.findings.every((f) => f.code === "FOOTNOTE_UNCLOSED_TAIL"),
+    ).toBe(true);
+  });
+
+  it("reports MID_SENTENCE_BREAK only when includeReview is true while keeping exit code 0", async () => {
+    const dir = await makeTempDir("quillbind-text-review-");
+    const epubPath = path.join(dir, "review.epub");
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes([
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: [
+            `<p>这是一个在句子中间突然断开并且没有标点符号的长段落</p>`,
+            `<p>下半句意外地被放到了下一个段落里面。</p>`,
+            `<p>这里是一个短标题</p>`,
+            `<p>接下来是正常的一段文字。</p>`,
+          ].join("\n"),
+        },
+      ]),
+    );
+
+    const defaultReport = await auditEpubText(epubPath);
+    expect(defaultReport.status).toBe("pass");
+    expect(defaultReport.summary.highCount).toBe(0);
+    expect(defaultReport.summary.reviewCount).toBe(1);
+    expect(defaultReport.summary.totalFindings).toBe(1);
+    expect(defaultReport.findings).toEqual([]);
+
+    const reviewReport = await auditEpubText(epubPath, { includeReview: true });
+    expect(reviewReport.status).toBe("pass");
+    expect(reviewReport.findings).toHaveLength(1);
+    expect(reviewReport.findings[0]?.code).toBe("MID_SENTENCE_BREAK");
+    expect(reviewReport.findings[0]?.severity).toBe("review");
+
+    const cliDefault = await execCli([
+      "epub",
+      "audit-text",
+      epubPath,
+      "--json",
+    ]);
+    expect(cliDefault.code).toBe(0);
+    const parsedDefault = JSON.parse(cliDefault.stdout) as {
+      status: string;
+      findings: unknown[];
+      summary: { reviewCount: number };
+    };
+    expect(parsedDefault.status).toBe("pass");
+    expect(parsedDefault.findings).toHaveLength(0);
+    expect(parsedDefault.summary.reviewCount).toBe(1);
+
+    const cliReview = await execCli([
+      "epub",
+      "audit-text",
+      epubPath,
+      "--include-review",
+      "--json",
+    ]);
+    expect(cliReview.code).toBe(0);
+    const parsedReview = JSON.parse(cliReview.stdout) as {
+      findings: Array<{ code: string }>;
+    };
+    expect(parsedReview.findings.map((f) => f.code)).toEqual([
+      "MID_SENTENCE_BREAK",
+    ]);
+  });
+
+  it("avoids false positives on monologues, dash dialogue, poetry, lists, tables, frontmatter, and English prose", async () => {
+    const dir = await makeTempDir("quillbind-text-clean-");
+    const epubPath = path.join(dir, "clean.epub");
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes([
+        {
+          id: "nav",
+          href: "nav.xhtml",
+          title: "目录",
+          properties: "nav",
+          inSpine: false,
+          body: `<nav epub:type="toc"><ol><li><a href="ch1.xhtml">第一章</a></li></ol></nav>`,
+        },
+        {
+          id: "copyright",
+          href: "copyright.xhtml",
+          title: "版权页",
+          epubType: "copyright-page",
+          body: [
+            `<p>图书在版编目（CIP）数据，</p>`,
+            `<p>书名：测试图书“未闭合示例</p>`,
+            `<p>ISBN 978-7-000-00000-0</p>`,
+          ].join("\n"),
+        },
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: [
+            `<h1>这是一个非常长的没有句号的章标题示例</h1>`,
+            `<p>“第一段独白开始，后面还有第二段。</p>`,
+            `<p>“第二段独白继续讲，仍然没有结束。</p>`,
+            `<p>“第三段独白终于结束了。”</p>`,
+            `<p>“电话那头传来声音——</p>`,
+            `<p>——真奇怪，这是怎么回事呢？你现在感觉如何？”</p>`,
+            `<blockquote class="poem"><p>古池や<br/>蛙飛び込む<br/>水の音</p></blockquote>`,
+            `<blockquote class="verse"><p>床前明月光，</p><p>疑是地上霜。</p></blockquote>`,
+            `<div class="epigraph"><p>每一次，我都不只是做一组建筑，</p><p>每一次，我都是在建造一个世界。</p></div>`,
+            `<p>——建造一个与自然相似的世界</p>`,
+            `<p>近些年来，我们在很多地方做过讲座。</p>`,
+            `<p>◎市川医院逃税2亿日元遭起诉</p>`,
+            `<p>◎成增厚生医院火灾系人为纵火</p>`,
+            `<ul><li>第一条列表项，</li><li>第二条列表项</li></ul>`,
+            `<table><thead><tr><th>表头一，</th></tr></thead><tbody><tr><td>单元格一，</td></tr></tbody></table>`,
+            `<figure><figcaption>这是一段较长的图片说明文字，没有句号</figcaption></figure>`,
+            `<pre><p>const a = "unclosed</p><p>const b = 1,</p></pre>`,
+            `<p>This is a normal English paragraph ending with a period.</p>`,
+            `<p>And another English paragraph follows cleanly.</p>`,
+          ].join("\n"),
+        },
+      ]),
+    );
+
+    const report = await auditEpubText(epubPath, { includeReview: true });
+    expect(report.status).toBe("pass");
+    expect(report.summary.highCount).toBe(0);
+    expect(report.summary.reviewCount).toBe(0);
+    expect(report.findings).toEqual([]);
+  });
+
+  it("rejects --include-review on unrelated commands and formats CLI fail output cleanly", async () => {
+    const dir = await makeTempDir("quillbind-text-cli-");
+    const epubPath = path.join(dir, "fail.epub");
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes([
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: `<p>说完这句话他停住了。“</p><p>真的吗？”</p>`,
+        },
+      ]),
+    );
+
+    const badFlag = await execCli([
+      "epub",
+      "audit-ads",
+      epubPath,
+      "--include-review",
+    ]);
+    expect(badFlag.code).toBe(1);
+
+    const cliJson = await execCli(["epub", "audit-text", epubPath, "--json"]);
+    expect(cliJson.code).toBe(1);
+    const parsed = JSON.parse(cliJson.stdout) as {
+      operation: string;
+      status: string;
+      summary: { highCount: number };
+    };
+    expect(parsed.operation).toBe("epub-text-audit");
+    expect(parsed.status).toBe("fail");
+    expect(parsed.summary.highCount).toBe(1);
+
+    const cliHuman = await execCli(["epub", "audit-text", epubPath]);
+    expect(cliHuman.code).toBe(1);
+    expect(cliHuman.stderr).toContain("Text audit: FAIL");
+    expect(cliHuman.stderr).toContain("QUOTE_EDGE_ORPHAN");
+  });
+
+  it("still scans prose paragraphs with body classes like chapter-text, part-body, scene-text, and author-note", async () => {
+    const dir = await makeTempDir("quillbind-text-body-classes-");
+    const epubPath = path.join(dir, "body-classes.epub");
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes([
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: [
+            `<p class="chapter-text">她说：“这是第一句，</p>`,
+            `<p class="chapter-text">这是第二句。”</p>`,
+            `<p class="part-body">正文中意外出现了孤立前引号。“</p>`,
+            `<p class="scene-text">真的吗？”</p>`,
+            `<p class="author-note">作者按语里也出现了逗号断行，</p>`,
+            `<p class="author-note">不应该被静默跳过。</p>`,
+            `<p class="chapter-num">第一章</p>`,
+            `<p class="scene-break">* * *</p>`,
+            `<p class="author">张三，</p>`,
+          ].join("\n"),
+        },
+      ]),
+    );
+
+    const report = await auditEpubText(epubPath);
+    expect(report.summary.paragraphsScanned).toBe(6);
+    expect(report.summary.highCount).toBe(3);
+    expect(report.findings.map((f) => f.code)).toEqual([
+      "QUOTE_UNBALANCED_PAIR",
+      "QUOTE_EDGE_ORPHAN",
+      "COMMA_TRAILING_BREAK",
+    ]);
+  });
+
+  it("scans inline 注N: footnotes exclusively in scanFootnotes without double-counting or duplicate prose findings", async () => {
+    const dir = await makeTempDir("quillbind-text-inline-fn-");
+    const epubPath = path.join(dir, "inline-fn.epub");
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes([
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: [
+            `<p>正文正常结束。</p>`,
+            `<p>注1: 一条被截断且带未闭合引号的注释“土壇場まで行かないと</p>`,
+            `<p>紧跟其后的另一段正文结束了。”</p>`,
+            `<p>注2: 另一条截断于逗号的注释，</p>`,
+            `<p>正文最后一句正常结束。</p>`,
+          ].join("\n"),
+        },
+      ]),
+    );
+
+    const report = await auditEpubText(epubPath);
+    expect(report.summary.paragraphsScanned).toBe(5);
+    expect(report.summary.highCount).toBe(2);
+    expect(report.findings.map((f) => f.code)).toEqual([
+      "FOOTNOTE_UNCLOSED_TAIL",
+      "FOOTNOTE_UNCLOSED_TAIL",
+    ]);
+  });
+});

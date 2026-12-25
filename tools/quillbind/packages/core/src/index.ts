@@ -45,6 +45,15 @@ export type {
   AdSpinePosition,
   AdTextFinding,
 } from "./ad-audit.js";
+export { auditEpubText } from "./text-audit.js";
+export type {
+  TextAuditFinding,
+  TextAuditOptions,
+  TextAuditReport,
+  TextAuditSummary,
+  TextFindingCode,
+  TextFindingSeverity,
+} from "./text-audit.js";
 export { repairDirectory } from "./repair-directory.js";
 export type { DirectoryRepairEntry } from "./repair-directory.js";
 export { convertEpub } from "./convert-epub.js";
@@ -277,6 +286,7 @@ export const formats = {
   epubInputModes: [
     "audit",
     "audit-ads",
+    "audit-text",
     "check-notes",
     "link-notes",
     "repair",

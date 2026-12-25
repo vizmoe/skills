@@ -81,6 +81,7 @@ export const CLI_OPTIONS = {
   "keep-vertical": { type: "boolean" },
   translations: { type: "string" },
   vision: { type: "boolean" },
+  "include-review": { type: "boolean" },
 } as const satisfies ParseArgsOptionsConfig;
 
 export function parseCliArgs(args?: string[]) {
@@ -271,6 +272,12 @@ const PRE_THEME_CROSS_COMMAND_RULES: readonly CrossCommandRule[] = [
     match: "defined",
     allowSubcommands: { epub: ["audit-ads"] },
     message: "--vision is supported by epub audit-ads only",
+  },
+  {
+    keys: ["include-review"],
+    match: "defined",
+    allowSubcommands: { epub: ["audit-text"] },
+    message: "--include-review is supported by epub audit-text only",
   },
   {
     keys: [

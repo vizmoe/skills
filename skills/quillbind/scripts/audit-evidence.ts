@@ -143,16 +143,20 @@ async function auditPdfVerificationEvidence(
   expectedSourceSha: string | undefined,
   requiredPages: number[],
   expectedFileSha: string | undefined,
+  requireNonEmptyPages = false,
 ): Promise<AuditIssue[]> {
   if (typeof verPath !== "string" || !verPath.trim()) {
-    return requiredPages.length > 0
-      ? [
-          {
-            code: "PDF_VERIFICATION_REPORT_MISSING",
-            item: label,
-            requiredPages,
-          },
-        ]
+    if (requiredPages.length > 0) {
+      return [
+        {
+          code: "PDF_VERIFICATION_REPORT_MISSING",
+          item: label,
+          requiredPages,
+        },
+      ];
+    }
+    return requireNonEmptyPages
+      ? [{ code: "PDF_VERIFICATION_MISSING", item: label }]
       : [];
   }
   const loaded = await readEvidenceJson(verPath);
@@ -194,6 +198,13 @@ async function auditPdfVerificationEvidence(
       code: "PDF_VERIFICATION_INCOMPLETE",
       item: label,
       missingPages: missing,
+    });
+  } else if (requireNonEmptyPages && verifiedPages.size === 0) {
+    issues.push({
+      code: "PDF_VERIFICATION_INCOMPLETE",
+      item: label,
+      missingPages: [],
+      reason: "verification report contains no verified pages",
     });
   }
   return issues;
@@ -549,6 +560,94 @@ function auditMissingPdfEvidenceReports(
   return issues;
 }
 
+const ALLOWED_PDF_ROUTES = new Set(["born-digital", "scanned-visual"]);
+const RAW_OCR_ENGINE_RE =
+  /apple[\s_-]*vision|tesseract|paddle[\s_-]*ocr|raw[\s_-]*ocr/iu;
+
+function auditPdfRouteAndRawOcr(
+  item: Record<string, unknown>,
+  loadedImportRep: Record<string, unknown> | null,
+  label: string,
+): { issues: AuditIssue[]; requiresVisualVerification: boolean } {
+  const issues: AuditIssue[] = [];
+  const itemRoute = optionalString(item.pdfRoute);
+  const repRoute = optionalString(loadedImportRep?.pdfRoute);
+  const convObj = object(item.pdfConversion) ? item.pdfConversion : null;
+  const convRoute = optionalString(convObj?.route);
+
+  const isRawOcrFlag =
+    itemRoute === "raw-ocr" ||
+    repRoute === "raw-ocr" ||
+    convRoute === "raw-ocr" ||
+    item.ocrAssembly === "raw-local" ||
+    convObj?.rawOcr === true ||
+    loadedImportRep?.rawOcr === true ||
+    RAW_OCR_ENGINE_RE.test(optionalString(convObj?.ocrEngine) ?? "") ||
+    RAW_OCR_ENGINE_RE.test(optionalString(loadedImportRep?.ocrEngine) ?? "");
+
+  if (isRawOcrFlag) {
+    issues.push({
+      code: "PDF_RAW_OCR_UNVERIFIED",
+      item: label,
+      reason:
+        "Raw local OCR assembly (Apple Vision / Tesseract / PaddleOCR / ad-hoc OCR scripts) is strictly forbidden.",
+    });
+  }
+
+  if (
+    itemRoute !== undefined &&
+    itemRoute !== "raw-ocr" &&
+    !ALLOWED_PDF_ROUTES.has(itemRoute)
+  ) {
+    issues.push({
+      code: "PDF_ROUTE_INVALID",
+      item: label,
+      pdfRoute: itemRoute,
+    });
+  }
+
+  const repClass = optionalString(loadedImportRep?.classification);
+  const requiresVisualVerification =
+    itemRoute === "scanned-visual" ||
+    repRoute === "scanned-visual" ||
+    item.hasTextLayer === false ||
+    item.textLayer === false ||
+    item.sourceHasTextLayer === false ||
+    loadedImportRep?.hasTextLayer === false ||
+    repClass === "scanned" ||
+    repClass === "hybrid";
+
+  return { issues, requiresVisualVerification };
+}
+
+function resolvePdfVerificationPath(
+  item: Record<string, unknown>,
+  label: string,
+): { path: unknown; issues: AuditIssue[] } {
+  const hasVerReport = item.verificationReport !== undefined;
+  const hasPdfVer = item.pdfVerification !== undefined;
+  if (
+    hasVerReport &&
+    hasPdfVer &&
+    item.verificationReport !== item.pdfVerification
+  ) {
+    return {
+      path: item.pdfVerification,
+      issues: [
+        {
+          code: "PDF_EVIDENCE_INVALID",
+          item: label,
+          role: "pdfVerification",
+        },
+      ],
+    };
+  }
+  return {
+    path: hasPdfVer ? item.pdfVerification : item.verificationReport,
+    issues: [],
+  };
+}
+
 export async function auditItemPdfEvidence(
   item: Record<string, unknown>,
   sourceObj: Record<string, unknown>,
@@ -597,17 +696,25 @@ export async function auditItemPdfEvidence(
     }
   }
 
+  const routeCheck = auditPdfRouteAndRawOcr(item, loadedImportRep, label);
+  issues.push(...routeCheck.issues);
+
+  const verRef = resolvePdfVerificationPath(item, label);
+  issues.push(...verRef.issues);
+
   if (
-    item.verificationReport !== undefined ||
-    requiredVerificationPages.length > 0
+    verRef.path !== undefined ||
+    requiredVerificationPages.length > 0 ||
+    routeCheck.requiresVisualVerification
   ) {
     issues.push(
       ...(await auditPdfVerificationEvidence(
-        item.verificationReport,
+        verRef.path,
         label,
         expectedSourceSha,
         requiredVerificationPages,
         expectedVerificationFileSha,
+        routeCheck.requiresVisualVerification,
       )),
     );
   }

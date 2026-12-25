@@ -68,7 +68,10 @@ const NON_PROSE_CLASS_RE =
   /(?:^|\s)(?:author|date|head|chapter|part|scene)(?:\s|$)|(?:^|[-_\s])(?:poem|verse|poetry|waka|haiku|lyric|song|caption|figcaption|toc|index|biblio|bibliography|copyright|colophon|signature|title|subtitle|heading|chapter-num(?:ber)?|part-num(?:ber)?|scene-break|section-break)(?:[-_\s]|$)/i;
 
 const VERSE_CONTAINER_CLASS_RE =
-  /(?:^|[-_\s])(?:poem|verse|poetry|waka|haiku|lyric|song|epigraph)(?:[-_\s]|$)/i;
+  /(?:^|[-_\s])(?:poem|verse|poetry|waka|haiku|lyric|song|epigraph|diagram)(?:[-_\s]|$)/i;
+
+const NOTEREF_TYPES = new Set(["noteref", "backlink"]);
+const NOTEREF_ROLES = new Set(["doc-noteref", "doc-backlink"]);
 
 export function localTag(node: Node): string {
   if (node.nodeType !== 1) return "";
@@ -87,17 +90,66 @@ export function normalizeInlineText(raw: string): string {
     .trim();
 }
 
+function isNoterefOrBacklinkElement(el: Element): boolean {
+  if (
+    hasAnyToken(el, "epub:type", NOTEREF_TYPES) ||
+    hasAnyToken(el, "role", NOTEREF_ROLES)
+  ) {
+    return true;
+  }
+  if (localTag(el) !== "a") return false;
+  let hasSup = false;
+  for (const child of Array.from(el.childNodes)) {
+    if (child.nodeType === 3 || child.nodeType === 4) {
+      if ((child.nodeValue ?? "").replace(/\u00a0/gu, " ").trim().length > 0) {
+        return false;
+      }
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    if (localTag(child) !== "sup") return false;
+    hasSup = true;
+  }
+  return hasSup;
+}
+
 export function extractText(node: Node, skipSup: boolean): string {
   if (node.nodeType === 3 || node.nodeType === 4) return node.nodeValue ?? "";
   if (node.nodeType !== 1) return "";
   const tag = localTag(node);
-  if (skipSup && tag === "sup") return "";
+  if (
+    skipSup &&
+    (tag === "sup" || isNoterefOrBacklinkElement(node as Element))
+  ) {
+    return "";
+  }
   if (tag === "script" || tag === "style" || tag === "template") return "";
   let out = "";
   for (const child of Array.from(node.childNodes)) {
     out += extractText(child, skipSup);
   }
   return out;
+}
+
+export function isWholeBoldParagraph(el: Element): boolean {
+  let hasBoldText = false;
+  for (const child of Array.from(el.childNodes)) {
+    if (child.nodeType === 3 || child.nodeType === 4) {
+      if ((child.nodeValue ?? "").replace(/\u00a0/gu, " ").trim().length > 0) {
+        return false;
+      }
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    const childEl = child as Element;
+    const tag = localTag(childEl);
+    if (tag === "sup" || isNoterefOrBacklinkElement(childEl)) continue;
+    if (tag !== "strong" && tag !== "b") return false;
+    if (normalizeInlineText(extractText(childEl, true)).length > 0) {
+      hasBoldText = true;
+    }
+  }
+  return hasBoldText;
 }
 
 export function countChar(text: string, ch: string): number {

@@ -13,6 +13,7 @@ import {
   isNonProseParagraph,
   isNotesDocument,
   isNotesSectionElement,
+  isWholeBoldParagraph,
   localTag,
   nextNonEmptySiblingText,
   normalizeInlineText,
@@ -108,6 +109,22 @@ const LIST_LIKE_START_RE =
 const REVIEW_SKIP_PREFIX_RE = /^(?:来源|出处|作者|译者|注|图|表|※|【|——|――)/u;
 
 const REVIEW_SKIP_SUFFIX_RE = /(?:年\s*\d+\s*月\s*\d+\s*日|[著译编校])$/u;
+
+const HARD_WRAP_MIN_LEN = 18;
+
+const BARE_CJK_END_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u;
+
+const INTERNAL_SENTENCE_STOP_RE = /[。！？!?]/u;
+
+const FORMULA_OR_URL_RE = /[=×÷±≈≠≤≥∑∏∫√→←↔⇒⇔]|https?:\/\//iu;
+
+const DEDICATION_OR_BOX_RE =
+  /^(?:献给|谨献给|谨以此书献给|专题框|专栏|阅读框|案例框|知识窗|延伸阅读|Box\b)/iu;
+
+const VERSE_DOC_MIN_PARAGRAPHS = 20;
+
+const VERSE_DOC_SHORT_RATIO = 0.8;
 
 interface ExtractedParagraph {
   element: Element;
@@ -207,11 +224,16 @@ function isVerseLine(p: ExtractedParagraph): boolean {
 
 function findShortNonTerminalRun(
   paragraphs: ExtractedParagraph[],
+  requireNoInternalStop = false,
 ): Set<number> {
   const excluded = new Set<number>();
+  const matches = (p: ExtractedParagraph): boolean =>
+    isVerseLine(p) &&
+    (!requireNoInternalStop ||
+      !INTERNAL_SENTENCE_STOP_RE.test(p.textNoSup.slice(0, -1)));
   let start = 0;
   while (start < paragraphs.length) {
-    if (!isVerseLine(paragraphs[start]!)) {
+    if (!matches(paragraphs[start]!)) {
       start++;
       continue;
     }
@@ -219,7 +241,7 @@ function findShortNonTerminalRun(
     while (
       end < paragraphs.length &&
       areAdjacentSiblingParagraphs(paragraphs[end - 1]!, paragraphs[end]!) &&
-      isVerseLine(paragraphs[end]!)
+      matches(paragraphs[end]!)
     ) {
       end++;
     }
@@ -229,6 +251,15 @@ function findShortNonTerminalRun(
     start = end;
   }
   return excluded;
+}
+
+function isVerseDocument(paragraphs: ExtractedParagraph[]): boolean {
+  if (paragraphs.length < VERSE_DOC_MIN_PARAGRAPHS) return false;
+  let shortCount = 0;
+  for (const p of paragraphs) {
+    if (p.textNoSup.length <= VERSE_LINE_MAX_LEN) shortCount++;
+  }
+  return shortCount / paragraphs.length >= VERSE_DOC_SHORT_RATIO;
 }
 
 function checkCommaTrailingBreak(
@@ -256,12 +287,41 @@ function checkCommaTrailingBreak(
   };
 }
 
+function isHighConfidenceHardLineWrap(
+  prev: ExtractedParagraph,
+  next: ExtractedParagraph,
+  inVerseDoc: boolean,
+  inHardWrapVerseRun: boolean,
+): boolean {
+  if (inVerseDoc || inHardWrapVerseRun) return false;
+  if (prev.textNoSup.length < HARD_WRAP_MIN_LEN) return false;
+  if (!BARE_CJK_END_RE.test(prev.textNoSup)) return false;
+  if (!next.textNoSup) return false;
+  if (hasUnclosedQuote(prev.text) !== null) return false;
+  if (
+    isWholeBoldParagraph(prev.element) ||
+    isWholeBoldParagraph(next.element)
+  ) {
+    return false;
+  }
+  if (
+    FORMULA_OR_URL_RE.test(prev.textNoSup) ||
+    FORMULA_OR_URL_RE.test(next.textNoSup)
+  ) {
+    return false;
+  }
+  if (DEDICATION_OR_BOX_RE.test(prev.textNoSup)) return false;
+  return true;
+}
+
 function checkMidSentenceBreak(
   docPath: string,
   prev: ExtractedParagraph,
   prevIdx: number,
   next: ExtractedParagraph,
   nextIdx: number,
+  inVerseDoc: boolean,
+  inHardWrapVerseRun: boolean,
 ): TextAuditFinding | null {
   if (prev.textNoSup.length < 12) return null;
   if (ACCEPTABLE_BREAK_END_RE.test(prev.textNoSup)) return null;
@@ -273,16 +333,23 @@ function checkMidSentenceBreak(
   }
   if (REVIEW_SKIP_PREFIX_RE.test(prev.textNoSup)) return null;
   if (REVIEW_SKIP_SUFFIX_RE.test(prev.textNoSup)) return null;
+  const isHardWrap = isHighConfidenceHardLineWrap(
+    prev,
+    next,
+    inVerseDoc,
+    inHardWrapVerseRun,
+  );
   return {
     code: "MID_SENTENCE_BREAK",
-    severity: "review",
+    severity: isHardWrap ? "high" : "review",
     path: docPath,
     paragraphIndex: prevIdx,
     nextParagraphIndex: nextIdx,
     tailExcerpt: tailExcerpt(prev.text),
     nextExcerpt: headExcerpt(next.text),
-    message:
-      "Prose paragraph ends without closing punctuation before a sibling prose paragraph",
+    message: isHardWrap
+      ? "Prose paragraph ends mid-sentence on a bare CJK character before a sibling prose paragraph (likely hard line wrap)"
+      : "Prose paragraph ends without closing punctuation before a sibling prose paragraph",
   };
 }
 
@@ -301,6 +368,8 @@ function scanProseParagraphs(
   }
 
   const verseRun = findShortNonTerminalRun(paragraphs);
+  const hardWrapVerseRun = findShortNonTerminalRun(paragraphs, true);
+  const verseDoc = isVerseDocument(paragraphs);
 
   for (let i = 0; i < paragraphs.length; i++) {
     const prev = paragraphs[i]!;
@@ -337,7 +406,15 @@ function scanProseParagraphs(
         if (comma) findings.push(comma);
         continue;
       }
-      const mid = checkMidSentenceBreak(docPath, prev, i, next, i + 1);
+      const mid = checkMidSentenceBreak(
+        docPath,
+        prev,
+        i,
+        next,
+        i + 1,
+        verseDoc,
+        hardWrapVerseRun.has(i),
+      );
       if (mid) findings.push(mid);
       continue;
     }

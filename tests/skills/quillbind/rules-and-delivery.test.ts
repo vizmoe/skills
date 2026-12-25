@@ -3226,4 +3226,253 @@ describe("installed standalone delivery-audit helper", () => {
       badIssues.filter((i) => i.code === "SYNOPSIS_SOURCE_URL_REQUIRED").length,
     ).toBe(2);
   });
+
+  it("blocks raw local OCR assembly and requires signed visual verification for scanned PDFs", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-delivery-no-raw-ocr-"),
+    );
+    tempDirs.push(root);
+
+    const srcPdf = path.join(root, "scan.pdf");
+    const outEpub = path.join(root, "out.epub");
+    await Promise.all([
+      fs.writeFile(srcPdf, "%PDF-1.7\nscanned-book"),
+      fs.writeFile(outEpub, "epub-bytes"),
+    ]);
+    const [srcSha, epubSha] = await Promise.all([
+      fs.readFile(srcPdf).then(sha256),
+      fs.readFile(outEpub).then(sha256),
+    ]);
+
+    const goodVerPath = path.join(root, "pdf-verification.json");
+    const goodVerBytes = Buffer.from(
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: "quillbind-pdf-verification",
+        sourceSha256: srcSha,
+        verifierId: "verifier-02",
+        verifiedAt: "2026-12-25T00:00:00Z",
+        pages: [
+          {
+            page: 1,
+            renderSha256: "a".repeat(64),
+            dpi: 300,
+            tilesReviewed: ["p0001-band-01"],
+            transcribedBy: "author-01",
+            verifiedBy: "verifier-02",
+            contentSha256: "b".repeat(64),
+            status: "verified",
+            unresolved: [],
+          },
+        ],
+      }),
+    );
+    await fs.writeFile(goodVerPath, goodVerBytes);
+    const goodVerSha = sha256(goodVerBytes);
+
+    const emptyVerPath = path.join(root, "empty-verification.json");
+    await fs.writeFile(
+      emptyVerPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        kind: "quillbind-pdf-verification",
+        sourceSha256: srcSha,
+        verifierId: "verifier-02",
+        verifiedAt: "2026-12-25T00:00:00Z",
+        pages: [],
+      }),
+    );
+
+    const scannedImportPath = path.join(root, "scanned-import.json");
+    await fs.writeFile(
+      scannedImportPath,
+      JSON.stringify({
+        status: "pass",
+        operation: "pdf-to-epub",
+        classification: "scanned",
+        source: srcPdf,
+        sourceSha256: srcSha,
+        output: outEpub,
+        outputSha256: epubSha,
+        frontmatterSpine: ["EPUB/cover.xhtml", "EPUB/toc.xhtml"],
+        tocHrefs: ["EPUB/text/ch-001.xhtml"],
+        colophonExcludedFromToc: true,
+        validation: { status: "pass" },
+        verification: {
+          pagesRequiringVerification: [1],
+          verifierId: "verifier-02",
+          verificationFileSha256: goodVerSha,
+        },
+      }),
+    );
+
+    const scannedNoPagesImportPath = path.join(
+      root,
+      "scanned-no-pages-import.json",
+    );
+    await fs.writeFile(
+      scannedNoPagesImportPath,
+      JSON.stringify({
+        status: "pass",
+        operation: "pdf-to-epub",
+        classification: "scanned",
+        source: srcPdf,
+        sourceSha256: srcSha,
+        output: outEpub,
+        outputSha256: epubSha,
+        frontmatterSpine: ["EPUB/cover.xhtml", "EPUB/toc.xhtml"],
+        tocHrefs: ["EPUB/text/ch-001.xhtml"],
+        colophonExcludedFromToc: true,
+        validation: { status: "pass" },
+      }),
+    );
+
+    const rawOcrImportPath = path.join(root, "raw-ocr-import.json");
+    await fs.writeFile(
+      rawOcrImportPath,
+      JSON.stringify({
+        status: "pass",
+        operation: "pdf-to-epub",
+        classification: "scanned",
+        ocrEngine: "apple-vision",
+        rawOcr: true,
+        source: srcPdf,
+        sourceSha256: srcSha,
+        output: outEpub,
+        outputSha256: epubSha,
+        frontmatterSpine: ["EPUB/cover.xhtml", "EPUB/toc.xhtml"],
+        tocHrefs: ["EPUB/text/ch-001.xhtml"],
+        colophonExcludedFromToc: true,
+        validation: { status: "pass" },
+      }),
+    );
+
+    const bornDigitalImportPath = path.join(root, "born-digital-import.json");
+    await fs.writeFile(
+      bornDigitalImportPath,
+      JSON.stringify({
+        status: "pass",
+        operation: "pdf-to-epub",
+        classification: "text",
+        source: srcPdf,
+        sourceSha256: srcSha,
+        output: outEpub,
+        outputSha256: epubSha,
+        frontmatterSpine: ["EPUB/cover.xhtml", "EPUB/toc.xhtml"],
+        tocHrefs: ["EPUB/text/ch-001.xhtml"],
+        colophonExcludedFromToc: true,
+        validation: { status: "pass" },
+      }),
+    );
+
+    const okReport = path.join(root, "ok-scanned-and-digital.json");
+    await fs.writeFile(
+      okReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            id: "scanned-signed",
+            format: "pdf",
+            pdfRoute: "scanned-visual",
+            source: { path: srcPdf, sha256: srcSha },
+            final: { path: outEpub, sha256: epubSha },
+            pdfImportReport: scannedImportPath,
+            pdfVerification: goodVerPath,
+          },
+          {
+            id: "born-digital",
+            format: "pdf",
+            pdfRoute: "born-digital",
+            source: { path: srcPdf, sha256: srcSha },
+            final: { path: outEpub, sha256: epubSha },
+            pdfImportReport: bornDigitalImportPath,
+          },
+        ],
+      }),
+    );
+    const okRes = await runDeliveryCli(["audit", "--input", okReport]);
+    expect(okRes.rc, JSON.stringify(okRes.payload)).toBe(0);
+    expect(okRes.payload.ok).toBe(true);
+
+    const badReport = path.join(root, "bad-scanned-ocr.json");
+    await fs.writeFile(
+      badReport,
+      JSON.stringify({
+        schemaVersion: 1,
+        status: "completed",
+        items: [
+          {
+            id: "raw-ocr-route",
+            format: "pdf",
+            pdfRoute: "raw-ocr",
+            source: { path: srcPdf, sha256: srcSha },
+            final: { path: outEpub, sha256: epubSha },
+          },
+          {
+            id: "raw-ocr-report",
+            format: "pdf",
+            pdfRoute: "scanned-visual",
+            source: { path: srcPdf, sha256: srcSha },
+            final: { path: outEpub, sha256: epubSha },
+            pdfImportReport: rawOcrImportPath,
+            pdfVerification: goodVerPath,
+          },
+          {
+            id: "scanned-missing-ver",
+            format: "pdf",
+            pdfRoute: "scanned-visual",
+            source: { path: srcPdf, sha256: srcSha },
+            final: { path: outEpub, sha256: epubSha },
+            pdfImportReport: scannedNoPagesImportPath,
+          },
+          {
+            id: "no-text-layer-missing-ver",
+            format: "pdf",
+            hasTextLayer: false,
+            source: { path: srcPdf, sha256: srcSha },
+            final: { path: outEpub, sha256: epubSha },
+          },
+          {
+            id: "scanned-empty-ver",
+            format: "pdf",
+            pdfRoute: "scanned-visual",
+            source: { path: srcPdf, sha256: srcSha },
+            final: { path: outEpub, sha256: epubSha },
+            pdfImportReport: scannedNoPagesImportPath,
+            pdfVerification: emptyVerPath,
+          },
+          {
+            id: "invalid-route",
+            format: "pdf",
+            pdfRoute: "vision-fast",
+            source: { path: srcPdf, sha256: srcSha },
+            final: { path: outEpub, sha256: epubSha },
+          },
+        ],
+      }),
+    );
+    const badRes = await runDeliveryCli(["audit", "--input", badReport]);
+    expect(badRes.rc).toBe(1);
+    const badIssues = badRes.payload.issues as Array<{
+      code: string;
+      item?: string;
+    }>;
+    const codes = new Set(badIssues.map((i) => i.code));
+    for (const expectedCode of [
+      "PDF_RAW_OCR_UNVERIFIED",
+      "PDF_VERIFICATION_MISSING",
+      "PDF_VERIFICATION_INCOMPLETE",
+      "PDF_ROUTE_INVALID",
+    ]) {
+      expect(codes.has(expectedCode), `Expected ${expectedCode}`).toBe(true);
+    }
+    expect(
+      badIssues.filter((i) => i.code === "PDF_RAW_OCR_UNVERIFIED").length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(
+      badIssues.filter((i) => i.code === "PDF_VERIFICATION_MISSING").length,
+    ).toBeGreaterThanOrEqual(2);
+  });
 });

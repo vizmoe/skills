@@ -94,6 +94,8 @@ export interface ImageOperationRule {
 export interface PdfRules {
   frontmatter: PdfFrontmatterRule[];
   imageOperations: Record<string, ImageOperationRule>;
+  routes: readonly string[];
+  forbidRawLocalOcrAssembly: boolean;
 }
 
 export interface BilingualTranslationRules {
@@ -270,6 +272,8 @@ export const PDF_RULES: PdfRules = {
     "style-transfer": { allowed: false },
     "text-hallucination": { allowed: false },
   },
+  routes: ["born-digital", "scanned-visual"],
+  forbidRawLocalOcrAssembly: true,
 };
 
 export const BILINGUAL_TRANSLATION_RULES: BilingualTranslationRules = {

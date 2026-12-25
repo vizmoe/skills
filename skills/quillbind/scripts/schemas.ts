@@ -185,6 +185,16 @@ export function deliveryAuditSchema() {
                 evidence: { type: "string" },
               },
             },
+            pdfRoute: {
+              enum: ["born-digital", "scanned-visual"],
+              description:
+                "PDF conversion route. Raw local OCR assembly is forbidden; scanned/hybrid PDFs must use scanned-visual with signed quillbind-pdf-verification evidence.",
+            },
+            hasTextLayer: { type: "boolean" },
+            pdfImportReport: { type: "string" },
+            pdfRepairReport: { type: "string" },
+            pdfVerification: { type: "string" },
+            verificationReport: { type: "string" },
             anthologyScreening: {
               type: "object",
               properties: {

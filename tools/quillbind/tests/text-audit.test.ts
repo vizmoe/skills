@@ -280,7 +280,7 @@ describe("EPUB prose text audit (audit-text)", () => {
     ).toBe(true);
   });
 
-  it("reports MID_SENTENCE_BREAK only when includeReview is true while keeping exit code 0", async () => {
+  it("promotes long bare-CJK MID_SENTENCE_BREAK to high while keeping short breaks as review", async () => {
     const dir = await makeTempDir("quillbind-text-review-");
     const epubPath = path.join(dir, "review.epub");
     await fs.writeFile(
@@ -293,6 +293,8 @@ describe("EPUB prose text audit (audit-text)", () => {
           body: [
             `<p>这是一个在句子中间突然断开并且没有标点符号的长段落</p>`,
             `<p>下半句意外地被放到了下一个段落里面。</p>`,
+            `<p>这是一个十五个字的短断行没有标点</p>`,
+            `<p>紧跟其后的正常结尾段落。</p>`,
             `<p>这里是一个短标题</p>`,
             `<p>接下来是正常的一段文字。</p>`,
           ].join("\n"),
@@ -301,17 +303,21 @@ describe("EPUB prose text audit (audit-text)", () => {
     );
 
     const defaultReport = await auditEpubText(epubPath);
-    expect(defaultReport.status).toBe("pass");
-    expect(defaultReport.summary.highCount).toBe(0);
+    expect(defaultReport.status).toBe("fail");
+    expect(defaultReport.summary.highCount).toBe(1);
     expect(defaultReport.summary.reviewCount).toBe(1);
-    expect(defaultReport.summary.totalFindings).toBe(1);
-    expect(defaultReport.findings).toEqual([]);
+    expect(defaultReport.summary.totalFindings).toBe(2);
+    expect(defaultReport.findings.map((f) => [f.code, f.severity])).toEqual([
+      ["MID_SENTENCE_BREAK", "high"],
+    ]);
 
     const reviewReport = await auditEpubText(epubPath, { includeReview: true });
-    expect(reviewReport.status).toBe("pass");
-    expect(reviewReport.findings).toHaveLength(1);
-    expect(reviewReport.findings[0]?.code).toBe("MID_SENTENCE_BREAK");
-    expect(reviewReport.findings[0]?.severity).toBe("review");
+    expect(reviewReport.status).toBe("fail");
+    expect(reviewReport.findings).toHaveLength(2);
+    expect(reviewReport.findings.map((f) => [f.code, f.severity])).toEqual([
+      ["MID_SENTENCE_BREAK", "high"],
+      ["MID_SENTENCE_BREAK", "review"],
+    ]);
 
     const cliDefault = await execCli([
       "epub",
@@ -319,14 +325,15 @@ describe("EPUB prose text audit (audit-text)", () => {
       epubPath,
       "--json",
     ]);
-    expect(cliDefault.code).toBe(0);
+    expect(cliDefault.code).toBe(1);
     const parsedDefault = JSON.parse(cliDefault.stdout) as {
       status: string;
-      findings: unknown[];
-      summary: { reviewCount: number };
+      findings: Array<{ code: string; severity: string }>;
+      summary: { highCount: number; reviewCount: number };
     };
-    expect(parsedDefault.status).toBe("pass");
-    expect(parsedDefault.findings).toHaveLength(0);
+    expect(parsedDefault.status).toBe("fail");
+    expect(parsedDefault.findings).toHaveLength(1);
+    expect(parsedDefault.summary.highCount).toBe(1);
     expect(parsedDefault.summary.reviewCount).toBe(1);
 
     const cliReview = await execCli([
@@ -336,13 +343,84 @@ describe("EPUB prose text audit (audit-text)", () => {
       "--include-review",
       "--json",
     ]);
-    expect(cliReview.code).toBe(0);
+    expect(cliReview.code).toBe(1);
     const parsedReview = JSON.parse(cliReview.stdout) as {
-      findings: Array<{ code: string }>;
+      findings: Array<{ code: string; severity: string }>;
     };
-    expect(parsedReview.findings.map((f) => f.code)).toEqual([
-      "MID_SENTENCE_BREAK",
+    expect(parsedReview.findings.map((f) => [f.code, f.severity])).toEqual([
+      ["MID_SENTENCE_BREAK", "high"],
+      ["MID_SENTENCE_BREAK", "review"],
     ]);
+  });
+
+  it("catches wrapped prose lines inside prose documents while avoiding verse, waka, diagram, bold, formula, and dedication false positives", async () => {
+    const dir = await makeTempDir("quillbind-text-hard-wrap-");
+    const epubPath = path.join(dir, "hard-wrap.epub");
+    const verseLines = Array.from({ length: 24 }, (_, idx) =>
+      idx % 4 === 3
+        ? `<p>他的暴怒招致了这场凶险的灾祸与无尽苦难。</p>`
+        : `<p>歌唱吧女神歌唱那位英雄永远不会熄灭的</p>`,
+    );
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes([
+        {
+          id: "prose",
+          href: "ch1.xhtml",
+          title: "序言",
+          body: [
+            `<p>这是足够长的一段正常引言文字，用来说明这一章节属于散文正文而非诗歌，后面紧接着被硬断行的引用内容：</p>`,
+            `<p>这是一个完整的散文段落，长度超过三十二个字符，确保这篇测试章节符合真实书籍正文的段落分布特征。</p>`,
+            `<p>这是第二段完整的散文内容，同样超过三十二个字符，用于模拟真实序言或章节中穿插引用块时的语境。</p>`,
+            `<p>这是第三段完整的散文内容，讨论作品的叙事结构与历史背景，确保本章节不会被误判为全篇短行诗歌。</p>`,
+            `<p>这是第四段完整的散文内容，补充说明译者在修订过程中的取舍与校勘原则，维持正常的散文段落长度。</p>`,
+            `<p>这是第五段完整的散文内容，交代各版本之间的差异以及本书在文学史上的地位与影响范围。</p>`,
+            `<p>所谓物语也者，初不必限于某人某事的实相记述，却是作</p>`,
+            `<p>者将他所见世态百相之好好坏坏，把那些屡见不嫌，屡闻不</p>`,
+            `<p>厌，希望传诸后世的种种细节，一吐为快地记留下来罢了。当</p>`,
+            `<p>然啦，当其欲褒扬之时，难免尽选其善者而书；当其欲求读者</p>`,
+            `<p>共鸣之际，则又不得不夸张渲染，使集众恶于一处。不过，大</p>`,
+            `<p>假构。</p>`,
+            `<p>正史的《日本纪》，不过只是略述其一端而已，还不如这些<a epub:type="noteref" href="#fn1">1</a></p>`,
+            `<p>物语记叙得详尽委婉呢。</p>`,
+            `<blockquote class="diagram"><p>“新县制”下国民党党政系统的法理形态</p><p>政的系统：中央政府→省政府→县政府→乡镇</p></blockquote>`,
+            `<p><strong>专题框 12-1：相对风险厌恶系数的微观估计</strong></p>`,
+            `<p>我们可以用一个简单的微观实验来估计消费者偏好。</p>`,
+            `<p><strong>期望回报率=资金的时间价值（无风险利率）+风险溢价</strong></p>`,
+            `<p>风险溢价=风险的度量×风险的价格</p>`,
+            `<p>两个公式的差别在于风险的度量方法完全不同。</p>`,
+            `<p>献给我的父亲徐宗健以及多年来一直支持我的家人朋友</p>`,
+            `<p>他们让这一切变得可能。</p>`,
+            `<p>第三条 乙方在本契约签订之日起一个月内，向甲方支付</p>`,
+            `<p><b>一金二百万圆也(含税)</b><a id="n25" href="#fn25"><sup>注25</sup></a></p>`,
+            `<p>公子寄空蝉的信上写道：“前日关口相逢，足证宿缘非浅。只是</p>`,
+            `<p>地名逢坂虽堪喜，</p>`,
+          ].join("\n"),
+        },
+        {
+          id: "epic",
+          href: "ch2.xhtml",
+          title: "史诗",
+          body: verseLines.join("\n"),
+        },
+      ]),
+    );
+
+    const report = await auditEpubText(epubPath);
+    expect(report.status).toBe("fail");
+    const epicHighs = report.findings.filter(
+      (f) => f.path === "EPUB/ch2.xhtml",
+    );
+    expect(epicHighs).toEqual([]);
+    const proseHighs = report.findings.filter(
+      (f) => f.path === "EPUB/ch1.xhtml",
+    );
+    expect(proseHighs.length).toBe(6);
+    expect(
+      proseHighs.every(
+        (f) => f.code === "MID_SENTENCE_BREAK" && f.severity === "high",
+      ),
+    ).toBe(true);
   });
 
   it("avoids false positives on monologues, dash dialogue, poetry, lists, tables, frontmatter, and English prose", async () => {

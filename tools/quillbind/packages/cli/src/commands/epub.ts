@@ -1,6 +1,7 @@
 import {
   auditEpub,
   auditEpubAds,
+  auditEpubText,
   auditFileSplit,
   checkNotes,
   conversionTarget,
@@ -34,6 +35,7 @@ export const EPUB_HELP = {
   core: [
     "quillbind epub inspect|audit <file.epub>",
     "quillbind epub audit-ads <file.epub> [--vision]",
+    "quillbind epub audit-text <file.epub> [--include-review]",
     "quillbind epub split-plan <file.epub|file.mobi|file.azw3> --output plan.json",
     "quillbind epub split <file.epub|file.mobi|file.azw3> --plan plan.json --output new-directory",
     "quillbind epub check-notes <file.epub> [--execute-scripts] [--cases CASES.json] [--reports DIRECTORY]",
@@ -202,6 +204,13 @@ export async function runEpubCommand(ctx: CliContext): Promise<CommandResult> {
       return {
         output: await auditEpubAds(file, {
           vision: values.vision,
+          signal,
+        }),
+      };
+    case "audit-text":
+      return {
+        output: await auditEpubText(file, {
+          includeReview: values["include-review"],
           signal,
         }),
       };

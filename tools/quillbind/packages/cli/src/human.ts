@@ -274,12 +274,36 @@ function formatEpubAdAudit(item: Record<string, unknown>): string {
   return lines.join("\n") + "\n";
 }
 
+function formatEpubTextAudit(item: Record<string, unknown>): string {
+  const summary = record(item.summary);
+  const lines = [
+    `Text audit: ${optionalText(item.status).toUpperCase()}`,
+    `File: ${optionalText(item.file)}`,
+    `SHA-256: ${optionalText(item.sha256)}`,
+    `Scanned: docs=${optionalText(summary.documentsScanned)}, paragraphs=${optionalText(summary.paragraphsScanned)}`,
+    `Findings: high=${optionalText(summary.highCount)}, review=${optionalText(summary.reviewCount)}, total=${optionalText(summary.totalFindings)}`,
+  ];
+  const entries = Array.isArray(item.findings) ? item.findings.map(record) : [];
+  for (const f of entries) {
+    const pRange =
+      f.nextParagraphIndex !== undefined
+        ? `p[${optionalText(f.paragraphIndex)}]->p[${optionalText(f.nextParagraphIndex)}]`
+        : `p[${optionalText(f.paragraphIndex)}]`;
+    const nextPart = f.nextExcerpt ? ` || ${optionalText(f.nextExcerpt)}` : "";
+    lines.push(
+      `[${optionalText(f.severity)} ${optionalText(f.code)}] ${optionalText(f.path)} ${pRange} — ${optionalText(f.tailExcerpt)}${nextPart}`,
+    );
+  }
+  return lines.join("\n") + "\n";
+}
+
 function formatSpecialOperation(item: Record<string, unknown>): string | null {
   if (item.operation === "check-notes") return formatCheckNotes(item);
   if (item.operation === "novel-inspect") return formatNovelInspect(item);
   if (item.operation === "novel-fetch") return formatNovelFetch(item);
   if (item.operation === "manga-package") return formatMangaPackage(item);
   if (item.operation === "epub-ad-audit") return formatEpubAdAudit(item);
+  if (item.operation === "epub-text-audit") return formatEpubTextAudit(item);
   return null;
 }
 

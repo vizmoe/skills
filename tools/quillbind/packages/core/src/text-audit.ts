@@ -1,13 +1,25 @@
 import path from "node:path";
-import type { Document as XmlDocument, Element, Node } from "@xmldom/xmldom";
+import type { Element, Node } from "@xmldom/xmldom";
 import { inspectBytes, type EpubInspection } from "./epub.js";
 import { checkAbort } from "./errors.js";
 import { readSourceFile } from "./files.js";
 import {
-  isDedicatedNoteDocument,
-  isNoteSectionHeading,
-} from "./unlinked-notes.js";
-import { attr, elements, NS } from "./xml.js";
+  countChar,
+  extractText,
+  FOOTNOTE_PREFIX_RE,
+  hasAncestor,
+  headExcerpt,
+  isFootnoteContainerElement,
+  isNonProseParagraph,
+  isNotesDocument,
+  isNotesSectionElement,
+  localTag,
+  nextNonEmptySiblingText,
+  normalizeInlineText,
+  shouldSkipProseDocument,
+  tailExcerpt,
+} from "./text-audit-dom.js";
+import { elements, NS } from "./xml.js";
 
 export type TextFindingSeverity = "high" | "review";
 
@@ -62,70 +74,6 @@ const QUOTE_FAMILIES: readonly QuoteFamily[] = [
   { open: "『", close: "』" },
 ];
 
-const SKIP_DOC_EPUB_TYPES = new Set([
-  "cover",
-  "titlepage",
-  "toc",
-  "landmarks",
-  "loi",
-  "lot",
-  "page-list",
-  "copyright-page",
-  "colophon",
-  "index",
-  "bibliography",
-]);
-
-const NOTE_EPUB_TYPES = new Set(["footnotes", "endnotes", "rearnotes"]);
-const FOOTNOTE_ITEM_EPUB_TYPES = new Set(["footnote", "endnote", "rearnote"]);
-const NOTE_ROLES = new Set(["doc-endnotes", "doc-footnotes"]);
-const FOOTNOTE_ITEM_ROLES = new Set(["doc-footnote", "doc-endnote"]);
-
-const SKIP_DOC_NAME_RE =
-  /(?:^|[-_\d])(?:cover|titlepage|toc|nav|contents|copyright|colophon|index|bibliography|biblio)(?:[-_\d.]|$)/i;
-
-const SKIP_DOC_TITLE_RE =
-  /^(?:封面|扉页|扉頁|版权页|版權頁|版权信息|版權資訊|目录|目錄|索引|参考文献|參考文獻|图书在版编目|圖書在版編目|copyright|contents|table of contents|colophon|index|bibliography|title\s*page|cover)$/iu;
-
-const NOTE_DOC_NAME_RE =
-  /(?:^|[-_\d])(?:notes?|endnotes?|footnotes?|annotations?)(?:[-_\d.]|$)/i;
-
-const FOOTNOTE_PREFIX_RE = /^(?:注|註)\s*\d+\s*[:：.、)）\s]/u;
-
-const NON_PROSE_ANCESTORS = new Set([
-  "table",
-  "thead",
-  "tbody",
-  "tfoot",
-  "ul",
-  "ol",
-  "dl",
-  "pre",
-  "code",
-  "figure",
-  "figcaption",
-  "nav",
-  "h1",
-  "h2",
-  "h3",
-  "h4",
-  "h5",
-  "h6",
-  "header",
-  "footer",
-  "math",
-  "svg",
-  "script",
-  "style",
-  "template",
-]);
-
-const NON_PROSE_CLASS_RE =
-  /(?:^|\s)(?:author|date|head|chapter|part|scene)(?:\s|$)|(?:^|[-_\s])(?:poem|verse|poetry|waka|haiku|lyric|song|caption|figcaption|toc|index|biblio|bibliography|copyright|colophon|signature|title|subtitle|heading|chapter-num(?:ber)?|part-num(?:ber)?|scene-break|section-break)(?:[-_\s]|$)/i;
-
-const VERSE_CONTAINER_CLASS_RE =
-  /(?:^|[-_\s])(?:poem|verse|poetry|waka|haiku|lyric|song|epigraph)(?:[-_\s]|$)/i;
-
 const TRAILING_ISOLATED_OPEN_RE =
   /(?:^|[。！？…—!?.~～：:）)】」』”\s])[“「『]$/u;
 
@@ -133,12 +81,23 @@ const LEADING_ISOLATED_CLOSE_RE = /^[”」』]/u;
 
 const DASH_DIALOGUE_START_RE = /^(?:——|――)/u;
 
+const QUOTE_PAIR_PUNCT_END_RE =
+  /[。！？…!?.;；:：，、—\-~～)）\]】》〉'"”’」』]$/u;
+
+const OPENING_QUOTE_START_RE = /^[“「『]/u;
+
+const VERSE_LINE_MAX_LEN = 32;
+
+const VERSE_TERMINAL_END_RE = /[。！？!?…][”’」』"'）)]*$/u;
+
 const COMMA_BREAK_END_RE = /[，、]$/u;
 
 const SALUTATION_RE =
   /^(?:亲爱的|尊敬的|敬爱的|各位|诸位|Dear\b).{0,18}[，、]$/iu;
 
-const FOOTNOTE_TRUNCATED_END_RE = /[，、：:（(《〈【[]$/u;
+const FOOTNOTE_COLON_END_RE = /[：:]$/u;
+
+const FOOTNOTE_TRUNCATED_END_RE = /[，、（(《〈【[]$/u;
 
 const ACCEPTABLE_BREAK_END_RE =
   /[。！？…”’』」》）)—…:：；!?.~～)）\]】A-Za-z0-9]$/u;
@@ -155,175 +114,6 @@ interface ExtractedParagraph {
   parent: Node | null;
   text: string;
   textNoSup: string;
-}
-
-function localTag(node: Node): string {
-  if (node.nodeType !== 1) return "";
-  const el = node as Element;
-  return (el.localName ?? el.nodeName).toLowerCase();
-}
-
-function tokenSet(value: string): string[] {
-  return value.toLowerCase().split(/\s+/u).filter(Boolean);
-}
-
-function normalizeInlineText(raw: string): string {
-  return raw
-    .replace(/\u00a0/gu, " ")
-    .replace(/\s+/gu, " ")
-    .trim();
-}
-
-function extractText(node: Node, skipSup: boolean): string {
-  if (node.nodeType === 3 || node.nodeType === 4) return node.nodeValue ?? "";
-  if (node.nodeType !== 1) return "";
-  const tag = localTag(node);
-  if (skipSup && tag === "sup") return "";
-  if (tag === "script" || tag === "style" || tag === "template") return "";
-  let out = "";
-  for (const child of Array.from(node.childNodes)) {
-    out += extractText(child, skipSup);
-  }
-  return out;
-}
-
-function countChar(text: string, ch: string): number {
-  let count = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === ch) count++;
-  }
-  return count;
-}
-
-function tailExcerpt(text: string, maxLen = 40): string {
-  return text.length <= maxLen ? text : `…${text.slice(-maxLen)}`;
-}
-
-function headExcerpt(text: string, maxLen = 40): string {
-  return text.length <= maxLen ? text : `${text.slice(0, maxLen)}…`;
-}
-
-function getDocumentTitle(doc: XmlDocument): string {
-  const titleEl =
-    elements(doc, "title", NS.xhtml)[0] ?? elements(doc, "title")[0];
-  return normalizeInlineText(titleEl?.textContent ?? "");
-}
-
-function hasAnyToken(
-  el: Element,
-  attrName: string,
-  tokens: ReadonlySet<string>,
-): boolean {
-  return tokenSet(attr(el, attrName)).some((t) => tokens.has(t));
-}
-
-function isFootnoteContainerElement(el: Element): boolean {
-  return (
-    hasAnyToken(el, "epub:type", FOOTNOTE_ITEM_EPUB_TYPES) ||
-    hasAnyToken(el, "role", FOOTNOTE_ITEM_ROLES)
-  );
-}
-
-function isNotesSectionElement(el: Element): boolean {
-  return (
-    hasAnyToken(el, "epub:type", NOTE_EPUB_TYPES) ||
-    hasAnyToken(el, "role", NOTE_ROLES)
-  );
-}
-
-function hasAncestor(
-  el: Element,
-  predicate: (ancestor: Element, tag: string) => boolean,
-): boolean {
-  let cur: Node | null = el.parentNode;
-  while (cur && cur.nodeType === 1) {
-    const parent = cur as Element;
-    if (predicate(parent, localTag(parent))) return true;
-    cur = parent.parentNode;
-  }
-  return false;
-}
-
-function isNotesDocument(docPath: string, doc: XmlDocument): boolean {
-  if (isDedicatedNoteDocument(doc)) return true;
-  const title = getDocumentTitle(doc);
-  if (title && isNoteSectionHeading(title)) return true;
-  const baseName = path.posix.basename(docPath, path.posix.extname(docPath));
-  if (NOTE_DOC_NAME_RE.test(baseName)) return true;
-  const body = elements(doc, "body", NS.xhtml)[0] ?? doc.documentElement;
-  if (!body) return false;
-  if (isNotesSectionElement(body)) return true;
-  const allParagraphs = elements(body, "p");
-  let nonEmpty = 0;
-  let notePrefixed = 0;
-  for (const p of allParagraphs) {
-    const t = normalizeInlineText(extractText(p, false));
-    if (!t) continue;
-    nonEmpty++;
-    if (FOOTNOTE_PREFIX_RE.test(t)) notePrefixed++;
-  }
-  return nonEmpty >= 3 && notePrefixed / nonEmpty >= 0.5;
-}
-
-function shouldSkipProseDocument(docPath: string, doc: XmlDocument): boolean {
-  const baseName = path.posix.basename(docPath, path.posix.extname(docPath));
-  if (SKIP_DOC_NAME_RE.test(baseName)) return true;
-  const title = getDocumentTitle(doc);
-  if (title && SKIP_DOC_TITLE_RE.test(title)) return true;
-  const body = elements(doc, "body", NS.xhtml)[0] ?? doc.documentElement;
-  if (!body) return true;
-  if (hasAnyToken(body, "epub:type", SKIP_DOC_EPUB_TYPES)) return true;
-  const sections = elements(body, "section");
-  if (
-    sections.length === 1 &&
-    hasAnyToken(sections[0]!, "epub:type", SKIP_DOC_EPUB_TYPES)
-  ) {
-    return true;
-  }
-  const tables = elements(body, "table");
-  if (tables.length > 0) {
-    const totalLen = normalizeInlineText(extractText(body, false)).length;
-    const tableLen = tables.reduce(
-      (sum, t) => sum + normalizeInlineText(extractText(t, false)).length,
-      0,
-    );
-    if (totalLen > 0 && tableLen / totalLen > 0.5) return true;
-  }
-  return false;
-}
-
-function isVerseBlockquote(bq: Element): boolean {
-  if (VERSE_CONTAINER_CLASS_RE.test(attr(bq, "class"))) return true;
-  if (elements(bq, "br").length > 0) return true;
-  const ps = elements(bq, "p");
-  if (ps.length >= 2) {
-    const shortCount = ps.filter(
-      (p) => normalizeInlineText(extractText(p, false)).length <= 24,
-    ).length;
-    if (shortCount === ps.length) return true;
-  }
-  return false;
-}
-
-function isNonProseParagraph(p: Element): boolean {
-  if (NON_PROSE_CLASS_RE.test(attr(p, "class"))) return true;
-  return hasAncestor(p, (ancestor, tag) => {
-    if (NON_PROSE_ANCESTORS.has(tag)) return true;
-    if (tag === "blockquote" && isVerseBlockquote(ancestor)) return true;
-    if (
-      (tag === "div" || tag === "aside" || tag === "section") &&
-      VERSE_CONTAINER_CLASS_RE.test(attr(ancestor, "class"))
-    ) {
-      return true;
-    }
-    if (
-      isFootnoteContainerElement(ancestor) ||
-      isNotesSectionElement(ancestor)
-    ) {
-      return true;
-    }
-    return false;
-  });
 }
 
 function areAdjacentSiblingParagraphs(
@@ -389,9 +179,14 @@ function checkQuoteUnbalancedPair(
     const nextClose = countChar(next.text, family.close);
     if (nextClose <= nextOpen) continue;
     if (next.text.startsWith(family.open)) continue;
+    const severity: TextFindingSeverity = QUOTE_PAIR_PUNCT_END_RE.test(
+      prev.textNoSup,
+    )
+      ? "review"
+      : "high";
     return {
       code: "QUOTE_UNBALANCED_PAIR",
-      severity: "high",
+      severity,
       path: docPath,
       paragraphIndex: prevIdx,
       nextParagraphIndex: nextIdx,
@@ -403,19 +198,55 @@ function checkQuoteUnbalancedPair(
   return null;
 }
 
+function isVerseLine(p: ExtractedParagraph): boolean {
+  return (
+    p.textNoSup.length <= VERSE_LINE_MAX_LEN &&
+    !VERSE_TERMINAL_END_RE.test(p.textNoSup)
+  );
+}
+
+function findShortNonTerminalRun(
+  paragraphs: ExtractedParagraph[],
+): Set<number> {
+  const excluded = new Set<number>();
+  let start = 0;
+  while (start < paragraphs.length) {
+    if (!isVerseLine(paragraphs[start]!)) {
+      start++;
+      continue;
+    }
+    let end = start + 1;
+    while (
+      end < paragraphs.length &&
+      areAdjacentSiblingParagraphs(paragraphs[end - 1]!, paragraphs[end]!) &&
+      isVerseLine(paragraphs[end]!)
+    ) {
+      end++;
+    }
+    if (end - start >= 3) {
+      for (let k = start; k < end; k++) excluded.add(k);
+    }
+    start = end;
+  }
+  return excluded;
+}
+
 function checkCommaTrailingBreak(
   docPath: string,
   prev: ExtractedParagraph,
   prevIdx: number,
   next: ExtractedParagraph,
   nextIdx: number,
+  inVerseRun: boolean,
 ): TextAuditFinding | null {
   if (prev.textNoSup.length < 6) return null;
   if (!COMMA_BREAK_END_RE.test(prev.textNoSup)) return null;
   if (SALUTATION_RE.test(prev.textNoSup)) return null;
+  if (OPENING_QUOTE_START_RE.test(next.text)) return null;
+  if (inVerseRun) return null;
   return {
     code: "COMMA_TRAILING_BREAK",
-    severity: "high",
+    severity: "review",
     path: docPath,
     paragraphIndex: prevIdx,
     nextParagraphIndex: nextIdx,
@@ -469,6 +300,8 @@ function scanProseParagraphs(
     paragraphs.push({ element: p, parent: p.parentNode, text, textNoSup });
   }
 
+  const verseRun = findShortNonTerminalRun(paragraphs);
+
   for (let i = 0; i < paragraphs.length; i++) {
     const prev = paragraphs[i]!;
     const next = paragraphs[i + 1];
@@ -492,9 +325,16 @@ function scanProseParagraphs(
         findings.push(unbalanced);
         continue;
       }
-      const comma = checkCommaTrailingBreak(docPath, prev, i, next, i + 1);
-      if (comma) {
-        findings.push(comma);
+      if (COMMA_BREAK_END_RE.test(prev.textNoSup)) {
+        const comma = checkCommaTrailingBreak(
+          docPath,
+          prev,
+          i,
+          next,
+          i + 1,
+          verseRun.has(i),
+        );
+        if (comma) findings.push(comma);
         continue;
       }
       const mid = checkMidSentenceBreak(docPath, prev, i, next, i + 1);
@@ -548,28 +388,11 @@ function hasClosingQuoteInNextSibling(
   family: QuoteFamily,
   inNotesDoc: boolean,
 ): boolean {
-  const inContainer = hasAncestor(
-    el,
-    (ancestor) =>
-      isFootnoteContainerElement(ancestor) || isNotesSectionElement(ancestor),
+  const nextText = nextNonEmptySiblingText(el, inNotesDoc);
+  return (
+    nextText !== null &&
+    countChar(nextText, family.close) > countChar(nextText, family.open)
   );
-  if (!inContainer && !inNotesDoc) return false;
-  let cur: Node | null = el.nextSibling;
-  while (cur) {
-    if (cur.nodeType === 1) {
-      const nextText = normalizeInlineText(extractText(cur, false));
-      if (!nextText) {
-        cur = cur.nextSibling;
-        continue;
-      }
-      if (FOOTNOTE_PREFIX_RE.test(nextText)) return false;
-      return (
-        countChar(nextText, family.close) > countChar(nextText, family.open)
-      );
-    }
-    cur = cur.nextSibling;
-  }
-  return false;
 }
 
 function scanFootnotes(
@@ -618,6 +441,20 @@ function scanFootnotes(
       continue;
     }
 
+    if (FOOTNOTE_COLON_END_RE.test(text)) {
+      if (nextNonEmptySiblingText(el, inNotesDoc) === null) {
+        findings.push({
+          code: "FOOTNOTE_UNCLOSED_TAIL",
+          severity: "review",
+          path: docPath,
+          paragraphIndex: currentIdx,
+          tailExcerpt: tailExcerpt(text),
+          message: `Footnote ends with trailing colon ("${text.slice(-1)}") without a continuation sibling`,
+        });
+      }
+      continue;
+    }
+
     if (FOOTNOTE_TRUNCATED_END_RE.test(text)) {
       findings.push({
         code: "FOOTNOTE_UNCLOSED_TAIL",
@@ -639,7 +476,10 @@ export async function auditEpubText(
   checkAbort(options.signal);
   const resolved = path.resolve(filePath);
   const bytes = await readSourceFile(resolved);
-  const inspection: EpubInspection = inspectBytes(bytes);
+  const inspection: EpubInspection = inspectBytes(bytes, false, {
+    stripBom: true,
+    skipRemoteResources: true,
+  });
 
   const manifestById = new Map(
     inspection.manifest.map((item) => [item.id, item]),

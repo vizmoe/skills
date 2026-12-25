@@ -31,22 +31,36 @@ interface TestDoc {
   properties?: string;
   epubType?: string;
   inSpine?: boolean;
+  bom?: boolean;
 }
 
-function buildEpubBytes(docs: TestDoc[]): Uint8Array {
-  const manifestItems = docs.map((d) => {
-    const props = d.properties ? ` properties="${d.properties}"` : "";
-    return `<item id="${d.id}" href="${d.href}" media-type="application/xhtml+xml"${props}/>`;
-  });
+interface BuildEpubOptions {
+  containerBom?: boolean;
+  opfBom?: boolean;
+  extraManifestItems?: string[];
+}
+
+function buildEpubBytes(
+  docs: TestDoc[],
+  options: BuildEpubOptions = {},
+): Uint8Array {
+  const manifestItems = [
+    ...docs.map((d) => {
+      const props = d.properties ? ` properties="${d.properties}"` : "";
+      return `<item id="${d.id}" href="${d.href}" media-type="application/xhtml+xml"${props}/>`;
+    }),
+    ...(options.extraManifestItems ?? []),
+  ];
   const spineItems = docs
     .filter((d) => d.inSpine !== false)
     .map((d) => `<itemref idref="${d.id}"/>`);
 
+  const bom = (enabled?: boolean) => (enabled ? "\uFEFF" : "");
   const files: Array<{ name: string; data: string }> = [
     { name: "mimetype", data: "application/epub+zip" },
     {
       name: "META-INF/container.xml",
-      data: `<?xml version="1.0" encoding="utf-8"?>
+      data: `${bom(options.containerBom)}<?xml version="1.0" encoding="utf-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles>
     <rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/>
@@ -55,7 +69,7 @@ function buildEpubBytes(docs: TestDoc[]): Uint8Array {
     },
     {
       name: "EPUB/package.opf",
-      data: `<?xml version="1.0" encoding="utf-8"?>
+      data: `${bom(options.opfBom)}<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="uid">urn:uuid:00000000-0000-4000-8000-000000000285</dc:identifier>
@@ -73,7 +87,7 @@ function buildEpubBytes(docs: TestDoc[]): Uint8Array {
     const bodyAttr = d.epubType ? ` epub:type="${d.epubType}"` : "";
     files.push({
       name: `EPUB/${d.href}`,
-      data: `<?xml version="1.0" encoding="utf-8"?>
+      data: `${bom(d.bom)}<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN">
 <head><title>${d.title}</title></head>
 <body${bodyAttr}>${d.body}</body>
@@ -139,7 +153,7 @@ describe("EPUB prose text audit (audit-text)", () => {
     expect(report.findings.every((f) => f.severity === "high")).toBe(true);
   });
 
-  it("detects QUOTE_UNBALANCED_PAIR for “”, 「」, and 『』 without double-reporting orphans", async () => {
+  it("classifies QUOTE_UNBALANCED_PAIR as high mid-sentence and review after terminal/clause punctuation", async () => {
     const dir = await makeTempDir("quillbind-text-unbal-");
     const epubPath = path.join(dir, "unbalanced.epub");
     await fs.writeFile(
@@ -158,20 +172,36 @@ describe("EPUB prose text audit (audit-text)", () => {
             `<p>とても大切な一節です』と書き留めた。</p>`,
             `<p>“您还真是‘不到黄河心不死’呢。好吧，那我接着说——</p>`,
             `<p>あきらめない”。当时我还不知道原来中文里也有意思相近的成语。</p>`,
+            `<p>“冷露凄风夜，深宫泪满襟。</p>`,
+            `<p>遥怜荒渚上，小草太孤零。”</p>`,
+            `<p>“Why not go out on a limb?</p>`,
+            `<p>That’s where the fruit is.”</p>`,
           ].join("\n"),
         },
       ]),
     );
 
-    const report = await auditEpubText(epubPath);
-    expect(report.status).toBe("fail");
-    expect(report.summary.highCount).toBe(4);
+    const defaultReport = await auditEpubText(epubPath);
+    expect(defaultReport.status).toBe("fail");
+    expect(defaultReport.summary.highCount).toBe(3);
+    expect(defaultReport.summary.reviewCount).toBe(3);
     expect(
-      report.findings.every((f) => f.code === "QUOTE_UNBALANCED_PAIR"),
+      defaultReport.findings.every(
+        (f) => f.code === "QUOTE_UNBALANCED_PAIR" && f.severity === "high",
+      ),
     ).toBe(true);
+
+    const reviewReport = await auditEpubText(epubPath, { includeReview: true });
+    expect(reviewReport.findings).toHaveLength(6);
+    expect(
+      reviewReport.findings.every((f) => f.code === "QUOTE_UNBALANCED_PAIR"),
+    ).toBe(true);
+    expect(
+      reviewReport.findings.filter((f) => f.severity === "review"),
+    ).toHaveLength(3);
   });
 
-  it("detects COMMA_TRAILING_BREAK for CJK comma and dunhao between prose paragraphs", async () => {
+  it("reports COMMA_TRAILING_BREAK as review and suppresses dialogue-intro, salutation, and short verse runs", async () => {
     const dir = await makeTempDir("quillbind-text-comma-");
     const epubPath = path.join(dir, "comma.epub");
     await fs.writeFile(
@@ -184,21 +214,31 @@ describe("EPUB prose text audit (audit-text)", () => {
           body: [
             `<p>“啊——”她凝视着我的脸，塌下肩膀，发出了脱力的声音，</p>`,
             `<p>“……太好了。”</p>`,
+            `<p>克里夫这样询问之后，</p>`,
+            `<p>「其实我也不清楚。」</p>`,
             `<p>桌子上散落着旧信件、照片、干花和几枚生锈的钥匙、</p>`,
             `<p>以及一本边缘已经发黄的笔记本。</p>`,
             `<p>亲爱的朋友，</p>`,
             `<p>见信如晤。</p>`,
+            `<p>歌唱吧女神歌唱英雄愤怒，</p>`,
+            `<p>他的暴怒招致了凶险灾祸，</p>`,
+            `<p>把许多强健灵魂送入冥府，</p>`,
+            `<p>让他们的尸身化作飞鸟食。</p>`,
           ].join("\n"),
         },
       ]),
     );
 
-    const report = await auditEpubText(epubPath);
-    expect(report.status).toBe("fail");
-    expect(report.summary.highCount).toBe(2);
-    expect(
-      report.findings.every((f) => f.code === "COMMA_TRAILING_BREAK"),
-    ).toBe(true);
+    const defaultReport = await auditEpubText(epubPath);
+    expect(defaultReport.status).toBe("pass");
+    expect(defaultReport.summary.highCount).toBe(0);
+    expect(defaultReport.summary.reviewCount).toBe(1);
+    expect(defaultReport.findings).toEqual([]);
+
+    const reviewReport = await auditEpubText(epubPath, { includeReview: true });
+    expect(reviewReport.findings).toHaveLength(1);
+    expect(reviewReport.findings[0]?.code).toBe("COMMA_TRAILING_BREAK");
+    expect(reviewReport.findings[0]?.severity).toBe("review");
   });
 
   it("detects FOOTNOTE_UNCLOSED_TAIL in dedicated note docs and inline footnote blocks", async () => {
@@ -431,14 +471,128 @@ describe("EPUB prose text audit (audit-text)", () => {
       ]),
     );
 
-    const report = await auditEpubText(epubPath);
+    const report = await auditEpubText(epubPath, { includeReview: true });
     expect(report.summary.paragraphsScanned).toBe(6);
-    expect(report.summary.highCount).toBe(3);
-    expect(report.findings.map((f) => f.code)).toEqual([
-      "QUOTE_UNBALANCED_PAIR",
-      "QUOTE_EDGE_ORPHAN",
-      "COMMA_TRAILING_BREAK",
+    expect(report.summary.highCount).toBe(1);
+    expect(report.summary.reviewCount).toBe(2);
+    expect(report.findings.map((f) => [f.code, f.severity])).toEqual([
+      ["QUOTE_UNBALANCED_PAIR", "review"],
+      ["QUOTE_EDGE_ORPHAN", "high"],
+      ["COMMA_TRAILING_BREAK", "review"],
     ]);
+  });
+
+  it("suppresses FOOTNOTE_UNCLOSED_TAIL trailing colons with a continuation sibling and downgrades standalone colons to review", async () => {
+    const dir = await makeTempDir("quillbind-text-fn-colon-");
+    const epubPath = path.join(dir, "fn-colon.epub");
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes([
+        {
+          id: "notes",
+          href: "notes.xhtml",
+          title: "Endnotes",
+          body: [
+            `<p>After his death, his colleague recalled his love of flight:</p>`,
+            `<p><em>On November 6, 1948, he flew from Morgantown.</em></p>`,
+            `<p>注1: 本书另有如下说明：</p>`,
+            `<ul><li>第一条说明。</li></ul>`,
+            `<p>注2: 孤立冒号结尾，无后续兄弟块：</p>`,
+          ].join("\n"),
+        },
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: [
+            `<aside epub:type="footnote" id="fn1"><p>行内冒号后有列表:</p><ul><li>条目一</li></ul></aside>`,
+            `<aside epub:type="footnote" id="fn2"><p>行内孤立冒号结尾：</p></aside>`,
+          ].join("\n"),
+        },
+      ]),
+    );
+
+    const defaultReport = await auditEpubText(epubPath);
+    expect(defaultReport.status).toBe("pass");
+    expect(defaultReport.summary.highCount).toBe(0);
+    expect(defaultReport.summary.reviewCount).toBe(2);
+
+    const reviewReport = await auditEpubText(epubPath, { includeReview: true });
+    expect(reviewReport.findings).toHaveLength(2);
+    expect(
+      reviewReport.findings.every(
+        (f) => f.code === "FOOTNOTE_UNCLOSED_TAIL" && f.severity === "review",
+      ),
+    ).toBe(true);
+  });
+
+  it("strips UTF-8 BOM and ignores REMOTE_RESOURCE manifest entries during read-only audit", async () => {
+    const dir = await makeTempDir("quillbind-text-resilience-");
+    const epubPath = path.join(dir, "bom-remote.epub");
+    await fs.writeFile(
+      epubPath,
+      buildEpubBytes(
+        [
+          {
+            id: "ch1",
+            href: "ch1.xhtml",
+            title: "第一章",
+            bom: true,
+            body: [
+              `<p>这是带 BOM 的正文段落，结尾出现了孤立引号。“</p>`,
+              `<p>真的吗？”</p>`,
+            ].join("\n"),
+          },
+        ],
+        {
+          containerBom: true,
+          opfBom: true,
+          extraManifestItems: [
+            `<item id="sony-font" href="res:///opt/sony/ebook/FONT/tt0011m_.ttf" media-type="font/ttf"/>`,
+            `<item id="cdn-font" href="https://fastly.jsdelivr.net/gh/example/FZFSJW.woff2" media-type="font/woff2"/>`,
+          ],
+        },
+      ),
+    );
+
+    const report = await auditEpubText(epubPath);
+    expect(report.status).toBe("fail");
+    expect(report.summary.documentsScanned).toBe(1);
+    expect(report.summary.highCount).toBe(1);
+    expect(report.findings[0]?.code).toBe("QUOTE_EDGE_ORPHAN");
+  });
+
+  it("keeps strict inspectBytes rejecting BOM and REMOTE_RESOURCE entries", async () => {
+    const { inspectBytes } = await import("../packages/core/src/epub.js");
+    const bomBytes = buildEpubBytes(
+      [
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: `<p>正文。</p>`,
+        },
+      ],
+      { containerBom: true },
+    );
+    expect(() => inspectBytes(bomBytes)).toThrow(/container\.xml/);
+
+    const remoteBytes = buildEpubBytes(
+      [
+        {
+          id: "ch1",
+          href: "ch1.xhtml",
+          title: "第一章",
+          body: `<p>正文。</p>`,
+        },
+      ],
+      {
+        extraManifestItems: [
+          `<item id="cdn-font" href="https://example.com/font.woff2" media-type="font/woff2"/>`,
+        ],
+      },
+    );
+    expect(() => inspectBytes(remoteBytes)).toThrow(/Unexpected resource URI/);
   });
 
   it("scans inline 注N: footnotes exclusively in scanFootnotes without double-counting or duplicate prose findings", async () => {

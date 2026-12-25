@@ -219,6 +219,24 @@ export function deliveryAuditSchema() {
               },
             },
             zhconvertLock: { type: "string" },
+            catalogLock: { type: "string" },
+            editionLock: { type: "string" },
+            subtitleDisposition: {
+              type: "object",
+              required: ["disposition", "reason"],
+              properties: {
+                disposition: {
+                  enum: Object.keys(BIBLIOGRAPHY_RULES.subtitleDispositions),
+                },
+                reason: { type: "string" },
+                evidence: {
+                  oneOf: [
+                    { type: "string" },
+                    { type: "array", items: { type: "string" } },
+                  ],
+                },
+              },
+            },
             series: {
               oneOf: [
                 { type: "string" },

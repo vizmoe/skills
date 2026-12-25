@@ -5,6 +5,7 @@ import {
   space,
   stripTrailingChars,
 } from "./normalize-credits.js";
+import { normalizeSubtitleColon } from "./normalize-subtitle.js";
 
 const han = /\p{Script=Han}/u;
 
@@ -240,6 +241,7 @@ export function cleanTitle(
     removed.push("《》");
     title = quoted[1].trim();
   }
+  title = normalizeSubtitleColon(title);
   return { value: title, removed };
 }
 
@@ -723,4 +725,5 @@ export function cleanText(value: string, label?: RegExp): string {
 }
 
 export { fold as comparable } from "./normalize-credits.js";
+export { normalizeSubtitleColon } from "./normalize-subtitle.js";
 export const containsHan = (value: string) => han.test(value);

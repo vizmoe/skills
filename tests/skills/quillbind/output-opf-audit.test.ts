@@ -1230,4 +1230,410 @@ describe("real-EPUB OPF audit enforcement in delivery-audit.ts", () => {
       badRes.payload.issues.filter((i) => i.code === "OPF_TRANSLATOR_MISMATCH"),
     ).toHaveLength(2);
   });
+
+  it("enforces standalone official subtitle colon hygiene and lock subtitle completeness with series exemption", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "quillbind-opf-subtitle-"),
+    );
+    tempDirs.push(root);
+    const src = path.join(root, "src.epub");
+    await fs.writeFile(src, "src");
+
+    const goodCover = {
+      width: 600,
+      height: 900,
+      includeProperty: true,
+      includeMeta: true,
+    };
+
+    const writeEpub = async (name: string, opts: SyntheticEpubOptions) => {
+      const filePath = path.join(root, name);
+      const bytes = buildSyntheticEpub({ cover: goodCover, ...opts });
+      await fs.writeFile(filePath, bytes);
+      return { path: filePath, sha256: sha256(bytes) };
+    };
+
+    const writeJson = async (name: string, data: unknown) => {
+      const filePath = path.join(root, name);
+      await fs.writeFile(filePath, JSON.stringify(data));
+      return filePath;
+    };
+
+    const cjkGood = await writeEpub("人类简史：从动物到上帝.epub", {
+      title: "人类简史：从动物到上帝",
+    });
+    const cjkAsciiColon = await writeEpub("人类简史: 从动物到上帝.epub", {
+      title: "人类简史: 从动物到上帝",
+    });
+    const cjkSpacedFull = await writeEpub("人类简史 ： 从动物到上帝.epub", {
+      title: "人类简史 ： 从动物到上帝",
+    });
+    const cjkExtended = await writeEpub(
+      "人类简史：从动物到上帝（修订版）.epub",
+      {
+        title: "人类简史：从动物到上帝（修订版）",
+      },
+    );
+    const cjkNoColonSub = await writeEpub("人类简史 从动物到上帝.epub", {
+      title: "人类简史 从动物到上帝",
+    });
+    const cjkMissingSub = await writeEpub("人类简史.epub", {
+      title: "人类简史",
+    });
+    const cjkSafeNumeral = await writeEpub("中国近代史 1924:1949.epub", {
+      title: "中国近代史 1924:1949",
+    });
+    const cjkSafeRatio = await writeEpub("比例 1:1 的世界.epub", {
+      title: "比例 1:1 的世界",
+    });
+    const latinGood = await writeEpub("Sapiens: A Brief History.epub", {
+      title: "Sapiens: A Brief History",
+      language: "en",
+    });
+    const latinFullColon = await writeEpub("Sapiens：A Brief History.epub", {
+      title: "Sapiens：A Brief History",
+      language: "en",
+    });
+    const latinSpacedColon = await writeEpub("Sapiens : A Brief History.epub", {
+      title: "Sapiens : A Brief History",
+      language: "en",
+    });
+    const latinSafeTime = await writeEpub("Meeting at 12:30.epub", {
+      title: "Meeting at 12:30",
+      language: "en",
+    });
+    const latinSafeUrl = await writeEpub("url-guide.epub", {
+      title: "Guide to https://example.com:8080",
+      language: "en",
+    });
+    const seriesVol = await writeEpub("某系列 (01) 副题: 测试.epub", {
+      title: "某系列 (01) 副题: 测试",
+      series: { name: "某系列", position: "1" },
+    });
+
+    const cjkCatalogLock = await writeJson("cjk-catalog.lock.json", {
+      schemaVersion: 1,
+      metadata: {
+        title: "人类简史",
+        subtitle: "从动物到上帝",
+        description: "Official synopsis.",
+      },
+      digest: sha256("cjk-catalog"),
+    });
+    const latinEditionLock = await writeJson("latin-edition.lock.json", {
+      schemaVersion: 1,
+      metadata: {
+        title: "Sapiens",
+        subtitle: "A Brief History",
+      },
+      digest: sha256("latin-edition"),
+    });
+    const hantCatalogLock = await writeJson("hant-catalog.lock.json", {
+      schemaVersion: 1,
+      metadata: {
+        title: "人類簡史",
+        subtitle: "從動物到上帝",
+      },
+      digest: sha256("hant-catalog"),
+    });
+    const zhconvertLock = await writeJson("zhconvert.lock.json", {
+      kind: "quillbind-metadata-zhconvert",
+      provider: "https://zhconvert.org/",
+      target: "china",
+      converter: "China",
+      language: "zh-Hans-CN",
+      revision: "r1",
+      sourceFields: { subtitle: "從動物到上帝" },
+      fields: { subtitle: "从动物到上帝" },
+      entries: [],
+      digest: sha256("zc"),
+    });
+    const emptySubLock = await writeJson("empty-sub.lock.json", {
+      schemaVersion: 1,
+      metadata: { title: "人类简史", subtitle: "   " },
+      digest: sha256("empty-sub"),
+    });
+    const noSubLock = await writeJson("no-sub.lock.json", {
+      schemaVersion: 1,
+      metadata: { title: "人类简史" },
+      digest: sha256("no-sub"),
+    });
+
+    const passReport = await writeJson("pass-report.json", {
+      schemaVersion: 1,
+      status: "completed",
+      items: [
+        {
+          id: "cjk-good",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkGood,
+          originalDisposition: "preserved-by-user",
+          catalogLock: cjkCatalogLock,
+        },
+        {
+          id: "cjk-extended",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkExtended,
+          originalDisposition: "preserved-by-user",
+          catalogLock: cjkCatalogLock,
+        },
+        {
+          id: "cjk-zhconvert",
+          format: "epub",
+          language: "zh-Hans-CN",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkGood,
+          originalDisposition: "preserved-by-user",
+          catalogLock: hantCatalogLock,
+          zhconvertLock,
+        },
+        {
+          id: "cjk-disp-obi",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkMissingSub,
+          originalDisposition: "preserved-by-user",
+          catalogLock: cjkCatalogLock,
+          subtitleDisposition: {
+            disposition: "marketing-or-obi",
+            reason: "Only appears on belly-band promotional strip.",
+          },
+        },
+        {
+          id: "cjk-disp-series",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkMissingSub,
+          originalDisposition: "preserved-by-user",
+          catalogLock: cjkCatalogLock,
+          subtitleDisposition: {
+            disposition: "series-or-collection",
+            reason: "Collection label, not part of book title.",
+          },
+        },
+        {
+          id: "cjk-disp-variant",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkMissingSub,
+          originalDisposition: "preserved-by-user",
+          catalogLock: cjkCatalogLock,
+          subtitleDisposition: {
+            disposition: "variant-or-not-on-edition",
+            reason: "Absent from CIP and title page of this printing.",
+          },
+        },
+        {
+          id: "cjk-safe-numeral",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkSafeNumeral,
+          originalDisposition: "preserved-by-user",
+        },
+        {
+          id: "cjk-safe-ratio",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkSafeRatio,
+          originalDisposition: "preserved-by-user",
+        },
+        {
+          id: "latin-good",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: latinGood,
+          originalDisposition: "preserved-by-user",
+          editionLock: latinEditionLock,
+        },
+        {
+          id: "latin-safe-time",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: latinSafeTime,
+          originalDisposition: "preserved-by-user",
+        },
+        {
+          id: "latin-safe-url",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: latinSafeUrl,
+          originalDisposition: "preserved-by-user",
+        },
+        {
+          id: "series-exempt",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: seriesVol,
+          originalDisposition: "preserved-by-user",
+          catalogLock: cjkCatalogLock,
+        },
+        {
+          id: "empty-sub-legacy",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkMissingSub,
+          originalDisposition: "preserved-by-user",
+          catalogLock: emptySubLock,
+        },
+        {
+          id: "no-sub-legacy",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkMissingSub,
+          originalDisposition: "preserved-by-user",
+          catalogLock: noSubLock,
+        },
+        {
+          id: "wrong-colon-still-has-sub",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkAsciiColon,
+          originalDisposition: "preserved-by-user",
+          catalogLock: cjkCatalogLock,
+          subtitleDisposition: {
+            disposition: "variant-or-not-on-edition",
+            reason: "Check only colon hygiene here.",
+          },
+        },
+      ],
+    });
+    const passRes = await runAudit(passReport);
+    // All items except wrong-colon-still-has-sub should have zero issues; that item should emit ONLY TITLE_SUBTITLE_COLON_FORMAT
+    expect(passRes.rc).toBe(1);
+    expect(passRes.payload.issues).toEqual([
+      expect.objectContaining({
+        code: "TITLE_SUBTITLE_COLON_FORMAT",
+        actual: "人类简史: 从动物到上帝",
+        expected: "人类简史：从动物到上帝",
+      }),
+    ]);
+
+    const failReport = await writeJson("fail-report.json", {
+      schemaVersion: 1,
+      status: "completed",
+      items: [
+        {
+          id: "cjk-ascii-colon",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkAsciiColon,
+          originalDisposition: "preserved-by-user",
+        },
+        {
+          id: "cjk-spaced-full",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkSpacedFull,
+          originalDisposition: "preserved-by-user",
+        },
+        {
+          id: "latin-full-colon",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: latinFullColon,
+          originalDisposition: "preserved-by-user",
+        },
+        {
+          id: "latin-spaced-colon",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: latinSpacedColon,
+          originalDisposition: "preserved-by-user",
+        },
+        {
+          id: "missing-from-catalog-lock",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkMissingSub,
+          originalDisposition: "preserved-by-user",
+          catalogLock: cjkCatalogLock,
+        },
+        {
+          id: "missing-from-synopsis-lock",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkMissingSub,
+          originalDisposition: "preserved-by-user",
+          synopsis: {
+            origin: "catalog-lock",
+            lockPath: cjkCatalogLock,
+            value: "Official synopsis.",
+          },
+        },
+        {
+          id: "missing-from-edition-lock",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkMissingSub,
+          originalDisposition: "preserved-by-user",
+          editionLock: latinEditionLock,
+        },
+        {
+          id: "present-without-colon",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkNoColonSub,
+          originalDisposition: "preserved-by-user",
+          catalogLock: cjkCatalogLock,
+        },
+        {
+          id: "missing-disposition-reason",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkMissingSub,
+          originalDisposition: "preserved-by-user",
+          catalogLock: cjkCatalogLock,
+          subtitleDisposition: {
+            disposition: "marketing-or-obi",
+            reason: "   ",
+          },
+        },
+        {
+          id: "unknown-disposition",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkMissingSub,
+          originalDisposition: "preserved-by-user",
+          catalogLock: cjkCatalogLock,
+          subtitleDisposition: {
+            disposition: "dropped",
+            reason: "Not a valid disposition.",
+          },
+        },
+        {
+          id: "bare-string-disposition",
+          format: "epub",
+          source: { path: src, sha256: sha256("src") },
+          final: cjkMissingSub,
+          originalDisposition: "preserved-by-user",
+          catalogLock: cjkCatalogLock,
+          subtitleDisposition: "marketing-or-obi",
+        },
+      ],
+    });
+    const failRes = await runAudit(failReport);
+    expect(failRes.rc).toBe(1);
+    expect(
+      failRes.payload.issues.filter(
+        (i) => i.code === "TITLE_SUBTITLE_COLON_FORMAT",
+      ),
+    ).toHaveLength(4);
+    expect(
+      failRes.payload.issues.filter(
+        (i) => i.code === "SUBTITLE_MISSING_FROM_TITLE",
+      ),
+    ).toHaveLength(7);
+    expect(
+      failRes.payload.issues.filter(
+        (i) => i.code === "MISSING_SUBTITLE_DISPOSITION_REASON",
+      ),
+    ).toHaveLength(2);
+    expect(
+      failRes.payload.issues.filter(
+        (i) => i.code === "UNKNOWN_SUBTITLE_DISPOSITION",
+      ),
+    ).toHaveLength(1);
+  });
 });

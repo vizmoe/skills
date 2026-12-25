@@ -139,6 +139,21 @@ describe("typed skill rules and vocabulary constants", () => {
         requiresAttemptedSources: false,
       },
     });
+    expect(bibliography.subtitlePolicy).toEqual({
+      cjkSeparator: "：",
+      latinSeparator: ": ",
+      excludeSeries: true,
+      excludedSubtitleKinds: [
+        "marketing-or-obi",
+        "series-or-collection",
+        "award-or-edition-tag",
+      ],
+    });
+    expect(bibliography.subtitleDispositions).toEqual({
+      "marketing-or-obi": { requiresReason: true },
+      "series-or-collection": { requiresReason: true },
+      "variant-or-not-on-edition": { requiresReason: true },
+    });
     expect(delivery.statuses.completed?.filesWritten).toBe(true);
     expect(delivery.statuses.blocked?.filesWritten).toBe(false);
     expect(delivery.statuses["plan-only"]).toBeUndefined();

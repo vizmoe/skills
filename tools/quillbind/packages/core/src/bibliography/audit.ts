@@ -18,6 +18,7 @@ import {
   isWatermark,
   normalizeDate,
   normalizeLanguage,
+  normalizeSubtitleColon,
 } from "./normalize-fields.js";
 import {
   comicCreditElements,
@@ -95,14 +96,22 @@ function detectTitleFinding(node: InventoryNode, add: AddFinding) {
   const withoutExt = node.value
     .replace(/\.(?:epub|cbz|zip|txt|mobi|azw3?|pdf|docx?)$/i, "")
     .trim();
-  const cleaned = cleanTitle(withoutExt).value;
-  if (cleaned !== node.value)
+  const result = cleanTitle(withoutExt);
+  const cleaned = result.value;
+  if (cleaned !== node.value) {
+    const onlyColon =
+      withoutExt === node.value &&
+      result.removed.length === 0 &&
+      normalizeSubtitleColon(withoutExt) === cleaned;
     add(
       node,
-      "title-residue",
-      "Title contains storefront, marketing, format or file-name residue",
+      onlyColon ? "title-subtitle-colon" : "title-residue",
+      onlyColon
+        ? "Title subtitle colon does not match script convention (use fullwidth '：' with no spaces for CJK titles, ASCII ': ' for Latin titles)"
+        : "Title contains storefront, marketing, format or file-name residue",
       cleaned ? { action: "replace", value: cleaned } : null,
     );
+  }
 }
 
 function detectCbzCreditFinding(

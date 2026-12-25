@@ -54,6 +54,17 @@ export interface TranslatorDispositionRule {
   requiresAttemptedSources: boolean;
 }
 
+export interface SubtitleDispositionRule {
+  requiresReason: boolean;
+}
+
+export interface SubtitlePolicyRule {
+  cjkSeparator: "：";
+  latinSeparator: ": ";
+  excludeSeries: boolean;
+  excludedSubtitleKinds: readonly string[];
+}
+
 export interface BibliographyRules {
   isbnDispositions: Record<string, IsbnDispositionRule>;
   editionClasses: Record<string, EditionClassRule>;
@@ -62,6 +73,8 @@ export interface BibliographyRules {
   synopsisPolicy: SynopsisPolicyRule;
   creditElements: CreditElementsRule;
   translatorDispositions: Record<string, TranslatorDispositionRule>;
+  subtitlePolicy: SubtitlePolicyRule;
+  subtitleDispositions: Record<string, SubtitleDispositionRule>;
 }
 
 export interface DeliveryStatusRule {
@@ -208,6 +221,21 @@ export const BIBLIOGRAPHY_RULES: BibliographyRules = {
       requiresEvidence: true,
       requiresAttemptedSources: false,
     },
+  },
+  subtitlePolicy: {
+    cjkSeparator: "：",
+    latinSeparator: ": ",
+    excludeSeries: true,
+    excludedSubtitleKinds: [
+      "marketing-or-obi",
+      "series-or-collection",
+      "award-or-edition-tag",
+    ],
+  },
+  subtitleDispositions: {
+    "marketing-or-obi": { requiresReason: true },
+    "series-or-collection": { requiresReason: true },
+    "variant-or-not-on-edition": { requiresReason: true },
   },
 };
 

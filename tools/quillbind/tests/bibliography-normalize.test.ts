@@ -122,6 +122,49 @@ describe("titles", () => {
       "【正版包邮】",
     ]);
   });
+  it.each([
+    ["人类简史: 从动物到上帝", "人类简史：从动物到上帝"],
+    ["人类简史:从动物到上帝", "人类简史：从动物到上帝"],
+    ["人类简史 : 从动物到上帝", "人类简史：从动物到上帝"],
+    ["人类简史 ： 从动物到上帝", "人类简史：从动物到上帝"],
+    ["人类简史： 从动物到上帝", "人类简史：从动物到上帝"],
+    ["人类简史 ：从动物到上帝", "人类简史：从动物到上帝"],
+    ["人类简史：从动物到上帝", "人类简史：从动物到上帝"],
+    ["深入理解 Rust: 系统编程", "深入理解 Rust：系统编程"],
+    ["时间简史: From the Big Bang", "时间简史：From the Big Bang"],
+    ["2001: 太空漫游", "2001：太空漫游"],
+    ["1984:极权寓言", "1984：极权寓言"],
+    ["中国近代史 1924:1949", "中国近代史 1924:1949"],
+    ["中国近代史: 1924:1949", "中国近代史：1924:1949"],
+    ["比例 1:1 的世界", "比例 1:1 的世界"],
+    ["2:3 的美学", "2:3 的美学"],
+    ["午夜 12:30", "午夜 12:30"],
+    [
+      "参考 https://example.com:8080/book",
+      "参考 https://example.com:8080/book",
+    ],
+    ["深入理解 std::vector", "深入理解 std::vector"],
+    ["导读：Re:Zero 异世界", "导读：Re:Zero 异世界"],
+    ["Sapiens: A Brief History", "Sapiens: A Brief History"],
+    ["Sapiens：A Brief History", "Sapiens: A Brief History"],
+    ["Sapiens ： A Brief History", "Sapiens: A Brief History"],
+    ["Sapiens : A Brief History", "Sapiens: A Brief History"],
+    ["Sapiens :A Brief History", "Sapiens: A Brief History"],
+    ["Sapiens:  A Brief History", "Sapiens: A Brief History"],
+    ["History 1924:1949", "History 1924:1949"],
+    ["Ratio 2:3", "Ratio 2:3"],
+    ["Ratio 1:1", "Ratio 1:1"],
+    ["Meeting at 12:30", "Meeting at 12:30"],
+    ["Guide to https://example.com:8080", "Guide to https://example.com:8080"],
+    ["Re:Zero", "Re:Zero"],
+    ["【预售】人类简史: 从动物到上帝 - 博客來", "人类简史：从动物到上帝"],
+  ])("normalizes subtitle colon in %s", (value, expected) => {
+    expect(cleanTitle(value).value).toBe(expected);
+  });
+  it("does not record removed residue when only normalizing subtitle colon", () => {
+    expect(cleanTitle("人类简史: 从动物到上帝").removed).toEqual([]);
+    expect(cleanTitle("Sapiens：A Brief History").removed).toEqual([]);
+  });
 });
 
 describe("descriptions", () => {

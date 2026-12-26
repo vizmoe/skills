@@ -416,7 +416,7 @@ function modeStyleSheet(mode: QaMode, preserveSourceStyles = false): string {
     : "";
   const wrap =
     preserveSourceStyles && mode.scale > 1
-      ? "body, p, li, a {overflow-wrap: anywhere; word-wrap: break-word;}"
+      ? "body, p, li, a {word-wrap: break-word; overflow-wrap: anywhere;}"
       : "";
   return `html {color-scheme:${scheme};font-size: ${16 * mode.scale}px !important;} body {color:${color} !important;background:${background} !important;${font}${spacing}${grayscale}} ${blockFont} ${blockSpacing} ${wrap}`;
 }

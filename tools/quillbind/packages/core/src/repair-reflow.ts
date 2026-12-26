@@ -4,8 +4,8 @@ html, body, div, section, article, figure, p, blockquote, ol, ul, table, pre {
   box-sizing: border-box;
 }
 body, h1, h2, h3, h4, h5, h6, p, li, a {
-  overflow-wrap: anywhere;
   word-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 img {
   max-width: 100%;

@@ -37,12 +37,30 @@ const BLOCKING_TRANSLATION_INTERNAL_CODES = new Set([
   "OPF_MISSING",
 ]);
 
-async function assertReleaseEnvironment(reportsDir: string): Promise<void> {
-  const env = await doctor();
-  await json(path.join(reportsDir, "environment.json"), env);
-  if (env.status === "fail") {
-    fail("ENVIRONMENT_ERROR", "Required toolchain is unavailable", env.checks);
-  }
+async function assertReleaseEnvironment(
+  reportsDir: string,
+  reporter: ReleaseReporter,
+): Promise<void> {
+  await reporter.check("environment", async () => {
+    const env = await doctor();
+    await json(path.join(reportsDir, "environment.json"), env);
+    if (env.status === "fail") {
+      fail(
+        "ENVIRONMENT_ERROR",
+        "Required toolchain is unavailable",
+        env.checks,
+      );
+    }
+    return env;
+  });
+}
+
+async function runTracked<T>(
+  reporter: ReleaseReporter | undefined,
+  id: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  return reporter ? reporter.check(id, operation) : operation();
 }
 
 function validateRenderedBilingualEpub(first: BilingualRenderResult): {
@@ -89,14 +107,11 @@ function validateRenderedBilingualEpub(first: BilingualRenderResult): {
 }
 
 async function runBilingualBuildGates(options: {
-  release: boolean;
+  reporter?: ReleaseReporter;
   candidate: string;
-  resolvedSource: string;
-  resolvedOutput: string;
   reportsDir: string;
   outInfo: EpubInspection;
   byteLength: number;
-  outputSha256: string;
   sourceFindings: ReturnType<typeof validateInternal>["diagnostics"];
   signal?: AbortSignal;
 }): Promise<{
@@ -104,28 +119,17 @@ async function runBilingualBuildGates(options: {
   qaSummary?: unknown;
   releaseReport?: unknown;
 }> {
-  if (options.release) {
-    const reporter = new ReleaseReporter(
-      options.reportsDir,
-      "convert",
-      options.resolvedSource,
-    );
+  if (options.reporter) {
     const releaseReport = await releaseGates(
       options.candidate,
       options.reportsDir,
       {
         signal: options.signal,
-        reporter,
+        reporter: options.reporter,
         inspection: options.outInfo,
         byteLength: options.byteLength,
       },
     );
-    await reporter.finish({
-      path: options.resolvedOutput,
-      sha256: options.outputSha256,
-      size: options.byteLength,
-      mediaType: "application/epub+zip",
-    });
     return {
       validationReport: { status: "pass", mode: "release-gates" },
       releaseReport,
@@ -222,43 +226,65 @@ export async function buildBilingualEpub(
   await fs.mkdir(path.dirname(resolvedOutput), { recursive: true });
   await fs.mkdir(reportsDir, { recursive: true });
 
-  const candidate = `${resolvedOutput}.${randomUUID()}.candidate.epub`;
+  const reporter = options.release
+    ? new ReleaseReporter(reportsDir, "convert", resolvedSource)
+    : undefined;
+  const candidate = `${resolvedOutput}.${reporter?.runId ?? randomUUID()}.candidate.epub`;
   try {
-    if (options.release) {
-      await assertReleaseEnvironment(reportsDir);
+    if (reporter) {
+      await assertReleaseEnvironment(reportsDir, reporter);
     }
 
-    const first = renderBilingualEpub(sourceBytes, plan, merged, {
-      planSha256,
-      verification,
+    const { first, firstSha, outInfo, sourceFindings } = await runTracked(
+      reporter,
+      "conversion",
+      async () => {
+        const rendered = renderBilingualEpub(sourceBytes, plan, merged, {
+          planSha256,
+          verification,
+        });
+        const validated = validateRenderedBilingualEpub(rendered);
+        return {
+          first: rendered,
+          firstSha: sha256(rendered.bytes),
+          ...validated,
+        };
+      },
+    );
+
+    await runTracked(reporter, "reproducibility", async () => {
+      const second = renderBilingualEpub(sourceBytes, plan, merged, {
+        planSha256,
+        verification,
+      });
+      const secondSha = sha256(second.bytes);
+      const result = {
+        status: firstSha === secondSha ? ("pass" as const) : ("fail" as const),
+        firstSha256: firstSha,
+        secondSha256: secondSha,
+      };
+      if (reporter) {
+        await json(path.join(reportsDir, "reproducibility.json"), result);
+      }
+      if (result.status === "fail") {
+        fail(
+          "NONDETERMINISTIC_BUILD",
+          "Repeated bilingual EPUB renders produced different bytes",
+        );
+      }
+      return result;
     });
-    const second = renderBilingualEpub(sourceBytes, plan, merged, {
-      planSha256,
-      verification,
-    });
-    const firstSha = sha256(first.bytes);
-    const secondSha = sha256(second.bytes);
-    if (firstSha !== secondSha) {
-      fail(
-        "NONDETERMINISTIC_BUILD",
-        "Repeated bilingual EPUB renders produced different bytes",
-      );
-    }
 
     await fs.writeFile(candidate, first.bytes, { flag: "wx" });
     checkAbort(options.signal);
 
-    const { outInfo, sourceFindings } = validateRenderedBilingualEpub(first);
     const { validationReport, qaSummary, releaseReport } =
       await runBilingualBuildGates({
-        release: Boolean(options.release),
+        reporter,
         candidate,
-        resolvedSource,
-        resolvedOutput,
         reportsDir,
         outInfo,
         byteLength: first.bytes.length,
-        outputSha256: firstSha,
         sourceFindings,
         signal: options.signal,
       });
@@ -297,7 +323,20 @@ export async function buildBilingualEpub(
       reports: reportsDir,
     };
     await json(path.join(reportsDir, "translation.json"), report);
+    if (reporter) {
+      await reporter.finish({
+        path: resolvedOutput,
+        sha256: firstSha,
+        size: first.bytes.length,
+        mediaType: "application/epub+zip",
+      });
+    }
     return report;
+  } catch (error) {
+    if (reporter) {
+      await reporter.finish(undefined, error);
+    }
+    throw error;
   } finally {
     await fs.rm(candidate, { force: true });
   }

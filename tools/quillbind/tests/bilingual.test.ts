@@ -1176,4 +1176,188 @@ describe("Bilingual EPUB write-back builder, lintCss styling, and CLI translate-
     );
     expect(ncx).toContain("<text>Opening Chapter / 开篇</text>");
   }, 60_000);
+
+  it("records all ReleaseReporter checks and writes summary reports when release: true passes", async () => {
+    const root = await makeTempDir();
+    const epubPath = path.join(root, "release-source.epub");
+    const sourceBytes = buildSampleEpub({
+      css: `body { overflow-wrap: break-word; }`,
+      ch1Body: `<main><h1 id="ch1">Chapter 1: Morning in the Valley</h1><p>Calm sunlight filters through pine needles across the trail.</p><div class="math-box"><math xmlns="http://www.w3.org/1998/Math/MathML" alttext="x plus 1"><mi>x</mi><mo>+</mo><mn>1</mn></math></div></main>`,
+      ch2Body: `<main><h1 id="ch2">Chapter 2: The Archive</h1><p>Careful notes preserve every revision for future readers.</p></main>`,
+    });
+    await fs.writeFile(epubPath, sourceBytes);
+
+    const planPath = path.join(root, "plan.json");
+    await createTranslationPlan(epubPath, planPath, {
+      targetLanguage: "zh-Hans",
+      mode: "bilingual",
+      autoClassify: true,
+    });
+    const shardsDir = path.join(root, "shards");
+    const initRes = await initTranslationShards(planPath, shardsDir, {
+      format: "json",
+    });
+    const map: Record<string, string> = {
+      Contents: "目录",
+      "Chapter 1: Morning in the Valley": "第一章：山谷晨光",
+      "Chapter 2: The Archive": "第二章：档案馆",
+      "Calm sunlight filters through pine needles across the trail.":
+        "柔和的阳光穿过松针洒在小径上。",
+      "Careful notes preserve every revision for future readers.":
+        "详尽的笔记为后世读者保留了每一次修订。",
+    };
+    for (const s of initRes.shards) {
+      const data = await readJson<TranslationShardFile>(s.file);
+      data.translatedBy = "worker-release";
+      data.entries = data.entries.map((e) => ({
+        ...e,
+        translation: map[e.sourceText ?? ""] ?? "译文。",
+      }));
+      await json(s.file, data);
+    }
+    const mergedPath = path.join(root, "merged.json");
+    await mergeTranslationShards(planPath, shardsDir, mergedPath);
+    const merged = await readJson<TranslationMergedFile>(mergedPath);
+    const verPath = path.join(root, "verification.json");
+    await json(verPath, {
+      schemaVersion: BILINGUAL_SCHEMA_VERSION,
+      kind: "quillbind-translation-verification",
+      sourceSha256: merged.sourceSha256,
+      planSha256: merged.planSha256,
+      verifierId: "verifier-release",
+      verifiedAt: "2026-12-25T00:00:00Z",
+      shards: merged.shards.map((s) => ({
+        shardId: s.shardId,
+        translatedBy: s.translatedBy,
+        verifiedBy: "verifier-release",
+        contentSha256: s.contentSha256,
+        status: "verified",
+        unresolved: [],
+      })),
+    } satisfies TranslationVerificationFile);
+
+    const outPath = path.join(root, "release-bilingual.epub");
+    const reportsDir = path.join(root, "reports");
+    const built = await buildBilingualEpub(epubPath, outPath, {
+      plan: planPath,
+      translations: mergedPath,
+      verification: verPath,
+      reports: reportsDir,
+      release: true,
+    });
+    expect(built.status).toBe("pass");
+    expect(built.reproducible).toBe(true);
+    expect(sha256(await fs.readFile(outPath))).toBe(built.outputSha256);
+
+    const summary = await readJson<{
+      status: string;
+      artifact?: { path: string; sha256: string };
+      checks: Record<string, { status: string }>;
+    }>(path.join(reportsDir, "summary.json"));
+    expect(summary.status).toBe("pass");
+    expect(summary.artifact?.sha256).toBe(built.outputSha256);
+    for (const checkName of [
+      "environment",
+      "conversion",
+      "conformance",
+      "accessibility",
+      "browser",
+      "apple-books",
+      "kindle",
+      "reproducibility",
+    ]) {
+      expect(summary.checks[checkName]?.status, checkName).toBe("pass");
+    }
+    const summaryMd = await fs.readFile(
+      path.join(reportsDir, "summary.md"),
+      "utf8",
+    );
+    expect(summaryMd).toContain("PASS");
+    const translationRep = await readJson<{
+      status: string;
+      outputSha256: string;
+    }>(path.join(reportsDir, "translation.json"));
+    expect(translationRep.status).toBe("pass");
+    expect(translationRep.outputSha256).toBe(built.outputSha256);
+  }, 120_000);
+
+  it("records failure summary and removes candidate file when release: true fails", async () => {
+    const root = await makeTempDir();
+    const epubPath = path.join(root, "release-fail-source.epub");
+    await fs.writeFile(
+      epubPath,
+      buildSampleEpub({
+        css: `body { overflow-wrap: break-word; }`,
+        ch1Body: `<main><h1 id="ch1">Chapter 1</h1><p>Short paragraph for failure test.</p></main>`,
+      }),
+    );
+
+    const planPath = path.join(root, "plan.json");
+    await createTranslationPlan(epubPath, planPath, {
+      targetLanguage: "zh-Hans",
+      mode: "bilingual",
+      autoClassify: true,
+    });
+    const shardsDir = path.join(root, "shards");
+    const initRes = await initTranslationShards(planPath, shardsDir, {
+      format: "json",
+    });
+    for (const s of initRes.shards) {
+      const data = await readJson<TranslationShardFile>(s.file);
+      data.translatedBy = "worker-fail-test";
+      data.entries = data.entries.map((e) => ({
+        ...e,
+        translation: "译文。",
+      }));
+      await json(s.file, data);
+    }
+    const mergedPath = path.join(root, "merged.json");
+    await mergeTranslationShards(planPath, shardsDir, mergedPath);
+    const merged = await readJson<TranslationMergedFile>(mergedPath);
+    const verPath = path.join(root, "verification.json");
+    await json(verPath, {
+      schemaVersion: BILINGUAL_SCHEMA_VERSION,
+      kind: "quillbind-translation-verification",
+      sourceSha256: merged.sourceSha256,
+      planSha256: "0".repeat(64),
+      verifierId: "verifier-fail-test",
+      verifiedAt: "2026-12-25T00:00:00Z",
+      shards: merged.shards.map((s) => ({
+        shardId: s.shardId,
+        translatedBy: s.translatedBy,
+        verifiedBy: "verifier-fail-test",
+        contentSha256: s.contentSha256,
+        status: "verified",
+        unresolved: [],
+      })),
+    } satisfies TranslationVerificationFile);
+
+    const outPath = path.join(root, "release-fail.epub");
+    const reportsDir = path.join(root, "reports");
+    await expect(
+      buildBilingualEpub(epubPath, outPath, {
+        plan: planPath,
+        translations: mergedPath,
+        verification: verPath,
+        reports: reportsDir,
+        release: true,
+      }),
+    ).rejects.toThrow();
+
+    const summary = await readJson<{
+      status: string;
+      failure?: { code: string };
+      checks: Record<string, { status: string }>;
+    }>(path.join(reportsDir, "summary.json"));
+    expect(summary.status).toBe("fail");
+    expect(summary.checks.environment?.status).toBe("pass");
+    expect(summary.checks.conversion?.status).toBe("fail");
+    expect(summary.failure?.code).toBeTruthy();
+
+    const entries = await fs.readdir(root);
+    expect(entries).not.toContain("release-fail.epub");
+    expect(entries.filter((name) => name.endsWith(".candidate.epub"))).toEqual(
+      [],
+    );
+  }, 60_000);
 });

@@ -6,6 +6,7 @@ ENV TZ=UTC LANG=C.UTF-8 LC_ALL=C.UTF-8
 WORKDIR /app/tools/quillbind
 RUN npm install --global pnpm@11.25.0 --ignore-scripts --no-audit --no-fund
 COPY tools/quillbind/package.json tools/quillbind/pnpm-lock.yaml tools/quillbind/pnpm-workspace.yaml ./
+COPY tools/quillbind/patches patches
 COPY tools/quillbind/packages/core/package.json packages/core/package.json
 COPY tools/quillbind/packages/cli/package.json packages/cli/package.json
 RUN pnpm install --frozen-lockfile

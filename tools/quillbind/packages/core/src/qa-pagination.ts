@@ -78,14 +78,6 @@ function browserCollectPaginationText(allowSourceHidden: boolean): {
   };
   const hiddenElements = new Set<Element | null>();
   const clipMap = new Map<Element, ClipLayer[]>();
-  const toRect = (r: DOMRect): PaginationRect => ({
-    left: r.left,
-    right: r.right,
-    top: r.top,
-    bottom: r.bottom,
-    width: r.width,
-    height: r.height,
-  });
   for (const el of Array.from(document.body.querySelectorAll("*"))) {
     const parent = el.parentElement;
     const style = getComputedStyle(el);
@@ -103,7 +95,14 @@ function browserCollectPaginationText(allowSourceHidden: boolean): {
     if (clipX || clipY) {
       const rects = Array.from(el.getClientRects())
         .filter((r) => r.width * r.height > 0)
-        .map(toRect);
+        .map((r) => ({
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          bottom: r.bottom,
+          width: r.width,
+          height: r.height,
+        }));
       clipMap.set(
         el,
         parentClips
@@ -138,7 +137,14 @@ function browserCollectPaginationText(allowSourceHidden: boolean): {
     range.selectNodeContents(node);
     const visible = Array.from(range.getClientRects())
       .filter((r) => r.width * r.height > 0)
-      .map(toRect);
+      .map((r) => ({
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+      }));
     fragments += visible.length;
     if (!visible.length) {
       hiddenText++;

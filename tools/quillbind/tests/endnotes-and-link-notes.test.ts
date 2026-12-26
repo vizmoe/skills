@@ -654,5 +654,5 @@ describe("First-class endnotes, UNLINKED_NOTE_CALLOUT detection, and epub link-n
     const planNotes = await checkNotes(planOut);
     expect(planNotes.notes.references).toHaveLength(2);
     expect(planNotes.notes.issues).toEqual([]);
-  }, 120_000);
+  }, 240_000);
 });

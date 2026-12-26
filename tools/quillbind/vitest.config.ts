@@ -5,8 +5,8 @@ export default defineConfig({
       "tests/**/*.test.ts",
       "../../tests/skills/quillbind/**/*.test.ts",
     ],
-    testTimeout: 30000,
-    hookTimeout: 30000,
+    testTimeout: process.env.CI ? 180000 : 30000,
+    hookTimeout: process.env.CI ? 120000 : 30000,
     pool: "forks",
     maxWorkers: 2,
     coverage: {

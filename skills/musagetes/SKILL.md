@@ -4,7 +4,7 @@ description: 整理本地音乐库；organize music folders, fix music tags, spl
 license: MIT
 compatibility: 辅助脚本需要 Python 3.10+ 及 Pillow、mutagen、PyYAML（见 requirements.txt）；音频工具按具体步骤选用，见 references/audio.md；在线发行检索需要网络访问。
 metadata:
-  version: "0.11.0"
+  version: "0.12.0"
 ---
 
 # Musagetes
@@ -46,7 +46,7 @@ metadata:
 所有白名单字段、输入别名、Apple 受控流派、状态词表、事务阶段、暂存与 sidecar 策略、限流配置、MusicBrainz 字段和报告分类均由 `scripts/policies.json` 定义，并由下列脚本直接校验与自描述（运行 `schema` / `--schema` 获取精确入参格式；脚本内置禁止写字节码缓存）：
 
 - `python3 <skill-directory>/scripts/library_guard.py schema [command]` — 只读守卫与预检：`inventory`、`partition`、`inspect-album`、`check-cue`、`check-archive`、`audio-info`、`cover-info`、`check-tags`、`render-paths`、`check-paths`、`check-readback`、`check-sidecars`、`staging-audit`、`history`（均支持 `--compact` / `--output`）
-- `python3 <skill-directory>/scripts/album_pipeline.py schema [command]` — 仅写 `.musagetes/runs/<run_id>/` 暂存与证据（绝不改动原始文件或发布）：`prepare-audio`（多核前置音频转码/CUE 分轨）、`prefetch-online`（单进程限流双源预检）、`stage-album`（一站式写标/嵌入封面/读回/路径与侧车校验/不可变事件落盘）
+- `python3 <skill-directory>/scripts/album_pipeline.py schema [command]` — 流水线编排脚本：`prepare-audio`（多核前置音频转码/CUE 分轨）、`prefetch-online`（单进程限流双源预检、批量合并 MB `OR` 检索与高分封面预下载）、`draft-plan`（确定性预填 `draft_plan.json` 与紧凑 `worker_brief.json`）、`stage-album`（一站式写标/嵌入封面/读回/路径与侧车校验/不可变事件落盘）均仅写 `.musagetes/runs/<run_id>/`；`publish-batch` 默认仅做跨专辑只读预检，仅在显式传入 `--confirm-publish` 且全部门禁通过后执行原子发布、发布后读回与 PCM 等价复核、五阶段清理及合并终审报告
 - `python3 <skill-directory>/scripts/source-throttle.py --schema` — 只读按主机串行限流与冷却调度（多专辑并行 subagent 共用 `--state-file` + `operation: "reserve"` 原子占位）
 - `python3 <skill-directory>/scripts/search-ledger.py --schema` — 只读双源检索覆盖审计（`--require-dual-source`）
 - `python3 <skill-directory>/scripts/cleanup-audit.py --schema` — 只读已验证替换原档/隔离副本对账（支持重复 `--input` 合并多专辑清单）

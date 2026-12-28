@@ -1533,18 +1533,44 @@ def _uf_union(parent_map: dict[str, str], a: str, b: str) -> None:
         parent_map[loser] = winner
 
 
+def _is_stale_multifile_wav_cue(cue_res: dict, regular_files_by_key: dict[str, str]) -> bool:
+    """True when a multi-file EAC .cue only misses pre-compression .wav files whose exact sibling .flac tracks exist."""
+    issues = cue_res.get("issues") or []
+    files = cue_res.get("files") or []
+    tracks = cue_res.get("tracks") or []
+    if len(files) < 2 or len(files) != len(tracks) or len(issues) != len(files):
+        return False
+    if any(i.get("code") != "CUE_MISSING_SOURCE" for i in issues):
+        return False
+    return all(
+        isinstance(fref.get("resolved"), str)
+        and fref["resolved"].lower().endswith(".wav")
+        and collision_key(f"{fref['resolved'][:-4]}.flac") in regular_files_by_key
+        for fref in files
+    )
+
+
 def _merge_cue_unit(
     root: Path,
     rec: dict,
     unit_by_file: dict[str, str],
     parent_map: dict[str, str],
-    cue_blockers: dict[str, list[dict]],
+    cue_state: dict,
     state_dirs: list[str] | None,
 ) -> None:
     u_cue = unit_by_file[rec["path"]]
+    cue_blockers: dict[str, list[dict]] = cue_state["blockers"]
+    stale_cues: dict[str, list[str]] = cue_state["stale"]
+    regular_by_key: dict[str, str] = cue_state["regular_by_key"]
     try:
         cue_res = check_cue(root, rec["path"], state_dirs)
         if not cue_res["ok"]:
+            if _is_stale_multifile_wav_cue(cue_res, regular_by_key):
+                stale_cues.setdefault(u_cue, []).append(rec["path"])
+                for fref in cue_res["files"]:
+                    sibling = regular_by_key[collision_key(f"{fref['resolved'][:-4]}.flac")]
+                    _uf_union(parent_map, u_cue, unit_by_file[sibling])
+                return
             cue_blockers.setdefault(u_cue, []).extend(cue_res["issues"])
         for fref in cue_res["files"]:
             target_rel = fref.get("resolved")
@@ -1590,18 +1616,22 @@ def _group_partition_entries(
     root: Path,
     entries: list[dict],
     state_dirs: list[str] | None,
-) -> tuple[dict[str, list[dict]], dict[str, list[dict]], dict[str, str]]:
+) -> tuple[dict[str, list[dict]], dict, dict[str, str]]:
     unit_by_file = {rec["path"]: _partition_unit_root(rec["path"]) for rec in entries}
     parent_map = {u: u for u in set(unit_by_file.values())}
-    cue_blockers: dict[str, list[dict]] = {}
+    cue_state: dict = {
+        "blockers": {},
+        "stale": {},
+        "regular_by_key": {collision_key(rec["path"]): rec["path"] for rec in entries if rec.get("kind") == "file"},
+    }
     for rec in entries:
         if rec.get("kind") == "file" and rec.get("hint") == "cue":
-            _merge_cue_unit(root, rec, unit_by_file, parent_map, cue_blockers, state_dirs)
+            _merge_cue_unit(root, rec, unit_by_file, parent_map, cue_state, state_dirs)
     _fold_non_audio_descendants(entries, unit_by_file, parent_map)
     grouped: dict[str, list[dict]] = {}
     for rec in entries:
         grouped.setdefault(_uf_find(parent_map, unit_by_file[rec["path"]]), []).append(rec)
-    return grouped, cue_blockers, parent_map
+    return grouped, cue_state, parent_map
 
 
 def _allocate_album_id(unit_root: str, matched_ids: list[str], used_ids: set[str]) -> str:
@@ -1615,24 +1645,8 @@ def _allocate_album_id(unit_root: str, matched_ids: list[str], used_ids: set[str
     return album_id
 
 
-def _build_partition_unit(
-    unit_root: str,
-    raw_files: list[dict],
-    known_album_by_path: dict[str, str],
-    cue_blockers: dict[str, list[dict]],
-    parent_map: dict[str, str],
-    used_ids: set[str],
-    run_segment: str,
-) -> dict:
-    unit_files = sorted(raw_files, key=lambda r: r["path"])
-    matched_ids = sorted({known_album_by_path[collision_key(f["path"])] for f in unit_files if collision_key(f["path"]) in known_album_by_path})
+def _collect_partition_file_stats(unit_files: list[dict]) -> tuple[list[dict], dict[str, int]]:
     blockers: list[dict] = []
-    if len(matched_ids) > 1:
-        blockers.append({"code": "MULTIPLE_HISTORY_ALBUM_IDS", "path": unit_root, "album_ids": matched_ids})
-    album_id = _allocate_album_id(unit_root, matched_ids, used_ids)
-    for member_unit, issues_list in cue_blockers.items():
-        if _uf_find(parent_map, member_unit) == unit_root:
-            blockers.extend(issues_list)
     counts = {"audio_candidate": 0, "cue": 0, "archive": 0, "image": 0, "video_or_disc_image": 0, "other": 0}
     for rec in unit_files:
         kind = rec.get("kind")
@@ -1644,6 +1658,36 @@ def _build_partition_unit(
             blockers.append({"code": "HARDLINK", "path": rec["path"], "links": rec["links"]})
         if kind == "file":
             counts[rec.get("hint", "other")] = counts.get(rec.get("hint", "other"), 0) + 1
+    return blockers, counts
+
+
+def _collect_unit_cue_items(mapping: dict[str, list], parent_map: dict[str, str], unit_root: str) -> list:
+    collected: list = []
+    for member_unit, items in mapping.items():
+        if _uf_find(parent_map, member_unit) == unit_root:
+            collected.extend(items)
+    return collected
+
+
+def _build_partition_unit(
+    unit_root: str,
+    raw_files: list[dict],
+    known_album_by_path: dict[str, str],
+    cue_state: dict,
+    parent_map: dict[str, str],
+    used_ids: set[str],
+    run_segment: str,
+) -> dict:
+    unit_files = sorted(raw_files, key=lambda r: r["path"])
+    matched_ids = sorted({known_album_by_path[collision_key(f["path"])] for f in unit_files if collision_key(f["path"]) in known_album_by_path})
+    blockers: list[dict] = []
+    if len(matched_ids) > 1:
+        blockers.append({"code": "MULTIPLE_HISTORY_ALBUM_IDS", "path": unit_root, "album_ids": matched_ids})
+    album_id = _allocate_album_id(unit_root, matched_ids, used_ids)
+    blockers.extend(_collect_unit_cue_items(cue_state["blockers"], parent_map, unit_root))
+    stale_cues = _collect_unit_cue_items(cue_state["stale"], parent_map, unit_root)
+    file_blockers, counts = _collect_partition_file_stats(unit_files)
+    blockers.extend(file_blockers)
     return {
         "album_id": album_id,
         "unit_root": unit_root,
@@ -1651,6 +1695,7 @@ def _build_partition_unit(
         "history_matched": len(matched_ids) == 1,
         "parallel_safe": not blockers,
         "blockers": blockers,
+        "stale_sidecar_cues": sorted(stale_cues),
         "counts": counts,
         "files": [f["path"] for f in unit_files],
         "isolated_paths": {
@@ -1676,11 +1721,11 @@ def partition(
     scan = inventory(root, with_hash=False, state_dirs=state_dirs)
     known_album_by_path = _known_album_map(history(root, state_dirs))
     entries = [r for r in scan["files"] if not r.get("protected_state") and r.get("kind") != "directory"]
-    grouped, cue_blockers, parent_map = _group_partition_entries(root, entries, state_dirs)
+    grouped, cue_state, parent_map = _group_partition_entries(root, entries, state_dirs)
     run_segment = run_id or "<run_id>"
     used_ids: set[str] = set()
     units = [
-        _build_partition_unit(unit_root, grouped[unit_root], known_album_by_path, cue_blockers, parent_map, used_ids, run_segment)
+        _build_partition_unit(unit_root, grouped[unit_root], known_album_by_path, cue_state, parent_map, used_ids, run_segment)
         for unit_root in sorted(grouped, key=lambda u: (collision_key(u), u))
     ]
     parallel_safe_count = sum(1 for u in units if u["parallel_safe"])

@@ -24,6 +24,7 @@ import {
 import {
   buildBibliographyReport,
   comicRoleTarget,
+  isCanonicalTitleSort,
   isbnOf,
   locate,
   planSchema,
@@ -265,6 +266,44 @@ function createEpubPerson(
   file.metadata.insertBefore(meta, before);
 }
 
+function dropStaleTitleSortMetadata(
+  file: MetadataFile,
+  titleNode: Element,
+  newTitle: string,
+  retainedTargets: ReadonlySet<string>,
+  primary: string,
+  changes: BibliographyChange[],
+) {
+  for (const ref of refinementsOf(file, titleNode)) {
+    if (
+      attr(ref, "property") === "file-as" &&
+      !isCanonicalTitleSort(ref.textContent ?? "", newTitle)
+    ) {
+      const before = ref.textContent ?? "";
+      removeNode(ref);
+      changes.push({
+        target: "title/file-as",
+        rule: "title-sort-stale",
+        before,
+        after: { action: "remove" },
+      });
+    }
+  }
+  for (const entry of locate(file)) {
+    if (entry.field !== "title_sort" || retainedTargets.has(entry.key))
+      continue;
+    const before = attr(entry.node, "content");
+    if (isCanonicalTitleSort(before, newTitle)) continue;
+    removeEpubMetadataNode(file, entry.node, primary);
+    changes.push({
+      target: entry.key,
+      rule: "title-sort-stale",
+      before,
+      after: { action: "remove" },
+    });
+  }
+}
+
 function applySingleEpubFinding(
   file: MetadataFile,
   finding: Finding,
@@ -272,6 +311,8 @@ function applySingleEpubFinding(
   primary: string,
   version: EpubVersion,
   reserveId: (base: string) => string,
+  retainedTargets: ReadonlySet<string>,
+  changes: BibliographyChange[],
 ) {
   const { node, field } = entry;
   const proposal = finding.proposed!;
@@ -282,6 +323,15 @@ function applySingleEpubFinding(
         "The package unique-identifier is never edited",
       );
     node.textContent = proposal.value;
+    if (field === "title")
+      dropStaleTitleSortMetadata(
+        file,
+        node,
+        proposal.value,
+        retainedTargets,
+        primary,
+        changes,
+      );
     return;
   }
   if (proposal.action === "remove") {
@@ -300,17 +350,10 @@ function applyEpubFindings(
   primary: string,
   version: EpubVersion,
   reserveId: (base: string) => string,
+  retainedTargets: ReadonlySet<string>,
   changes: BibliographyChange[],
 ) {
   for (const finding of applied) {
-    applySingleEpubFinding(
-      file,
-      finding,
-      located.get(finding.target)!,
-      primary,
-      version,
-      reserveId,
-    );
     const proposal = finding.proposed!;
     changes.push({
       target: finding.target,
@@ -318,6 +361,16 @@ function applyEpubFindings(
       before: finding.before,
       after: proposal.action === "replace" ? proposal.value : proposal,
     });
+    applySingleEpubFinding(
+      file,
+      finding,
+      located.get(finding.target)!,
+      primary,
+      version,
+      reserveId,
+      retainedTargets,
+      changes,
+    );
   }
 }
 
@@ -379,6 +432,7 @@ function applyEpubAssignment(
   primary: string,
   version: EpubVersion,
   reserveId: (base: string) => string,
+  retainedTargets: ReadonlySet<string>,
   changes: BibliographyChange[],
 ) {
   const current = locate(file);
@@ -446,6 +500,16 @@ function applyEpubAssignment(
     before,
     after: value,
   });
+  if (assignment.field === "title" && value !== before) {
+    dropStaleTitleSortMetadata(
+      file,
+      node,
+      value,
+      retainedTargets,
+      primary,
+      changes,
+    );
+  }
 }
 
 function outsideMetadata(file: MetadataFile) {
@@ -458,12 +522,23 @@ function protectedEpubRecords(
   file: MetadataFile,
   targets: Set<string>,
   assignedFields: Set<Field>,
+  retainedTargets: ReadonlySet<string>,
   isSource: boolean,
 ) {
   const skip = new Set<Element>();
+  const titleUpdated =
+    assignedFields.has("title") ||
+    [...targets].some((key) => key.startsWith("title/"));
   if (isSource) {
     for (const { key, field, node } of locate(file)) {
-      if (!targets.has(key) && !assignedFields.has(field)) continue;
+      const staleSortDroppable =
+        field === "title_sort" && titleUpdated && !retainedTargets.has(key);
+      if (
+        !targets.has(key) &&
+        !assignedFields.has(field) &&
+        !staleSortDroppable
+      )
+        continue;
       skip.add(node);
       for (const item of refinementsOf(file, node)) skip.add(item);
     }
@@ -502,10 +577,27 @@ function verify(before: Buffer, after: Buffer, plan: BibliographyPlan) {
       .filter((item) => item.decision === "apply")
       .map((item) => item.target),
   );
+  const retainedTargets = new Set(
+    plan.findings
+      .filter((item) => item.decision === "retain")
+      .map((item) => item.target),
+  );
   const assignedFields = new Set(plan.assignments.flatMap(fieldOf));
-  const kept = protectedEpubRecords(source, targets, assignedFields, true);
+  const kept = protectedEpubRecords(
+    source,
+    targets,
+    assignedFields,
+    retainedTargets,
+    true,
+  );
   const remaining = new Set(
-    protectedEpubRecords(result, targets, assignedFields, false),
+    protectedEpubRecords(
+      result,
+      targets,
+      assignedFields,
+      retainedTargets,
+      false,
+    ),
   );
   const missing = kept.filter((record) => !remaining.has(record));
   if (missing.length)
@@ -525,6 +617,11 @@ export function applyBibliography(bytes: Buffer, value: unknown) {
   const located = new Map(locate(file).map((item) => [item.key, item]));
   const primary = primaryId(file);
   const reserveId = createEpubIdReserver(file);
+  const retainedTargets = new Set(
+    plan.findings
+      .filter((item) => item.decision === "retain")
+      .map((item) => item.target),
+  );
   const changes: BibliographyChange[] = [];
 
   applyEpubFindings(
@@ -534,6 +631,7 @@ export function applyBibliography(bytes: Buffer, value: unknown) {
     primary,
     plan.version,
     reserveId,
+    retainedTargets,
     changes,
   );
   for (const assignment of plan.assignments)
@@ -543,6 +641,7 @@ export function applyBibliography(bytes: Buffer, value: unknown) {
       primary,
       plan.version,
       reserveId,
+      retainedTargets,
       changes,
     );
 

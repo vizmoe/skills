@@ -871,3 +871,95 @@ it("audits standalone subtitle colon formatting without mangling numerals or URL
     expect(auditBibliography(clean.bytes, { modified }).findings).toEqual([]);
   }
 });
+
+it("audits stale calibre:title_sort and removes it automatically when title changes", async () => {
+  // 1. Stale calibre:title_sort mismatching dc:title is flagged and removed cleanly
+  const stale = await book((document, metadata) => {
+    metadata.getElementsByTagNameNS(NS.dc, "title")[0].textContent =
+      "某侦探系列 (03) 彩虹迷案";
+    metadata.appendChild(
+      meta(document, { name: "calibre:title_sort", content: "彩虹迷案" }),
+    );
+  });
+  const stalePlan = auditBibliography(stale.bytes, { modified });
+  expect(stalePlan.findings).toEqual([
+    expect.objectContaining({
+      target: "title_sort/0",
+      rule: "title-sort-stale",
+      before: "彩虹迷案",
+      proposed: { action: "remove" },
+    }),
+  ]);
+  const staleApplied = applyBibliography(stale.bytes, decide(stalePlan));
+  const afterStaleMetas = elements(
+    inspectBytes(staleApplied.bytes, true).packageDocument,
+    "meta",
+    NS.opf,
+  );
+  expect(
+    afterStaleMetas.some((m) => attr(m, "name") === "calibre:title_sort"),
+  ).toBe(false);
+  expect(auditBibliography(staleApplied.bytes, { modified }).findings).toEqual(
+    [],
+  );
+
+  // 2. Matching calibre:title_sort and canonical English leading-article sort produce zero findings
+  for (const [title, sort] of [
+    ["某侦探系列 (03) 彩虹迷案", "某侦探系列 (03) 彩虹迷案"],
+    ["The Great Mystery", "Great Mystery, The"],
+    ["An Alpine Journey", "Alpine Journey, An"],
+    ["A Short History", "Short History, A"],
+  ]) {
+    const matching = await book((document, metadata) => {
+      metadata.getElementsByTagNameNS(NS.dc, "title")[0].textContent = title;
+      metadata.appendChild(
+        meta(document, { name: "calibre:title_sort", content: sort }),
+      );
+    });
+    expect(auditBibliography(matching.bytes, { modified }).findings).toEqual(
+      [],
+    );
+  }
+
+  // 3. Updating dc:title via assignment drops previously matching calibre:title_sort and title file-as
+  const reassigned = await book((document, metadata) => {
+    const titleEl = metadata.getElementsByTagNameNS(NS.dc, "title")[0];
+    titleEl.textContent = "彩虹迷案";
+    titleEl.setAttribute("id", "t1");
+    metadata.appendChild(
+      meta(document, { refines: "#t1", property: "file-as" }, "彩虹迷案"),
+    );
+    metadata.appendChild(
+      meta(document, { name: "calibre:title_sort", content: "彩虹迷案" }),
+    );
+  });
+  const assignPlan = decide(auditBibliography(reassigned.bytes, { modified }));
+  expect(assignPlan.findings).toEqual([]);
+  assignPlan.assignments = [
+    {
+      field: "title",
+      value: "某侦探系列 (03) 彩虹迷案",
+      evidence: "Series naming policy",
+    },
+  ];
+  const assignApplied = applyBibliography(reassigned.bytes, assignPlan);
+  expect(values(assignApplied.bytes, "title")).toEqual([
+    "某侦探系列 (03) 彩虹迷案",
+  ]);
+  const assignMetas = elements(
+    inspectBytes(assignApplied.bytes, true).packageDocument,
+    "meta",
+    NS.opf,
+  );
+  expect(
+    assignMetas.some((m) => attr(m, "name") === "calibre:title_sort"),
+  ).toBe(false);
+  expect(
+    assignMetas.some(
+      (m) => attr(m, "refines") === "#t1" && attr(m, "property") === "file-as",
+    ),
+  ).toBe(false);
+  expect(auditBibliography(assignApplied.bytes, { modified }).findings).toEqual(
+    [],
+  );
+});

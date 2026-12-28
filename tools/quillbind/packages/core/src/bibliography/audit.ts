@@ -24,6 +24,7 @@ import {
   comicCreditElements,
   comicRoleTarget,
   inspectComicDate,
+  isCanonicalTitleSort,
   isbnOf,
   locate,
   primaryId,
@@ -68,7 +69,10 @@ function inventory(file: MetadataFile) {
     return {
       key,
       field,
-      value: node.textContent ?? "",
+      value:
+        field === "title_sort"
+          ? attr(node, "content")
+          : (node.textContent ?? ""),
       role: inventoryRole(file, field, node, comicName),
       isbn:
         file.format === "epub" && field === "identifier"
@@ -355,9 +359,25 @@ function detectIsbnFinding(
   seenIsbn.add(node.isbn);
 }
 
+function detectTitleSortFinding(
+  node: InventoryNode,
+  effectiveTitle: string,
+  add: AddFinding,
+) {
+  if (!effectiveTitle || !isCanonicalTitleSort(node.value, effectiveTitle)) {
+    add(
+      node,
+      "title-sort-stale",
+      "calibre:title_sort does not match dc:title and overrides Calibre sorting",
+      { action: "remove" },
+    );
+  }
+}
+
 function detectNodeFinding(
   file: MetadataFile,
   node: InventoryNode,
+  effectiveTitle: string,
   locatedByKey: Map<string, Located>,
   seenPeople: Set<string>,
   seenIsbn: Set<string>,
@@ -366,6 +386,9 @@ function detectNodeFinding(
   switch (node.field) {
     case "title":
       detectTitleFinding(node, add);
+      return;
+    case "title_sort":
+      detectTitleSortFinding(node, effectiveTitle, add);
       return;
     case "creator":
     case "contributor": {
@@ -429,8 +452,24 @@ function detect(file: MetadataFile, nodes: ReturnType<typeof inventory>) {
   const seenPeople = new Set<string>();
   const seenIsbn = new Set<string>();
   const locatedByKey = new Map(locate(file).map((item) => [item.key, item]));
+  const rawTitle = nodes.find((node) => node.field === "title")?.value ?? "";
+  const cleanedTitle = rawTitle
+    ? cleanTitle(
+        rawTitle
+          .replace(/\.(?:epub|cbz|zip|txt|mobi|azw3?|pdf|docx?)$/i, "")
+          .trim(),
+      ).value || rawTitle.trim()
+    : "";
   for (const node of nodes)
-    detectNodeFinding(file, node, locatedByKey, seenPeople, seenIsbn, add);
+    detectNodeFinding(
+      file,
+      node,
+      cleanedTitle,
+      locatedByKey,
+      seenPeople,
+      seenIsbn,
+      add,
+    );
   return findings.map((item, index) => ({
     key: `finding/${index}`,
     ...item,

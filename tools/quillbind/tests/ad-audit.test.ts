@@ -312,4 +312,45 @@ describe("EPUB third-party ad & promo screening", () => {
     );
     expect(flaggedFiles).not.toContain("hangzhou.jpg");
   });
+
+  it("flags expanded description marketing blurbs while ignoring narrative uses of 推荐 and 编辑", async () => {
+    const dir = await makeTempDir("quillbind-ad-desc-");
+    const dirtyCases = [
+      "【评价及推荐】年度必读佳作。\n【内容介绍】一个平凡人的故事。",
+      "发觉妹妹失踪后展开调查。\n--------\n某社编辑部严选系列BEST10",
+      "某名师推荐。女主人公在孤独中走过四十年人生。",
+      "推理大师甲某、乙某鼎力推荐！悬案揭晓。",
+      "☆年度重磅口碑之作",
+    ];
+    for (const [idx, description] of dirtyCases.entries()) {
+      const epubPath = path.join(dir, `dirty-${idx}.epub`);
+      await fs.writeFile(
+        epubPath,
+        buildTestEpubBytes({ description, chapterText: "正常正文段落。" }),
+      );
+      const report = await auditEpubAds(epubPath);
+      expect(
+        report.metadataFindings.map((f) => f.code),
+        `expected METADATA_MARKETING_BLURB for case ${idx}: ${description}`,
+      ).toContain("METADATA_MARKETING_BLURB");
+    }
+
+    const cleanCases = [
+      "少年收到魔法大学的推荐函，踏上求学之路。",
+      "五百年后，孔子编辑儒家六经，系统整理典籍。",
+      "年轻记者前往巴黎，在报社担任编辑并展开调查。",
+    ];
+    for (const [idx, description] of cleanCases.entries()) {
+      const epubPath = path.join(dir, `clean-${idx}.epub`);
+      await fs.writeFile(
+        epubPath,
+        buildTestEpubBytes({ description, chapterText: "正常正文段落。" }),
+      );
+      const report = await auditEpubAds(epubPath);
+      expect(
+        report.metadataFindings,
+        `unexpected finding for benign case ${idx}: ${description}`,
+      ).toEqual([]);
+    }
+  });
 });

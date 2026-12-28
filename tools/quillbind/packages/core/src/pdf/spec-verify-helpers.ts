@@ -13,6 +13,10 @@ import type {
 import { isGlobalNoteId } from "./shard-md-inlines.js";
 
 const SENTENCE_END_RE = /[。！？；.!?:：”"’'」』）)】》\]]$/u;
+const TRAILING_NOTEREF_AFTER_PUNCT_RE =
+  /([。！？；.!?:：”"’'」』）)】》\]])(?:\s*(?:\[\^[^\]]+\]|\[?\d{1,3}\]?|〔\d{1,3}〕|（\d{1,3}）|\(\d{1,3}\)|[¹²³⁴⁵⁶⁷⁸⁹⁰]+|[①-⑳]|[*†‡]))+$/u;
+const SUP_NOTEREF_LABEL_RE =
+  /^(?:\[?\d{1,3}\]?|〔\d{1,3}〕|（\d{1,3}）|\(\d{1,3}\)|[*†‡§]|[①-⑳]|[¹²³⁴⁵⁶⁷⁸⁹⁰]+)$/u;
 
 export interface TableGridContext {
   page?: number;
@@ -410,6 +414,48 @@ function stitchAdjacentFootnotes(cur: PdfSpecPage, next: PdfSpecPage): void {
   lastFn.stitchWithNextPage ??= true;
 }
 
+function textForSentenceEndCheck(
+  para: Extract<PdfBlock, { kind: "paragraph" }>,
+): string {
+  let text: string;
+  if (para.inlines && para.inlines.length > 0) {
+    let end = para.inlines.length;
+    while (end > 0) {
+      const run = para.inlines[end - 1]!;
+      if (run.kind === "noteref") {
+        end -= 1;
+        continue;
+      }
+      if (run.kind === "text" && run.text.trim() === "") {
+        end -= 1;
+        continue;
+      }
+      if (
+        run.kind === "text" &&
+        run.sup &&
+        SUP_NOTEREF_LABEL_RE.test(run.text.trim())
+      ) {
+        end -= 1;
+        continue;
+      }
+      break;
+    }
+    text = para.inlines
+      .slice(0, end)
+      .map((run) => {
+        if (run.kind === "text") return run.text;
+        if (run.kind === "ruby") return run.base;
+        if (run.kind === "math-inline") return run.alt;
+        return run.label;
+      })
+      .join("")
+      .trim();
+  } else {
+    text = para.text.trim();
+  }
+  return text.replace(TRAILING_NOTEREF_AFTER_PUNCT_RE, "$1");
+}
+
 export function stitchAdjacentPagePair(
   cur: PdfSpecPage,
   next: PdfSpecPage,
@@ -423,11 +469,12 @@ export function stitchAdjacentPagePair(
     const directPair =
       lastBlock?.kind === "paragraph" && firstBlock?.kind === "paragraph";
     const trimmed = lastPara.text.trim();
+    const sentenceEndCandidate = textForSentenceEndCheck(lastPara);
     const paraHeuristic =
       directPair &&
       (lastPara.voice ?? "body") === (firstPara.voice ?? "body") &&
       trimmed.length > 0 &&
-      !SENTENCE_END_RE.test(trimmed);
+      !SENTENCE_END_RE.test(sentenceEndCandidate);
     applyStitchFlags(lastPara, firstPara, paraHeuristic);
   }
 

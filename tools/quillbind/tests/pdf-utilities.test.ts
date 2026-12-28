@@ -13,11 +13,13 @@ import {
   formatCompactPageRanges,
   getPdfLedgerStatus,
   initPdfLedger,
+  stitchPdfPagesInPlace,
   syncPdfLedger,
   type PdfCropPlan,
   type PdfLedgerFile,
   type PdfRenderManifest,
   type PdfSpec,
+  type PdfSpecPage,
   type PdfVerificationFile,
 } from "../packages/core/src/index.js";
 import { sha256 } from "../packages/core/src/hash.js";
@@ -869,5 +871,123 @@ describe("pdf clean-work", () => {
     const e2eCleanedA = await cleanPdfWorkDir(e2eWorkA, { audit: e2eAuditA });
     expect(e2eCleanedA.matchedSourceSha256s).toEqual([realShaA]);
     await expect(fs.stat(path.join(e2eWorkA, "pages-view"))).rejects.toThrow();
+  });
+});
+
+describe("stitchPdfPagesInPlace trailing footnote markers", () => {
+  function makePage(page: number, blocks: PdfSpecPage["blocks"]): PdfSpecPage {
+    return {
+      page,
+      widthPt: 600,
+      heightPt: 800,
+      rotate: 0,
+      classification: "scanned",
+      ocrTrust: "verified",
+      blocks,
+      footnotes: [],
+    };
+  }
+
+  it.each([
+    ["plain digit after period", "这就是蜡烛图分析的起源。4"],
+    ["multi-digit after closing quote", "作者称之为“锤子线”。12"],
+    ["bracketed digit after question mark", "这种形态是否成立？[3]"],
+    ["superscript digits after period", "这一规律在历史上反复出现。¹²"],
+    ["circled digit after exclamation", "切记止损原则！①"],
+    ["markdown footnote ref after period", "市场情绪往往滞后于价格。[^p12-1]"],
+    ["global endnote ref after period", "详见附录统计表。[^en:ch01-3]"],
+    ["English sentence with trailing footnote ref", "Markets overreact.2"],
+  ])(
+    "does not auto-stitch when paragraph ends in sentence punctuation followed by %s",
+    (_label, text) => {
+      const pages: PdfSpecPage[] = [
+        makePage(1, [{ kind: "paragraph", text }]),
+        makePage(2, [{ kind: "paragraph", text: "下一段开始讨论新主题。" }]),
+      ];
+      stitchPdfPagesInPlace(pages);
+      const p1 = pages[0].blocks[0];
+      const p2 = pages[1].blocks[0];
+      expect(p1.kind === "paragraph" && p1.stitchWithNextPage).toBeUndefined();
+      expect(
+        p2.kind === "paragraph" && p2.continueFromPrevPage,
+      ).toBeUndefined();
+    },
+  );
+
+  it("does not auto-stitch structured inlines ending in noteref or superscript marker after sentence-end punctuation", () => {
+    const pages: PdfSpecPage[] = [
+      makePage(1, [
+        {
+          kind: "paragraph",
+          text: "这段话已经完整结束。4",
+          inlines: [
+            { kind: "text", text: "这段话已经完整结束。" },
+            { kind: "noteref", id: "p1-4", label: "4" },
+          ],
+        },
+      ]),
+      makePage(2, [{ kind: "paragraph", text: "下一页是全新的一段。" }]),
+    ];
+    stitchPdfPagesInPlace(pages);
+    const p1 = pages[0].blocks[0];
+    const p2 = pages[1].blocks[0];
+    expect(p1.kind === "paragraph" && p1.stitchWithNextPage).toBeUndefined();
+    expect(p2.kind === "paragraph" && p2.continueFromPrevPage).toBeUndefined();
+
+    const supPages: PdfSpecPage[] = [
+      makePage(1, [
+        {
+          kind: "paragraph",
+          text: "这段话同样结束。*",
+          inlines: [
+            { kind: "text", text: "这段话同样结束。" },
+            { kind: "text", text: "*", sup: true },
+          ],
+        },
+      ]),
+      makePage(2, [{ kind: "paragraph", text: "另起一段。" }]),
+    ];
+    stitchPdfPagesInPlace(supPages);
+    const sp1 = supPages[0].blocks[0];
+    expect(sp1.kind === "paragraph" && sp1.stitchWithNextPage).toBeUndefined();
+  });
+
+  it("still auto-stitches genuine mid-sentence breaks ending in numerals or mid-sentence noterefs", () => {
+    const yearPages: PdfSpecPage[] = [
+      makePage(1, [{ kind: "paragraph", text: "统计数据覆盖至 2024" }]),
+      makePage(2, [{ kind: "paragraph", text: "年年底的收盘表现。" }]),
+    ];
+    stitchPdfPagesInPlace(yearPages);
+    expect(
+      yearPages[0].blocks[0].kind === "paragraph" &&
+        yearPages[0].blocks[0].stitchWithNextPage,
+    ).toBe(true);
+    expect(
+      yearPages[1].blocks[0].kind === "paragraph" &&
+        yearPages[1].blocks[0].continueFromPrevPage,
+    ).toBe(true);
+
+    const midNotePages: PdfSpecPage[] = [
+      makePage(1, [
+        {
+          kind: "paragraph",
+          text: "正如作者在第三章指出的1",
+          inlines: [
+            { kind: "text", text: "正如作者在第三章指出的" },
+            { kind: "noteref", id: "p1-1", label: "1" },
+          ],
+        },
+      ]),
+      makePage(2, [{ kind: "paragraph", text: "这种现象具有周期性。" }]),
+    ];
+    stitchPdfPagesInPlace(midNotePages);
+    expect(
+      midNotePages[0].blocks[0].kind === "paragraph" &&
+        midNotePages[0].blocks[0].stitchWithNextPage,
+    ).toBe(true);
+    expect(
+      midNotePages[1].blocks[0].kind === "paragraph" &&
+        midNotePages[1].blocks[0].continueFromPrevPage,
+    ).toBe(true);
   });
 });

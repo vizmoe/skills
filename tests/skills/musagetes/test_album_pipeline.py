@@ -119,11 +119,11 @@ class AlbumPipelineSchemaAndHygieneTests(unittest.TestCase):
             for cmd in re.findall(r'album_pipeline\.py["\']?\s+([a-z][a-z0-9-]+)', md.read_text(encoding="utf-8")):
                 self.assertIn(cmd, cli_cmds, f"{md.name} mentions unknown album_pipeline subcommand: {cmd}")
 
-        # Lazy import check: schema loads zero heavy packages.
+        # Lazy import check: schema loads zero heavy packages (and defers pipeline_publish).
         probe = (
             "import sys; sys.path.insert(0, %r); "
             "import album_pipeline; album_pipeline.pipeline_schema(); "
-            "heavy = [m for m in ('mutagen', 'PIL', 'yaml', 'zipfile', 'tarfile') if m in sys.modules]; "
+            "heavy = [m for m in ('mutagen', 'PIL', 'yaml', 'zipfile', 'tarfile', 'pipeline_publish') if m in sys.modules]; "
             "print(','.join(heavy))"
         ) % str(SCRIPTS)
         lazy = subprocess.run([sys.executable, "-B", "-c", probe], text=True, capture_output=True, check=True)
@@ -261,6 +261,34 @@ class PrepareAudioTests(unittest.TestCase):
         with self.assertRaises(guard.GuardError) as ctx2:
             pipeline.prepare_audio(self.root, "run-1", part, album_ids=["missing"])
         self.assertEqual(ctx2.exception.issue["code"], "UNKNOWN_ALBUM_ID")
+
+    def test_prepare_audio_ignores_verified_stale_sidecar_cue(self):
+        (self.root / "StaleAlbum").mkdir()
+        (self.root / "StaleAlbum/01.flac").write_bytes(_make_minimal_flac(_valid_tags(1, 2)))
+        (self.root / "StaleAlbum/02.flac").write_bytes(_make_minimal_flac(_valid_tags(2, 2)))
+        (self.root / "StaleAlbum/album.cue").write_text(
+            'FILE "01.wav" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n'
+            'FILE "02.wav" WAVE\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n',
+            encoding="utf-8",
+        )
+        part = guard.partition(self.root, run_id="run-stale-prep")
+        self.assertEqual(part["units"][0]["stale_sidecar_cues"], ["StaleAlbum/album.cue"])
+
+        def fake_flac(cmd, *args, **kwargs):
+            if "-t" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(_make_minimal_flac(_valid_tags(1, 2)))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch.object(pipeline, "_require_binary", return_value=None),
+            mock.patch.object(pipeline.subprocess, "run", side_effect=fake_flac),
+            mock.patch.object(pipeline, "_stream_pcm_sha256", return_value=("f" * 64, 2048, "ffmpeg ...")),
+        ):
+            res = pipeline.prepare_audio(self.root, "run-stale-prep", part, jobs=2)
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["albums"][0]["split_from_images"])
+        self.assertEqual(res["albums"][0]["staged_count"], 2)
 
     def test_prepare_audio_surfaces_inspect_errors_on_corrupt_audio(self):
         (self.root / "CorruptAlb").mkdir()
@@ -419,7 +447,10 @@ class PrefetchOnlineTests(unittest.TestCase):
 
         res = pipeline.prefetch_online(
             self.root, "run-net", part,
-            options=pipeline.PrefetchOptions(http_opener=fake_http, sleep_fn=lambda _: None),
+            options=pipeline.PrefetchOptions(
+                max_mb_queries=2, mb_batch_size=1, fetch_covers=False,
+                http_opener=fake_http, sleep_fn=lambda _: None,
+            ),
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["blocked_hosts"], [])
@@ -436,6 +467,122 @@ class PrefetchOnlineTests(unittest.TestCase):
         meta = json.loads((self.root / f".musagetes/runs/run-net/albums/{upc_aid}/evidence/http/mb_primary_search.meta.json").read_text(encoding="utf-8"))
         self.assertTrue(meta["saved_path"].startswith(".musagetes/runs/run-net/"))
         self.assertFalse(Path(meta["saved_path"]).is_absolute())
+
+    def test_prefetch_batched_mb_or_smart_hints_storefront_fallback_and_cover_matrix(self):
+        # 1. Mora Hi-Res single: product UUID barcode + ISRC UUID + noisy title "(EP) [96/24]"
+        self._make_album("MoraSingle", {
+            "ALBUM": ["Hakujitsu [96/24] (EP)"],
+            "ALBUMARTIST": ["King Gnu"],
+            "ARTIST": ["King Gnu"],
+            pipeline.MORA_PRODUCT_UUID: ["4547366402698_FLAC9624"],
+            pipeline.MORA_ISRC_UUID: ["JPBV0-19-00101"],
+        })
+        # 2. Stale EAC multi-file CUE album with CATALOG barcode + per-track ISRC + local scan
+        (self.root / "CueCatalog").mkdir()
+        (self.root / "CueCatalog/01.flac").write_bytes(_make_minimal_flac(_valid_tags(1, 2) | {"ALBUM": ["[2025] Star Album [FLAC]"], "ALBUMARTIST": ["Star Group"]}))
+        (self.root / "CueCatalog/02.flac").write_bytes(_make_minimal_flac(_valid_tags(2, 2) | {"ALBUM": ["[2025] Star Album [FLAC]"], "ALBUMARTIST": ["Star Group"]}))
+        (self.root / "CueCatalog/front.jpg").write_bytes(_make_image("JPEG", 300, 300))
+        (self.root / "CueCatalog/album.cue").write_text(
+            'CATALOG 4988005123456\n'
+            'FILE "01.wav" WAVE\n  TRACK 01 AUDIO\n    ISRC JPAB02500001\n    INDEX 01 00:00:00\n'
+            'FILE "02.wav" WAVE\n  TRACK 02 AUDIO\n    ISRC JPAB02500002\n    INDEX 01 00:00:00\n',
+            encoding="utf-8",
+        )
+        # 3. Storefront fallback: JP Apple returns wrong artist, US Apple returns matching artist.
+        self._make_album("StorefrontFallback", {"ALBUM": ["200 km/h"], "ALBUMARTIST": ["t.A.T.u."], "ARTIST": ["t.A.T.u."]})
+
+        part = guard.partition(self.root, run_id="run-batch")
+        calls: list[str] = []
+        apple_img = _make_image("JPEG", 600, 600)
+        caa_img = _make_image("PNG", 500, 500)
+
+        def fake_http(req, timeout):
+            url = req.full_url
+            calls.append(url)
+            if "itunes.apple.com/lookup?upc=4547366402698" in url:
+                return 200, {}, json.dumps({"results": [
+                    {"wrapperType": "collection", "collectionId": 301, "collectionName": "Hakujitsu", "artistName": "King Gnu",
+                     "releaseDate": "2019-02-22T00:00:00Z", "trackCount": 1, "artworkUrl100": "https://cdn.apple.test/art/100x100bb.jpg"},
+                    {"wrapperType": "track"},
+                ]}).encode()
+            if "itunes.apple.com/lookup?upc=4988005123456" in url:
+                return 200, {}, json.dumps({"results": [
+                    {"wrapperType": "collection", "collectionId": 302, "collectionName": "Star Album", "artistName": "Star Group",
+                     "releaseDate": "2025-01-10T00:00:00Z", "trackCount": 2, "artworkUrl100": "https://cdn.apple.test/star/100x100bb.jpg"},
+                    {"wrapperType": "track"}, {"wrapperType": "track"},
+                ]}).encode()
+            if "itunes.apple.com/search?" in url and "country=jp" in url:
+                return 200, {}, json.dumps({"results": [{"collectionId": 999, "artistName": "Wrong Artist", "trackCount": 1}]}).encode()
+            if "itunes.apple.com/search?" in url and "country=us" in url:
+                return 200, {}, json.dumps({"results": [{"collectionId": 303, "artistName": "t.A.T.u.", "trackCount": 1}]}).encode()
+            if "itunes.apple.com/lookup?id=303" in url:
+                return 200, {}, json.dumps({"results": [
+                    {"wrapperType": "collection", "collectionId": 303, "collectionName": "200 km/h", "artistName": "t.A.T.u.",
+                     "releaseDate": "2002-12-10T00:00:00Z", "trackCount": 1, "artworkUrl100": "https://cdn.apple.test/tatu/100x100bb.jpg"},
+                    {"wrapperType": "track"},
+                ]}).encode()
+            if "musicbrainz.org/ws/2/release/?" in url:
+                return 200, {}, json.dumps({"releases": [
+                    {"id": "mb-mora", "title": "白日", "date": "2019-02-22", "country": "JP", "barcode": "4547366402698", "track-count": 1, "label-info": [{"catalog-number": "BVCL-999", "label": {"name": "Ariola Japan"}}]},
+                    {"id": "mb-cue", "title": "Star Album", "date": "2025-01-10", "country": "JP", "barcode": "4988005123456", "track-count": 2},
+                    {"id": "mb-tatu", "title": "200 km/h in the Wrong Lane", "date": "2002-12-10", "country": "US", "track-count": 1, "artist-credit": [{"name": "t.A.T.u."}]},
+                ]}).encode()
+            if "coverartarchive.org/release/mb-mora" in url:
+                return 200, {}, json.dumps({"images": [{"front": True, "approved": True, "image": "https://caa.test/mora.png"}]}).encode()
+            if "coverartarchive.org/release/" in url:
+                return 404, {}, b""
+            if "cdn.apple.test/art/3000x3000bb.jpg" in url:
+                return 404, {}, b""
+            if "cdn.apple.test/" in url and ("1400x1400bb.jpg" in url or "3000x3000bb.jpg" in url):
+                return 200, {}, apple_img
+            if url == "https://caa.test/mora.png":
+                return 200, {}, caa_img
+            return 404, {}, b"{}"
+
+        res = pipeline.prefetch_online(
+            self.root, "run-batch", part,
+            options=pipeline.PrefetchOptions(http_opener=fake_http, sleep_fn=lambda _: None),
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(all(a["dual_source_complete"] for a in res["albums"]))
+        # All 3 albums combined into ONE MB release OR query and ZERO mb_release_full inc= calls!
+        mb_search_calls = [u for u in calls if "musicbrainz.org/ws/2/release/?" in u]
+        mb_full_calls = [u for u in calls if "musicbrainz.org/ws/2/release/mb-" in u]
+        self.assertEqual(len(mb_search_calls), 1)
+        self.assertEqual(len(mb_full_calls), 0)
+
+        by_root = {
+            json.loads((self.root / a["summary_path"]).read_text(encoding="utf-8"))["unit_root"]:
+            json.loads((self.root / a["summary_path"]).read_text(encoding="utf-8"))
+            for a in res["albums"]
+        }
+        # Mora hints + cleaned search title + both apple_online (1400 fallback) and caa_online covers downloaded!
+        mora = by_root["MoraSingle"]
+        self.assertEqual(mora["hints"]["upc"], "4547366402698")
+        self.assertEqual(mora["hints"]["first_isrc"], "JPBV01900101")
+        self.assertEqual(mora["hints"]["search_album"], "Hakujitsu")
+        mora_kinds = {c["kind"] for c in mora["cover_candidates"]}
+        self.assertEqual(mora_kinds, {"embedded", "apple_online", "caa_online"})
+        for cov in mora["cover_candidates"]:
+            if cov.get("path"):
+                self.assertTrue((self.root / cov["path"]).is_file())
+
+        # CUE CATALOG + per-track ISRC + cleaned search title + local_sidecar in cover matrix.
+        cue = by_root["CueCatalog"]
+        self.assertEqual(cue["hints"]["upc"], "4988005123456")
+        self.assertEqual(cue["hints"]["cue_isrcs"], {"1": "JPAB02500001", "2": "JPAB02500002"})
+        self.assertEqual(cue["hints"]["search_album"], "Star Album")
+        self.assertIn("local_sidecar", {c["kind"] for c in cue["cover_candidates"]})
+
+        # Storefront fallback resolved to US t.A.T.u.
+        tatu = by_root["StorefrontFallback"]
+        self.assertEqual(tatu["apple_candidates"][0]["country"], "us")
+        self.assertEqual(tatu["musicbrainz_candidates"][0]["id"], "mb-tatu")
+
+        # Invalid mb_batch_size rejected.
+        with self.assertRaises(guard.GuardError) as ctx_bs:
+            pipeline.prefetch_online(self.root, "run-badbs", {"units": []}, options=pipeline.PrefetchOptions(mb_batch_size=0))
+        self.assertEqual(ctx_bs.exception.issue["code"], "INVALID_MB_BATCH_SIZE")
 
     def test_extract_album_hints_handles_cue_track_count_and_dotted_folder_names(self):
         (self.root / "Album v1.0").mkdir()
@@ -471,7 +618,7 @@ class PrefetchOnlineTests(unittest.TestCase):
 
         res = pipeline.prefetch_online(
             self.root, "run-blk", part,
-            options=pipeline.PrefetchOptions(http_opener=fake_http, sleep_fn=lambda _: None),
+            options=pipeline.PrefetchOptions(mb_batch_size=1, fetch_covers=False, http_opener=fake_http, sleep_fn=lambda _: None),
         )
         # 403 on album 1 blocks musicbrainz.org run-wide; album 2 never hits it!
         self.assertEqual(mb_hits, 1)
@@ -901,6 +1048,461 @@ class StageAlbumTests(unittest.TestCase):
                 self.assertGreater(pcm_bytes, 0)
             res_warns = [w for w in caught if issubclass(w.category, ResourceWarning)]
             self.assertEqual(res_warns, [], f"Unexpected ResourceWarnings: {res_warns}")
+
+
+class DraftPlanAndPublishBatchTests(unittest.TestCase):
+    def setUp(self):
+        import pipeline_publish as pub_mod
+
+        self.pub_mod = pub_mod
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+
+    def _stage_ready_album(
+        self,
+        *,
+        run_id: str,
+        album_id: str,
+        folder: str,
+        album_title: str,
+        artist: str = "麻枝准",
+        count: int = 2,
+        sidecars: list[tuple[str, bytes, str]] | None = None,
+        preserved: list[tuple[str, bytes]] | None = None,
+        split_from_images: bool = False,
+        state_dirs: list[str] | None = None,
+    ) -> dict:
+        state_rel = state_dirs[0] if state_dirs else ".musagetes"
+        src_dir = self.root / folder
+        src_dir.mkdir(parents=True, exist_ok=True)
+        staging_dir = self.root / state_rel / "runs" / run_id / "albums" / album_id / "staging"
+        ev_dir = self.root / state_rel / "runs" / run_id / "albums" / album_id / "evidence"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        ev_dir.mkdir(parents=True, exist_ok=True)
+
+        cover_rel = f"{state_rel}/runs/{run_id}/albums/{album_id}/evidence/cover.jpg"
+        (self.root / cover_rel).write_bytes(_make_image("JPEG", 400, 400))
+
+        tracks = []
+        prep_tracks = []
+        orig_audio_files = []
+        if split_from_images:
+            img_rel = f"{folder}/disc.flac"
+            img_bytes = _make_minimal_flac({"ALBUM": [album_title]})
+            (self.root / img_rel).write_bytes(img_bytes)
+            img_sha = hashlib.sha256(img_bytes).hexdigest()
+            orig_audio_files.append({"disc_number": 1, "path": img_rel, "sha256": img_sha, "pcm_sha256": "a" * 64, "pcm_bytes": 4096})
+            ci_tracks = []
+            for idx in range(1, count + 1):
+                st_rel = f"{state_rel}/runs/{run_id}/albums/{album_id}/staging/{idx:02d}.flac"
+                (self.root / st_rel).write_bytes(_make_minimal_flac())
+                tracks.append({"source": img_rel, "staged": st_rel, "kind": "album", "tags": _valid_tags(idx, count) | {"ALBUM": [album_title], "ARTIST": [artist], "ALBUMARTIST": [artist]}, "omissions": {}})
+                ci_tracks.append({"track_number": idx, "source": img_rel, "staged": st_rel})
+            (ev_dir / "audio_prep.json").write_text(json.dumps({"split_from_images": True, "cue_images": [{"ok": True, "disc_number": 1, "source": img_rel, "source_sha256": img_sha, "pcm_sha256": "a" * 64, "pcm_bytes": 4096, "tracks": ci_tracks}], "tracks": []}), encoding="utf-8")
+        else:
+            for idx in range(1, count + 1):
+                raw = _make_minimal_flac({"TITLE": [f"Old {idx}"]})
+                src_rel = f"{folder}/{idx:02d}.flac"
+                st_rel = f"{state_rel}/runs/{run_id}/albums/{album_id}/staging/{idx:02d}.flac"
+                (self.root / src_rel).write_bytes(raw)
+                (self.root / st_rel).write_bytes(raw)
+                tracks.append({"source": src_rel, "staged": st_rel, "kind": "album", "tags": _valid_tags(idx, count) | {"ALBUM": [album_title], "ARTIST": [artist], "ALBUMARTIST": [artist]}, "omissions": {}})
+                prep_tracks.append({"ok": True, "source": src_rel, "staged": st_rel, "pcm_sha256": f"{idx:064x}", "pcm_bytes": 2048})
+            (ev_dir / "audio_prep.json").write_text(json.dumps({"split_from_images": False, "tracks": prep_tracks, "cue_images": []}), encoding="utf-8")
+
+        sc_entries = []
+        for rel_name, data, action in (sidecars or []):
+            p = src_dir / rel_name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            sc_entries.append({"path": f"{folder}/{rel_name}", "sha256": hashlib.sha256(data).hexdigest(), "action": action})
+        pres_entries = []
+        for rel_name, data in (preserved or []):
+            p = src_dir / rel_name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            pres_entries.append({"path": f"{folder}/{rel_name}", "sha256": hashlib.sha256(data).hexdigest()})
+
+        plan = {
+            "schema_version": 1, "unit_root": folder, "match_status": "FULL",
+            "online_metadata_verified": True, "online_cover_verified": True,
+            "cover_source": "online", "cover_path": cover_rel,
+            "split_from_images": split_from_images, "original_audio_files": orig_audio_files,
+            "tracks": tracks, "sidecars": sc_entries, "preserved_in_place_files": pres_entries, "blockers": [],
+        }
+        res = pipeline.stage_album(self.root, run_id, album_id, plan, state_dirs=state_dirs)
+        self.assertTrue(res["ok"], res)
+        return res
+
+    def test_draft_plan_standalone_singleton_and_cue_split(self):
+        # 1. Standalone album with Mora UUID ISRC, noisy Apple - EP suffix, non-whitelist tags, alias, sidecar.
+        (self.root / "DraftAlb").mkdir()
+        raw_tags = {
+            "TITLE": ["Opening"], "ARTIST": ["麻枝准"], "ALBUM": ["Demo Suite - EP"],
+            "YEAR": ["2024"], "COMMENT": ["ripper note"], "COPYRIGHT": ["(P) 2024"],
+            "TRACKNUMBER": ["1/2"], pipeline.MORA_ISRC_UUID: ["JPXX02400111"],
+        }
+        (self.root / "DraftAlb/01.flac").write_bytes(_make_minimal_flac(raw_tags))
+        (self.root / "DraftAlb/02.flac").write_bytes(_make_minimal_flac({"TITLE": ["Ending"], "ARTIST": ["麻枝准"], "ALBUM": ["Demo Suite - EP"], "TRACKNUMBER": ["2"]}))
+        (self.root / "DraftAlb/rip.log").write_text("log", encoding="utf-8")
+        # 2. Loose singleton without ALBUM tag.
+        (self.root / "Loose.flac").write_bytes(_make_minimal_flac({"TITLE": ["Solo"], "ARTIST": ["麻枝准"], "GENRE": ["J-Pop"], "DATE": ["2024-01-01"], "COUNTRY": ["Japan"]}))
+        # 3. CUE-split album.
+        (self.root / "CueAlb").mkdir()
+        (self.root / "CueAlb/disc.flac").write_bytes(_make_minimal_flac({"ALBUM": ["Disc Album"], "ARTIST": ["麻枝准"]}))
+        (self.root / "CueAlb/disc.cue").write_text('FILE "disc.flac" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 00:01:00\n', encoding="utf-8")
+
+        part = guard.partition(self.root, run_id="run-draft")
+        by_root = {u["unit_root"]: u for u in part["units"]}
+
+        # Missing audio_prep.json fails cleanly with MISSING_AUDIO_PREP.
+        with self.assertRaises(guard.GuardError) as ctx_miss:
+            self.pub_mod.draft_plan(self.root, "run-draft", part, album_ids=[by_root["DraftAlb"]["album_id"]])
+        self.assertEqual(ctx_miss.exception.issue["code"], "MISSING_AUDIO_PREP")
+
+        # Seed audio_prep.json and prefetch_summary.json for all 3 units.
+        for unit in part["units"]:
+            aid = unit["album_id"]
+            paths = pipeline._album_paths(self.root, "run-draft", aid)
+            paths.evidence_dir.mkdir(parents=True, exist_ok=True)
+            if unit["unit_root"] == "CueAlb":
+                (paths.evidence_dir / "audio_prep.json").write_text(json.dumps({
+                    "split_from_images": True,
+                    "cue_images": [{"ok": True, "disc_number": 1, "source": "CueAlb/disc.flac", "source_sha256": "1" * 64, "pcm_sha256": "2" * 64, "pcm_bytes": 100,
+                                    "tracks": [{"track_number": 1, "source": "CueAlb/disc.flac", "staged": f".musagetes/runs/run-draft/albums/{aid}/staging/01.flac"},
+                                               {"track_number": 2, "source": "CueAlb/disc.flac", "staged": f".musagetes/runs/run-draft/albums/{aid}/staging/02.flac"}]}],
+                    "tracks": [],
+                }), encoding="utf-8")
+            else:
+                audio_files = [f for f in unit["files"] if f.endswith(".flac")]
+                (paths.evidence_dir / "audio_prep.json").write_text(json.dumps({
+                    "split_from_images": False,
+                    "tracks": [{"ok": True, "source": f, "staged": f".musagetes/runs/run-draft/albums/{aid}/staging/{i:02d}.flac"} for i, f in enumerate(audio_files, 1)],
+                    "cue_images": [],
+                }), encoding="utf-8")
+            if unit["unit_root"] == "DraftAlb":
+                cov_rel = f".musagetes/runs/run-draft/albums/{aid}/evidence/apple_cover.jpg"
+                (self.root / cov_rel).write_bytes(_make_image("JPEG", 600, 600))
+                (paths.evidence_dir / "prefetch_summary.json").write_text(json.dumps({
+                    "dual_source_complete": True,
+                    "hints": {"upc": "4547366000001", "cue_isrcs": {"2": "JPXX02400222"}},
+                    "apple_candidates": [{"releaseDate": "2024-03-15T00:00:00Z"}],
+                    "musicbrainz_candidates": [{"date": "2024-03-15", "country": "JP", "barcode": "4547366000001", "label_info": [{"catalog-number": "SRCL-777", "label": {"name": "Sony"}}]}],
+                    "cover_candidates": [{"kind": "apple_online", "path": cov_rel, "width": 600, "height": 600, "bytes": 5000}],
+                }), encoding="utf-8")
+
+        part_file = self.root / "part_draft.json"
+        part_file.write_text(json.dumps(part), encoding="utf-8")
+        out_buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", out_buf):
+            rc = pipeline.main(["draft-plan", "--root", str(self.root), "--run-id", "run-draft", "--partition", str(part_file)])
+        self.assertEqual(rc, 0)
+        res = json.loads(out_buf.getvalue())
+        self.assertTrue(res["ok"])
+        albums_by_root = {a["unit_root"]: a for a in res["albums"]}
+
+        # Inspect DraftAlb draft_plan.json & worker_brief.json
+        draft_alb = json.loads((self.root / albums_by_root["DraftAlb"]["draft_plan_path"]).read_text(encoding="utf-8"))
+        brief_alb = json.loads((self.root / albums_by_root["DraftAlb"]["worker_brief_path"]).read_text(encoding="utf-8"))
+        t1_tags = draft_alb["tracks"][0]["tags"]
+        t2_tags = draft_alb["tracks"][1]["tags"]
+        self.assertEqual(t1_tags["ALBUM"], ["Demo Suite"])
+        self.assertEqual(t1_tags["ALBUMARTIST"], ["麻枝准"])
+        self.assertEqual(t1_tags["ISRC"], ["JPXX02400111"])
+        self.assertEqual(t2_tags["ISRC"], ["JPXX02400222"])
+        self.assertEqual(t1_tags["COUNTRY"], ["Japan"])
+        self.assertEqual(t1_tags["CATALOGNUMBER"], ["SRCL-777"])
+        self.assertEqual(t1_tags["LABEL"], ["Sony"])
+        self.assertEqual(t1_tags["UPC"], ["4547366000001"])
+        self.assertEqual((t1_tags["TRACKNUMBER"], t1_tags["TRACKTOTAL"]), (["01"], ["02"]))
+        self.assertNotIn("COMMENT", t1_tags)
+        self.assertNotIn("COPYRIGHT", t1_tags)
+        self.assertEqual(draft_alb["cover_source"], "online")
+        self.assertEqual(len(draft_alb["sidecars"]), 1)
+        self.assertIn("stage-album", brief_alb["stage_command"])
+        self.assertEqual(len(brief_alb["allowed_tags"]), 47)
+        # Missing GENRE triggers pre-computed draft_tag_issues so worker sees exact gap immediately.
+        self.assertGreater(brief_alb["draft_tag_issue_count"], 0)
+
+        # Inspect Loose singleton & CueAlb split
+        draft_loose = json.loads((self.root / albums_by_root["Loose.flac"]["draft_plan_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(draft_loose["tracks"][0]["kind"], "singleton")
+        self.assertNotIn("ALBUM", draft_loose["tracks"][0]["tags"])
+        draft_cue = json.loads((self.root / albums_by_root["CueAlb"]["draft_plan_path"]).read_text(encoding="utf-8"))
+        self.assertTrue(draft_cue["split_from_images"])
+        self.assertEqual(len(draft_cue["original_audio_files"]), 1)
+        self.assertEqual(len(draft_cue["tracks"]), 2)
+
+    def test_publish_batch_dry_run_confirm_publish_and_preserve_policy(self):
+        state_dirs = ["custom/state"]
+        # Seed two folders so partition assigns deterministic album_ids, then stage both.
+        (self.root / "SrcA").mkdir()
+        (self.root / "SrcA/01.flac").write_bytes(_make_minimal_flac())
+        (self.root / "SrcA/02.flac").write_bytes(_make_minimal_flac())
+        (self.root / "SrcB").mkdir()
+        (self.root / "SrcB/disc.flac").write_bytes(_make_minimal_flac())
+        part = guard.partition(self.root, run_id="run-pub", state_dirs=state_dirs)
+        by_root = {u["unit_root"]: u for u in part["units"]}
+        aid_a, aid_b = by_root["SrcA"]["album_id"], by_root["SrcB"]["album_id"]
+
+        self._stage_ready_album(
+            run_id="run-pub", album_id=aid_a, folder="SrcA", album_title="Album Alpha",
+            count=2, sidecars=[("rip.log", b"eac log", "clean")],
+            preserved=[("notes.txt", b"keep me")], state_dirs=state_dirs,
+        )
+        # Drop an extra stray temp file in SrcA's staging dir to prove _retire_staging_dir cleans it cleanly.
+        (self.root / f"custom/state/runs/run-pub/albums/{aid_a}/staging/temp.tmp").write_bytes(b"tmp")
+        self._stage_ready_album(
+            run_id="run-pub", album_id=aid_b, folder="SrcB", album_title="Album Beta",
+            count=2, sidecars=[("booklet.jpg", _make_image("JPEG", 200, 200), "preserve")],
+            split_from_images=True, state_dirs=state_dirs,
+        )
+
+        # 1. Default dry-run: zero mutations outside state_dir!
+        dry = self.pub_mod.publish_batch(self.root, "run-pub", part, options=self.pub_mod.PublishOptions(state_dirs=state_dirs))
+        self.assertTrue(dry["ok"], dry)
+        self.assertTrue(dry["dry_run"])
+        self.assertTrue(dry["cross_album_paths_ok"])
+        self.assertEqual(dry["tracks_total"], 4)
+        self.assertFalse((self.root / "[麻枝准][Album Alpha][2025]").exists())
+
+        # 2. Explicit --confirm-publish with delete-after-verification.
+        def fake_pcm(paths, bits):
+            if len(paths) == 2:
+                return "a" * 64, 4096, "ffmpeg ..."
+            idx = 1 if "01 - " in paths[0].name else 2
+            return f"{idx:064x}", 2048, "ffmpeg ..."
+
+        with (
+            mock.patch.object(pipeline, "_verify_flac_integrity", return_value=None),
+            mock.patch.object(pipeline, "_stream_pcm_sha256", side_effect=fake_pcm),
+        ):
+            pub = self.pub_mod.publish_batch(
+                self.root, "run-pub", part,
+                options=self.pub_mod.PublishOptions(confirm_publish=True, jobs=2, state_dirs=state_dirs),
+            )
+        self.assertTrue(pub["ok"], pub)
+        self.assertFalse(pub["dry_run"])
+        self.assertTrue(pub["cleanup_audit_ok"])
+        self.assertTrue(pub["report_audit_ok"])
+        self.assertTrue(pub["staging_audit_ok"])
+        self.assertEqual(pub["history_albums_completed"], 2)
+        self.assertEqual(pub["tracks_published"], 4)
+        self.assertTrue((self.root / pub["report_md_path"]).is_file())
+        # Targets published; originals & cleanable rip.log deleted; preserved files kept!
+        self.assertTrue((self.root / "[麻枝准][Album Alpha][2025]/01 - Song 1 - 麻枝准.flac").is_file())
+        self.assertTrue((self.root / "[麻枝准][Album Beta][2025]/02 - Song 2 - 麻枝准.flac").is_file())
+        self.assertFalse((self.root / "SrcA/01.flac").exists())
+        self.assertFalse((self.root / "SrcA/rip.log").exists())
+        self.assertTrue((self.root / "SrcA/notes.txt").is_file())
+        self.assertFalse((self.root / "SrcB/disc.flac").exists())
+        self.assertTrue((self.root / "SrcB/booklet.jpg").is_file())
+        self.assertTrue(guard.staging_audit(self.root, state_dirs)["ok"])
+        self.assertTrue(guard.history(self.root, state_dirs)["ok"])
+
+        # 3. --confirm-publish with --original-policy preserve keeps originals & sidecars untouched in place.
+        with tempfile.TemporaryDirectory() as tmp2:
+            root2 = Path(tmp2).resolve()
+            orig_root = self.root
+            self.root = root2
+            try:
+                (root2 / "KeepAlb").mkdir()
+                (root2 / "KeepAlb/01.flac").write_bytes(_make_minimal_flac())
+                part2 = guard.partition(root2, run_id="run-keep")
+                aid_k = part2["units"][0]["album_id"]
+                self._stage_ready_album(
+                    run_id="run-keep", album_id=aid_k, folder="KeepAlb", album_title="Preserve Me",
+                    count=1, sidecars=[("rip.log", b"keep log", "clean")],
+                )
+                with (
+                    mock.patch.object(pipeline, "_verify_flac_integrity", return_value=None),
+                    mock.patch.object(pipeline, "_stream_pcm_sha256", return_value=(f"{1:064x}", 2048, "ffmpeg ...")),
+                ):
+                    res_k = self.pub_mod.publish_batch(
+                        root2, "run-keep", part2,
+                        options=self.pub_mod.PublishOptions(confirm_publish=True, original_policy="preserve", jobs=1),
+                    )
+                self.assertTrue(res_k["ok"], res_k)
+                self.assertIsNone(res_k["cleanup_audit_ok"])
+                self.assertTrue(res_k["staging_audit_ok"])
+                self.assertTrue((root2 / "KeepAlb/01.flac").is_file())
+                self.assertTrue((root2 / "KeepAlb/rip.log").is_file())
+                self.assertTrue((root2 / "[麻枝准][Preserve Me][2025]/01 - Song 1 - 麻枝准.flac").is_file())
+            finally:
+                self.root = orig_root
+
+    def test_publish_batch_guards_bite_and_cli_exit_codes(self):
+        # Invalid options rejected.
+        with self.assertRaises(guard.GuardError) as c_pol:
+            self.pub_mod.publish_batch(self.root, "run-g", {"units": []}, options=self.pub_mod.PublishOptions(original_policy="wipe-all"))
+        self.assertEqual(c_pol.exception.issue["code"], "INVALID_ORIGINAL_POLICY")
+        with self.assertRaises(guard.GuardError) as c_jobs:
+            self.pub_mod.publish_batch(self.root, "run-g", {"units": []}, options=self.pub_mod.PublishOptions(jobs=0))
+        self.assertEqual(c_jobs.exception.issue["code"], "INVALID_JOBS")
+        with self.assertRaises(guard.GuardError) as c_empty:
+            self.pub_mod.publish_batch(self.root, "run-g", {"units": []})
+        self.assertEqual(c_empty.exception.issue["code"], "NO_PUBLISHABLE_ALBUMS")
+
+        # Missing handoff rejected.
+        (self.root / "Alb1").mkdir()
+        (self.root / "Alb1/01.flac").write_bytes(_make_minimal_flac())
+        (self.root / "Alb2").mkdir()
+        (self.root / "Alb2/01.flac").write_bytes(_make_minimal_flac())
+        part = guard.partition(self.root, run_id="run-g")
+        by_root = {u["unit_root"]: u for u in part["units"]}
+        aid1, aid2 = by_root["Alb1"]["album_id"], by_root["Alb2"]["album_id"]
+        with self.assertRaises(guard.GuardError) as c_mh:
+            self.pub_mod.publish_batch(self.root, "run-g", part, options=self.pub_mod.PublishOptions(album_ids=[aid1]))
+        self.assertEqual(c_mh.exception.issue["code"], "MISSING_HANDOFF")
+
+        # Cross-album collision (two albums rendering the SAME target path) caught before any publish!
+        self._stage_ready_album(run_id="run-g", album_id=aid1, folder="Alb1", album_title="Same Title", count=1)
+        self._stage_ready_album(run_id="run-g", album_id=aid2, folder="Alb2", album_title="Same Title", count=1)
+        part_file = self.root / "part_g.json"
+        part_file.write_text(json.dumps(part), encoding="utf-8")
+        buf_col = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf_col):
+            rc_col = pipeline.main(["publish-batch", "--root", str(self.root), "--run-id", "run-g", "--partition", str(part_file), "--confirm-publish"])
+        self.assertEqual(rc_col, 1)
+        self.assertEqual(json.loads(buf_col.getvalue())["stage"], "cross_album_check_paths")
+        self.assertFalse((self.root / "[麻枝准][Same Title][2025]").exists())
+
+        # PCM mismatch during --confirm-publish aborts BEFORE cleanup or COMMITTED events!
+        with (
+            mock.patch.object(pipeline, "_verify_flac_integrity", return_value=None),
+            mock.patch.object(pipeline, "_stream_pcm_sha256", return_value=("0" * 64, 2048, "ffmpeg ...")),
+        ):
+            with self.assertRaises(guard.GuardError) as c_pcm:
+                self.pub_mod.publish_batch(self.root, "run-g", part, options=self.pub_mod.PublishOptions(album_ids=[aid1], confirm_publish=True, jobs=1))
+        self.assertEqual(c_pcm.exception.issue["code"], "PCM_MISMATCH")
+        # Original audio is untouched and no COMMITTED/FINALIZED event was emitted after failed PCM check!
+        self.assertTrue((self.root / "Alb1/01.flac").is_file())
+        self.assertFalse((self.root / f".musagetes/runs/run-g/albums/{aid1}/events/000003.json").exists())
+
+        # TARGET_EXISTS refusal (target was published before PCM failed; re-create staged file to reach TARGET_EXISTS check).
+        (self.root / f".musagetes/runs/run-g/albums/{aid1}/staging/01.flac").write_bytes(
+            (self.root / "[麻枝准][Same Title][2025]/01 - Song 1 - 麻枝准.flac").read_bytes()
+        )
+        with self.assertRaises(guard.GuardError) as c_ex:
+            self.pub_mod.publish_batch(self.root, "run-g", part, options=self.pub_mod.PublishOptions(album_ids=[aid1]))
+        self.assertEqual(c_ex.exception.issue["code"], "TARGET_EXISTS")
+
+        # STAGED_HASH_MISMATCH refusal.
+        shutil.rmtree(self.root / "[麻枝准][Same Title][2025]")
+        (self.root / f".musagetes/runs/run-g/albums/{aid2}/staging/01.flac").write_bytes(b"tampered")
+        with self.assertRaises(guard.GuardError) as c_hm:
+            self.pub_mod.publish_batch(self.root, "run-g", part, options=self.pub_mod.PublishOptions(album_ids=[aid2]))
+        self.assertEqual(c_hm.exception.issue["code"], "STAGED_HASH_MISMATCH")
+
+        # ALBUM_NOT_READY when handoff has blockers.
+        ho_p = self.root / f".musagetes/runs/run-g/albums/{aid2}/evidence/worker_handoff.json"
+        ho_data = json.loads(ho_p.read_text(encoding="utf-8"))
+        ho_data["blockers"] = [{"code": "COVER_MISSING"}]
+        ho_p.write_text(json.dumps(ho_data), encoding="utf-8")
+        with self.assertRaises(guard.GuardError) as c_nr:
+            self.pub_mod.publish_batch(self.root, "run-g", part, options=self.pub_mod.PublishOptions(album_ids=[aid2]))
+        self.assertEqual(c_nr.exception.issue["code"], "ALBUM_NOT_READY")
+
+    @unittest.skipUnless(shutil.which("flac") and shutil.which("ffmpeg"), "flac and ffmpeg required for real full-pipeline test")
+    def test_full_v012_pipeline_real_audio_end_to_end(self):
+        (self.root / "RawReal").mkdir()
+        _make_wav(self.root / "RawReal/01.wav", frames=4410)
+        (self.root / "RawReal/rip.log").write_text("log", encoding="utf-8")
+        part = guard.partition(self.root, run_id="run-e2e")
+        aid = part["units"][0]["album_id"]
+
+        # 1. prepare-audio (real WAV -> FLAC -8 + PCM SHA-256)
+        prep = pipeline.prepare_audio(self.root, "run-e2e", part, jobs=1)
+        self.assertTrue(prep["ok"], prep)
+        # 2. draft-plan
+        drafts = self.pub_mod.draft_plan(self.root, "run-e2e", part)
+        self.assertTrue(drafts["ok"], drafts)
+        draft = json.loads((self.root / drafts["albums"][0]["draft_plan_path"]).read_text(encoding="utf-8"))
+        # 3. Worker fills semantic tags & cover and runs stage-album
+        cov_rel = f".musagetes/runs/run-e2e/albums/{aid}/evidence/front.jpg"
+        (self.root / cov_rel).write_bytes(_make_image("JPEG", 400, 400))
+        draft.update({
+            "match_status": "FULL", "online_metadata_verified": True,
+            "online_cover_verified": True, "cover_source": "online", "cover_path": cov_rel,
+        })
+        draft["tracks"][0]["tags"] = _valid_tags(1, 1) | {"ALBUM": ["Real Pipeline OST"]}
+        draft["sidecars"][0]["action"] = "clean"
+        staged = pipeline.stage_album(self.root, "run-e2e", aid, draft)
+        self.assertTrue(staged["ok"], staged)
+        # 4. publish-batch --confirm-publish (real flac -t + ffmpeg PCM + 5-stage cleanup + report + history + staging-audit!)
+        pub = self.pub_mod.publish_batch(self.root, "run-e2e", part, options=self.pub_mod.PublishOptions(confirm_publish=True, jobs=1))
+        self.assertTrue(pub["ok"], pub)
+        self.assertTrue((self.root / "[麻枝准][Real Pipeline OST][2025]/01 - Song 1 - 麻枝准.flac").is_file())
+        self.assertFalse((self.root / "RawReal").exists())
+        self.assertTrue(guard.staging_audit(self.root)["ok"])
+        self.assertTrue(guard.history(self.root)["ok"])
+
+    def test_publish_batch_bytes_and_packets_equivalence_modes(self):
+        # 1. Byte-identical non-PCM track (source_sha256 == staged_sha256, no pcm_sha256) uses method="bytes" with no evidence key in cleanup-audit.
+        (self.root / "BytesAlb").mkdir()
+        cov_bytes = _make_image("PNG", 200, 200)
+        identical_flac = _make_minimal_flac(_valid_tags(1, 1) | {"ALBUM": ["Byte Identical"]}, cov_bytes)
+        (self.root / "BytesAlb/01.flac").write_bytes(identical_flac)
+        part = guard.partition(self.root, run_id="run-eq")
+        aid_b = part["units"][0]["album_id"]
+        paths_b = pipeline._album_paths(self.root, "run-eq", aid_b)
+        paths_b.staging_dir.mkdir(parents=True, exist_ok=True)
+        paths_b.evidence_dir.mkdir(parents=True, exist_ok=True)
+        st_b = f".musagetes/runs/run-eq/albums/{aid_b}/staging/01.flac"
+        cov_b = f".musagetes/runs/run-eq/albums/{aid_b}/evidence/cover.png"
+        (self.root / st_b).write_bytes(identical_flac)
+        (self.root / cov_b).write_bytes(cov_bytes)
+        # No audio_prep.json -> pcm_sha256 is None -> triggers bytes equivalence!
+        st_res = pipeline.stage_album(self.root, "run-eq", aid_b, {
+            "schema_version": 1, "unit_root": "BytesAlb", "match_status": "FULL",
+            "online_metadata_verified": True, "online_cover_verified": True,
+            "cover_source": "online", "cover_path": cov_b,
+            "tracks": [{"source": "BytesAlb/01.flac", "staged": st_b, "kind": "album", "tags": _valid_tags(1, 1) | {"ALBUM": ["Byte Identical"]}, "skip_tag_write": True}],
+        })
+        self.assertTrue(st_res["ok"], st_res)
+        pub_b = self.pub_mod.publish_batch(self.root, "run-eq", part, options=self.pub_mod.PublishOptions(confirm_publish=True, jobs=1))
+        self.assertTrue(pub_b["ok"], pub_b)
+        ca_b = json.loads((paths_b.evidence_dir / "cleanup_manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(ca_b["entries"][0]["equivalence"], {"method": "bytes"})
+
+        # 2. Tag-changed non-PCM track (source_sha256 != staged_sha256, no pcm_sha256) uses method="packets" via ffmpeg -c copy -f hash.
+        (self.root / "PktAlb").mkdir()
+        (self.root / "PktAlb/01.flac").write_bytes(_make_minimal_flac({"TITLE": ["Old"]}))
+        part_p = guard.partition(self.root, run_id="run-pkt")
+        aid_p = next(u["album_id"] for u in part_p["units"] if u["unit_root"] == "PktAlb")
+        paths_p = pipeline._album_paths(self.root, "run-pkt", aid_p)
+        paths_p.staging_dir.mkdir(parents=True, exist_ok=True)
+        paths_p.evidence_dir.mkdir(parents=True, exist_ok=True)
+        st_p = f".musagetes/runs/run-pkt/albums/{aid_p}/staging/01.flac"
+        cov_p = f".musagetes/runs/run-pkt/albums/{aid_p}/evidence/cover.png"
+        (self.root / st_p).write_bytes(_make_minimal_flac(_valid_tags(1, 1) | {"ALBUM": ["Packet Verified"]}, cov_bytes))
+        (self.root / cov_p).write_bytes(cov_bytes)
+        st_p_res = pipeline.stage_album(self.root, "run-pkt", aid_p, {
+            "schema_version": 1, "unit_root": "PktAlb", "match_status": "FULL",
+            "online_metadata_verified": True, "online_cover_verified": True,
+            "cover_source": "online", "cover_path": cov_p,
+            "tracks": [{"source": "PktAlb/01.flac", "staged": st_p, "kind": "album", "tags": _valid_tags(1, 1) | {"ALBUM": ["Packet Verified"]}, "skip_tag_write": True}],
+        })
+        self.assertTrue(st_p_res["ok"], st_p_res)
+        with mock.patch.object(self.pub_mod, "_stream_packet_sha256", return_value=("9" * 64, "ffmpeg -v error ...")):
+            pub_p = self.pub_mod.publish_batch(self.root, "run-pkt", part_p, options=self.pub_mod.PublishOptions(album_ids=[aid_p], confirm_publish=True, jobs=1))
+        self.assertTrue(pub_p["ok"], pub_p)
+        ca_p = json.loads((paths_p.evidence_dir / "cleanup_manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(ca_p["entries"][0]["equivalence"]["method"], "packets")
+        self.assertIn("evidence", ca_p["entries"][0]["equivalence"])
+
+        # 3. Packet mismatch raises PACKET_MISMATCH!
+        with mock.patch.object(self.pub_mod, "_stream_packet_sha256", side_effect=[("1" * 64, "cmd"), ("2" * 64, "cmd")]):
+            tr = {
+                "source": "[麻枝准][Packet Verified][2025]/01 - Song 1 - 麻枝准.flac",
+                "source_sha256": "0" * 64,
+                "target": "[麻枝准][Packet Verified][2025]/01 - Song 1 - 麻枝准.flac",
+                "staged_sha256": guard.fingerprint(self.root / "[麻枝准][Packet Verified][2025]/01 - Song 1 - 麻枝准.flac"),
+            }
+            with self.assertRaises(guard.GuardError) as c_pm:
+                self.pub_mod._compute_track_equivalence(self.root, tr)
+            self.assertEqual(c_pm.exception.issue["code"], "PACKET_MISMATCH")
 
 
 if __name__ == "__main__":

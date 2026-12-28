@@ -131,6 +131,14 @@ class MusagetesInstallationTests(SkillInstallationTestCase):
             )
             self.assertEqual(pipe_schema.returncode, 0, pipe_schema.stderr)
             self.assertEqual(json.loads(pipe_schema.stdout)["script"], "album_pipeline.py")
+            self.assertTrue((installed / "scripts/pipeline_publish.py").is_file())
+            for subcmd in ("draft-plan", "publish-batch"):
+                sub_res = subprocess.run(
+                    [sys.executable, "-B", str(installed / "scripts/album_pipeline.py"), "schema", subcmd],
+                    cwd=library, text=True, capture_output=True, timeout=30,
+                )
+                self.assertEqual(sub_res.returncode, 0, sub_res.stderr)
+                self.assertEqual(json.loads(sub_res.stdout)["command"], subcmd)
             self.assertEqual(sorted(library.iterdir()), [cover, track])
             self.assertEqual(cover.read_bytes(), cover_bytes)
             self.assertFalse(list(installed.rglob("__pycache__")))

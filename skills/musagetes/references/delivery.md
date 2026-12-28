@@ -43,4 +43,4 @@
 
 ## 最终报告与对账
 
-通过 `report-audit.py --root <abs> --input <manifest.json> --report-md <summary.md>` 生成并校验最终报告，确保报告与磁盘现存文件一致，清晰区分 `published`、`partial_matches`、`unidentified_audio`、缺封面、CUE 问题、保留证据、已清理副本与阻断项；同时明确注明 `original_policy`、LRC 生成开关及新建数量，不输出空 review 组或空快照，也不将未终结或待复核状态粉饰为全部通过。
+多专辑批量收口推荐先以 `album_pipeline.py publish-batch` 只读预检跨专辑路径，再以显式 `--confirm-publish` 自动串联原子发布、发布后 `check-readback` 与 PCM 等价复核、五阶段 `cleanup-audit.py`、条件 sidecar 清理、空目录 `rmdir`、合并 `report-audit.py --report-md` 及 `staging-audit`/`history` 校验；单专辑或手动收口则直接调用 `report-audit.py --root <abs> --input <manifest.json> --report-md <summary.md>`。确保报告与磁盘现存文件一致，清晰区分 `published`、`partial_matches`、`unidentified_audio`、缺封面、CUE 问题、保留证据、已清理副本与阻断项；同时明确注明 `original_policy`、LRC 生成开关及新建数量，不输出空 review 组或空快照，也不将未终结或待复核状态粉饰为全部通过。

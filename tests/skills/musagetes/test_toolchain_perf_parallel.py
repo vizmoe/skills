@@ -439,6 +439,70 @@ class ToolchainPerfAndParallelTests(unittest.TestCase):
         )
         self.assertEqual(dup_proc.returncode, 2)
 
+    def test_partition_tolerates_stale_multifile_eac_wav_cue_and_blocks_real_cue_faults(self):
+        stale_cue = (
+            'FILE "01 - Opening.wav" WAVE\n'
+            "  TRACK 01 AUDIO\n"
+            "    INDEX 01 00:00:00\n"
+            'FILE "02 - Ending.wav" WAVE\n'
+            "  TRACK 02 AUDIO\n"
+            "    INDEX 01 00:00:00\n"
+        )
+        # 1. Valid stale multi-file EAC .cue: both .wav files missing, exact 1:1 sibling .flac files exist.
+        (self.root / "StaleEAC").mkdir()
+        (self.root / "StaleEAC/01 - Opening.flac").write_bytes(b"f1")
+        (self.root / "StaleEAC/02 - Ending.flac").write_bytes(b"f2")
+        (self.root / "StaleEAC/album.cue").write_text(stale_cue, encoding="utf-8")
+
+        # Direct check-cue is NOT weakened: it still reports CUE_MISSING_SOURCE.
+        cue_check = guard.check_cue(self.root, "StaleEAC/album.cue")
+        self.assertFalse(cue_check["ok"])
+        self.assertEqual([i["code"] for i in cue_check["issues"]], ["CUE_MISSING_SOURCE", "CUE_MISSING_SOURCE"])
+
+        # 2. Missing one sibling .flac -> still blocked!
+        (self.root / "MissingOneFlac").mkdir()
+        (self.root / "MissingOneFlac/01 - Opening.flac").write_bytes(b"f1")
+        (self.root / "MissingOneFlac/album.cue").write_text(stale_cue, encoding="utf-8")
+
+        # 3. Half-converted (01.wav still present alongside 01.flac, 02.wav missing) -> still blocked!
+        (self.root / "HalfConverted").mkdir()
+        (self.root / "HalfConverted/01 - Opening.wav").write_bytes(b"w1")
+        (self.root / "HalfConverted/01 - Opening.flac").write_bytes(b"f1")
+        (self.root / "HalfConverted/02 - Ending.flac").write_bytes(b"f2")
+        (self.root / "HalfConverted/album.cue").write_text(stale_cue, encoding="utf-8")
+
+        # 4. Single-file disc image missing .wav (even with sibling .flac) -> still blocked!
+        (self.root / "SingleImage").mkdir()
+        (self.root / "SingleImage/disc.flac").write_bytes(b"img")
+        (self.root / "SingleImage/disc.cue").write_text(
+            'FILE "disc.wav" WAVE\n'
+            "  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n"
+            "  TRACK 02 AUDIO\n    INDEX 01 01:00:00\n",
+            encoding="utf-8",
+        )
+
+        # 5. Multi-file CUE with path escape -> still blocked!
+        (self.root / "EscapeCue").mkdir()
+        (self.root / "EscapeCue/01.flac").write_bytes(b"f1")
+        (self.root / "EscapeCue/02.flac").write_bytes(b"f2")
+        (self.root / "EscapeCue/bad.cue").write_text(
+            'FILE "../01.wav" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n'
+            'FILE "02.wav" WAVE\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n',
+            encoding="utf-8",
+        )
+
+        part = guard.partition(self.root, run_id="run-stale")
+        by_root = {u["unit_root"]: u for u in part["units"]}
+
+        self.assertTrue(by_root["StaleEAC"]["parallel_safe"])
+        self.assertEqual(by_root["StaleEAC"]["blockers"], [])
+        self.assertEqual(by_root["StaleEAC"]["stale_sidecar_cues"], ["StaleEAC/album.cue"])
+
+        for blocked in ("MissingOneFlac", "HalfConverted", "SingleImage", "EscapeCue"):
+            self.assertFalse(by_root[blocked]["parallel_safe"], f"{blocked} should stay blocked")
+            self.assertEqual(by_root[blocked]["stale_sidecar_cues"], [])
+            self.assertTrue(by_root[blocked]["blockers"])
+
 
 if __name__ == "__main__":
     unittest.main()

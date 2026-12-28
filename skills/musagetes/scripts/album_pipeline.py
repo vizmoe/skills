@@ -53,9 +53,11 @@ ZERO_MD5 = "0" * 32
 _FLAG_ROOT = "--root <abs-dir>"
 _FLAG_RUN_ID = "--run-id <id>"
 _FLAG_PARTITION = "--partition <file.json|->"
+_FLAG_ALBUM_ID = "[--album-id <id> ...]"
 _FLAG_STATE_DIR = "[--state-dir <rel>]"
 _FLAG_COMPACT = "[--compact]"
 _FLAG_OUTPUT = "[--output <file>]"
+_MB_RELEASE_SEARCH_URL = "https://musicbrainz.org/ws/2/release/?"
 _HEX64 = "<64-hex>"
 
 _MODULE_CACHE: dict[str, Any] = {}
@@ -63,15 +65,15 @@ _MODULE_CACHE: dict[str, Any] = {}
 
 PIPELINE_SCHEMAS: dict[str, dict] = {
     "prepare-audio": {
-        "flags": [_FLAG_ROOT, _FLAG_RUN_ID, _FLAG_PARTITION, "[--album-id <id> ...]", "[--jobs N]", _FLAG_STATE_DIR, _FLAG_COMPACT, _FLAG_OUTPUT],
+        "flags": [_FLAG_ROOT, _FLAG_RUN_ID, _FLAG_PARTITION, _FLAG_ALBUM_ID, "[--jobs N]", _FLAG_STATE_DIR, _FLAG_COMPACT, _FLAG_OUTPUT],
         "notes": "Pre-transcodes independent FLAC/lossless tracks and splits valid CUE disc images into per-album staging/ using a bounded worker pool, streaming one source PCM SHA-256 per track (zero .pcm temp files).",
     },
     "prefetch-online": {
-        "flags": [_FLAG_ROOT, _FLAG_RUN_ID, _FLAG_PARTITION, "[--album-id <id> ...]", "[--user-agent <ua>]", "[--max-mb-queries N]", "[--mb-batch-size N]", "[--countries jp,us]", "[--skip-host <host> ...]", "[--no-fetch-covers]", _FLAG_STATE_DIR, _FLAG_COMPACT, _FLAG_OUTPUT],
+        "flags": [_FLAG_ROOT, _FLAG_RUN_ID, _FLAG_PARTITION, _FLAG_ALBUM_ID, "[--user-agent <ua>]", "[--max-mb-queries N]", "[--mb-batch-size N]", "[--countries jp,us]", "[--skip-host <host> ...]", "[--no-fetch-covers]", _FLAG_STATE_DIR, _FLAG_COMPACT, _FLAG_OUTPUT],
         "notes": "Single-process throttled Apple/iTunes + batched MusicBrainz Lucene OR prefetch (default max-mb-queries=1, mb-batch-size=6) with Mora/CUE hint extraction, noisy title cleaning, run-wide 401/403 short-circuit, non-blocking defer, and optional high-res cover pre-download.",
     },
     "draft-plan": {
-        "flags": [_FLAG_ROOT, _FLAG_RUN_ID, _FLAG_PARTITION, "[--album-id <id> ...]", _FLAG_STATE_DIR, _FLAG_COMPACT, _FLAG_OUTPUT],
+        "flags": [_FLAG_ROOT, _FLAG_RUN_ID, _FLAG_PARTITION, _FLAG_ALBUM_ID, _FLAG_STATE_DIR, _FLAG_COMPACT, _FLAG_OUTPUT],
         "notes": "Deterministically generates per-album evidence/draft_plan.json (whitelist-filtered tags, alias mapping, Mora/CUE ISRC extraction, pre-hashed sidecars) and compact evidence/worker_brief.json (pre-run check_tags issues, cover matrix, Apple/MB digest, exact stage-album command).",
     },
     "stage-album": {
@@ -92,7 +94,7 @@ PIPELINE_SCHEMAS: dict[str, dict] = {
         "notes": "One-shot tag/cover write (enforcing FLAC 16 MiB picture limit & STREAMINFO MD5 invariance), check-tags, check-readback, render-paths, check-paths, check-sidecars, monotonic immutable events, and worker_handoff.json.",
     },
     "publish-batch": {
-        "flags": [_FLAG_ROOT, _FLAG_RUN_ID, _FLAG_PARTITION, "[--album-id <id> ...]", "[--jobs N]", "[--original-policy delete-after-verification|preserve]", "[--confirm-publish]", _FLAG_STATE_DIR, _FLAG_COMPACT, _FLAG_OUTPUT],
+        "flags": [_FLAG_ROOT, _FLAG_RUN_ID, _FLAG_PARTITION, _FLAG_ALBUM_ID, "[--jobs N]", "[--original-policy delete-after-verification|preserve]", "[--confirm-publish]", _FLAG_STATE_DIR, _FLAG_COMPACT, _FLAG_OUTPUT],
         "notes": "Dry-run cross-album preflight by default; with explicit --confirm-publish, executes atomic refuse-to-overwrite publish, post-publish check-readback & multi-core PCM/byte verification, 5-stage cleanup-audit, conditional sidecar cleanup, empty-dir rmdir, COMMITTED/FINALIZED events, merged report-audit --report-md, staging-audit, and history verification.",
     },
     "schema": {"flags": ["[command]"]},
@@ -764,22 +766,37 @@ def _parse_cue_metadata_hints(cue_text: str) -> tuple[str | None, dict[int, str]
     return catalog, track_isrcs
 
 
-def _extract_cue_hints(root: Path | None, inspected: dict) -> tuple[set[str], dict[int, str]]:
+def _merge_single_cue_hints(
+    root: Path,
+    cue: dict,
+    upcs: set[str],
+    cue_isrcs: dict[int, str],
+    isrcs_by_source: dict[str, dict[str, str]],
+) -> None:
+    rel = cue.get("cue")
+    if not rel:
+        return
+    with contextlib.suppress(OSError, ValueError):
+        cue_text, _ = guard._decode_cue_text(guard.source_path(root, rel).read_bytes())
+        catalog, track_isrcs = _parse_cue_metadata_hints(cue_text)
+        if catalog:
+            upcs.add(catalog)
+        for k, v in track_isrcs.items():
+            cue_isrcs.setdefault(k, v)
+        files = cue.get("files") or []
+        if len(files) == 1 and files[0].get("resolved") and track_isrcs:
+            isrcs_by_source[files[0]["resolved"]] = {str(k): v for k, v in sorted(track_isrcs.items())}
+
+
+def _extract_cue_hints(root: Path | None, inspected: dict) -> tuple[set[str], dict[int, str], dict[str, dict[str, str]]]:
     upcs: set[str] = set()
     cue_isrcs: dict[int, str] = {}
+    isrcs_by_source: dict[str, dict[str, str]] = {}
     if root is None:
-        return upcs, cue_isrcs
+        return upcs, cue_isrcs, isrcs_by_source
     for cue in inspected.get("cues") or []:
-        rel = cue.get("cue")
-        if not rel:
-            continue
-        with contextlib.suppress(OSError, ValueError):
-            cue_text, _ = guard._decode_cue_text(guard.source_path(root, rel).read_bytes())
-            catalog, track_isrcs = _parse_cue_metadata_hints(cue_text)
-            if catalog:
-                upcs.add(catalog)
-            cue_isrcs.update(track_isrcs)
-    return upcs, cue_isrcs
+        _merge_single_cue_hints(root, cue, upcs, cue_isrcs, isrcs_by_source)
+    return upcs, cue_isrcs, isrcs_by_source
 
 
 def _nonempty_tag_values(tags: dict[str, list[str]], keys: tuple[str, ...]) -> list[str]:
@@ -836,7 +853,7 @@ def _extract_album_hints(
     }
     for item in audios:
         _collect_track_hints(item, buckets)
-    cue_upcs, cue_isrcs = _extract_cue_hints(root, inspected)
+    cue_upcs, cue_isrcs, cue_isrcs_by_source = _extract_cue_hints(root, inspected)
     buckets["upcs"].update(cue_upcs)
     if not buckets["isrcs"] and cue_isrcs:
         buckets["isrcs"].extend(cue_isrcs[k] for k in sorted(cue_isrcs))
@@ -852,6 +869,7 @@ def _extract_album_hints(
         "catalognumber": _first_sorted(buckets["catnos"]),
         "first_isrc": buckets["isrcs"][0] if buckets["isrcs"] else None,
         "cue_isrcs": {str(k): v for k, v in sorted(cue_isrcs.items())},
+        "cue_isrcs_by_source": cue_isrcs_by_source,
         "album": raw_album,
         "search_album": _clean_search_title(raw_album),
         "albumartist": albumartist,
@@ -962,7 +980,7 @@ def _throttled_get(ctx: _FetchContext, url: str, http_dir: Path, label: str, *, 
     return _record_http_artifact(ctx.root, http_dir, label, url, status, err, body)
 
 
-def _ledger_attempts(query: str, resp: dict, result_count: int | None) -> list[dict]:
+def _ledger_attempts(query: str, resp: dict, result_count: int | None, *, pages_complete: bool = True) -> list[dict]:
     if resp.get("skipped") or resp.get("deferred"):
         return []
     status = resp.get("http_status")
@@ -977,7 +995,7 @@ def _ledger_attempts(query: str, resp: dict, result_count: int | None) -> list[d
         "http_status": status,
         "transport_error": None if status is not None else err,
         "result_count": result_count if ok_200 else None,
-        "pages_complete": True if ok_200 else None,
+        "pages_complete": pages_complete if ok_200 else None,
     }]
 
 
@@ -1121,12 +1139,12 @@ def _build_mb_release_clause(hints: dict) -> str:
 def _build_mb_query(hints: dict) -> tuple[str, str, str]:
     if hints["upc"] or hints["catalognumber"]:
         q = _build_mb_release_clause(hints)
-        return "musicbrainz-release", q, "https://musicbrainz.org/ws/2/release/?" + urllib.parse.urlencode({"query": q, "fmt": "json", "limit": 10})
+        return "musicbrainz-release", q, _MB_RELEASE_SEARCH_URL + urllib.parse.urlencode({"query": q, "fmt": "json", "limit": 10})
     if hints["first_isrc"]:
         q = f"isrc:{hints['first_isrc']}"
         return "musicbrainz-recording", q, "https://musicbrainz.org/ws/2/recording/?" + urllib.parse.urlencode({"query": q, "fmt": "json", "limit": 10})
     q = _build_mb_release_clause(hints)
-    return "musicbrainz-release", q, "https://musicbrainz.org/ws/2/release/?" + urllib.parse.urlencode({"query": q, "fmt": "json", "limit": 10})
+    return "musicbrainz-release", q, _MB_RELEASE_SEARCH_URL + urllib.parse.urlencode({"query": q, "fmt": "json", "limit": 10})
 
 
 def _extract_mb_releases(source_type: str, data: dict | None) -> list[dict]:
@@ -1198,7 +1216,11 @@ def _mb_release_matches_title_artist(hints: dict, rel: dict) -> bool:
     want_aa = hints["albumartist"].strip().lower()
     if not want_aa:
         return True
-    credit_text = " ".join((ac.get("name") or "") for ac in (rel.get("artist-credit") or [])).lower()
+    credit_parts = [
+        f"{ac.get('name') or ''} {(ac.get('artist') or {}).get('name') or ''}"
+        for ac in (rel.get("artist-credit") or [])
+    ]
+    credit_text = " ".join(credit_parts).lower()
     return want_aa in credit_text or any(tok in credit_text for tok in want_aa.split() if len(tok) >= 3)
 
 
@@ -1237,6 +1259,23 @@ def _prefetch_mb_album(ctx: _FetchContext, hints: dict, http_dir: Path, max_mb_q
     return routes + extra_routes, mb_cands, caa_cands
 
 
+def _resolve_mb_batch_item(
+    ctx: _FetchContext,
+    item: dict,
+    batch_meta: dict[str, Any],
+    max_mb_queries: int,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    hints, paths = item["hints"], item["paths"]
+    all_rels = batch_meta["all_rels"]
+    matched = [r for r in all_rels if _match_batch_mb_release(hints, r)] if all_rels is not None else None
+    if matched is not None:
+        _atomic_write_json(paths.http_dir / "mb_batch_search.json", {"query": batch_meta["query"], "matched_releases": matched}, root=ctx.root)
+    attempts = _ledger_attempts(batch_meta["query"], batch_meta["resp"], None if matched is None else len(matched), pages_complete=batch_meta["pages_complete"])
+    routes = [{"id": "mb-primary", "source": "musicbrainz-release", "required": True, "attempts": attempts}]
+    extra_routes, mb_cands, caa_cands = _resolve_mb_album_candidates(ctx, hints, paths.http_dir, matched, max_mb_queries)
+    return routes + extra_routes, mb_cands, caa_cands
+
+
 def _prefetch_mb_batch(
     ctx: _FetchContext,
     batch_items: list[dict],
@@ -1245,19 +1284,18 @@ def _prefetch_mb_batch(
     max_mb_queries: int,
 ) -> dict[str, tuple[list[dict], list[dict], list[dict]]]:
     query = " OR ".join(f"({_build_mb_release_clause(item['hints'])})" for item in batch_items)
-    url = "https://musicbrainz.org/ws/2/release/?" + urllib.parse.urlencode({"query": query, "fmt": "json", "limit": 100})
+    url = _MB_RELEASE_SEARCH_URL + urllib.parse.urlencode({"query": query, "fmt": "json", "limit": 100})
     resp = _throttled_get(ctx, url, batch_http_dir, f"mb_batch_{batch_index:02d}")
-    all_rels = _extract_mb_releases("musicbrainz-release", resp.get("data")) if resp.get("http_status") == 200 else None
-    results: dict[str, tuple[list[dict], list[dict], list[dict]]] = {}
-    for item in batch_items:
-        aid, hints, paths = item["album_id"], item["hints"], item["paths"]
-        matched = [r for r in all_rels if _match_batch_mb_release(hints, r)] if all_rels is not None else None
-        if matched is not None:
-            _atomic_write_json(paths.http_dir / "mb_batch_search.json", {"query": query, "matched_releases": matched}, root=ctx.root)
-        routes = [{"id": "mb-primary", "source": "musicbrainz-release", "required": True, "attempts": _ledger_attempts(query, resp, None if matched is None else len(matched))}]
-        extra_routes, mb_cands, caa_cands = _resolve_mb_album_candidates(ctx, hints, paths.http_dir, matched, max_mb_queries)
-        results[aid] = (routes + extra_routes, mb_cands, caa_cands)
-    return results
+    resp_data = resp.get("data") if isinstance(resp.get("data"), dict) else None
+    all_rels = _extract_mb_releases("musicbrainz-release", resp_data) if resp.get("http_status") == 200 else None
+    total_count = resp_data.get("count") if resp_data else None
+    batch_meta = {
+        "query": query,
+        "resp": resp,
+        "all_rels": all_rels,
+        "pages_complete": not (isinstance(total_count, int) and total_count > 100),
+    }
+    return {item["album_id"]: _resolve_mb_batch_item(ctx, item, batch_meta, max_mb_queries) for item in batch_items}
 
 
 def _download_single_cover_url(ctx: _FetchContext, url: str, out_stem: Path, max_raw: int) -> dict | None:
@@ -1280,7 +1318,8 @@ def _download_single_cover_url(ctx: _FetchContext, url: str, out_stem: Path, max
     except rules.RuleError:
         out_path.unlink(missing_ok=True)
         return None
-    if not info.get("ok"):
+    fmt = (info.get("format") or "").upper()
+    if not info.get("ok") or fmt not in ("JPEG", "JPG", "PNG"):
         out_path.unlink(missing_ok=True)
         return None
     return {

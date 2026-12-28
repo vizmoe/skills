@@ -1504,6 +1504,92 @@ class DraftPlanAndPublishBatchTests(unittest.TestCase):
                 self.pub_mod._compute_track_equivalence(self.root, tr)
             self.assertEqual(c_pm.exception.issue["code"], "PACKET_MISMATCH")
 
+    def test_review_regressions_webp_cover_multidisc_isrc_uppercase_sha_symlink_rmdir_and_handoff(self):
+        # 1. Downloaded WebP cover is rejected by _download_single_cover_url (not saved as .jpg for stage-album to reject).
+        webp_bytes = _make_image("WEBP", 300, 300)
+        ctx = pipeline._FetchContext(
+            root=self.root, throttle_mod=None, throttle_state=self.root / "t.json",
+            user_agent="Musagetes/test", skip_hosts=set(), blocked_hosts=set(),
+            http_opener=lambda req, timeout: (200, {}, webp_bytes), sleep_fn=lambda _: None,
+        )
+        out_stem = self.root / ".musagetes/runs/run-rev/albums/alb-1/evidence/caa_cover"
+        self.assertIsNone(pipeline._download_single_cover_url(ctx, "https://caa.test/front.webp", out_stem, 16_000_000))
+        self.assertFalse(out_stem.with_suffix(".jpg").exists())
+        self.assertFalse(out_stem.with_suffix(".png").exists())
+
+        # 2. Multi-disc CUE ISRCs stay isolated per disc (Disc 2 does not overwrite Disc 1 in draft-plan!).
+        (self.root / "MultiCue/CD1").mkdir(parents=True)
+        (self.root / "MultiCue/CD2").mkdir(parents=True)
+        (self.root / "MultiCue/CD1/disc1.flac").write_bytes(_make_minimal_flac({"ALBUM": ["Two Disc OST"], "ARTIST": ["麻枝准"]}))
+        (self.root / "MultiCue/CD2/disc2.flac").write_bytes(_make_minimal_flac({"ALBUM": ["Two Disc OST"], "ARTIST": ["麻枝准"]}))
+        (self.root / "MultiCue/CD1/disc1.cue").write_text(
+            'FILE "disc1.flac" WAVE\n  TRACK 01 AUDIO\n    ISRC JP0100000001\n    INDEX 01 00:00:00\n', encoding="utf-8",
+        )
+        (self.root / "MultiCue/CD2/disc2.cue").write_text(
+            'FILE "disc2.flac" WAVE\n  TRACK 01 AUDIO\n    ISRC JP0200000001\n    INDEX 01 00:00:00\n', encoding="utf-8",
+        )
+        part_md = guard.partition(self.root, run_id="run-md")
+        unit_md = next(u for u in part_md["units"] if u["unit_root"] == "MultiCue")
+        aid_md = unit_md["album_id"]
+        paths_md = pipeline._album_paths(self.root, "run-md", aid_md)
+        paths_md.evidence_dir.mkdir(parents=True, exist_ok=True)
+        (paths_md.evidence_dir / "audio_prep.json").write_text(json.dumps({
+            "split_from_images": True,
+            "cue_images": [
+                {"ok": True, "disc_number": 1, "source": "MultiCue/CD1/disc1.flac", "source_sha256": "1" * 64, "tracks": [{"track_number": 1, "source": "MultiCue/CD1/disc1.flac", "staged": f".musagetes/runs/run-md/albums/{aid_md}/staging/0101.flac"}]},
+                {"ok": True, "disc_number": 2, "source": "MultiCue/CD2/disc2.flac", "source_sha256": "2" * 64, "tracks": [{"track_number": 1, "source": "MultiCue/CD2/disc2.flac", "staged": f".musagetes/runs/run-md/albums/{aid_md}/staging/0201.flac"}]},
+            ],
+            "tracks": [],
+        }), encoding="utf-8")
+        drafts_md = self.pub_mod.draft_plan(self.root, "run-md", part_md, album_ids=[aid_md])
+        draft_md = json.loads((self.root / drafts_md["albums"][0]["draft_plan_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(draft_md["tracks"][0]["tags"]["ISRC"], ["JP0100000001"])
+        self.assertEqual(draft_md["tracks"][1]["tags"]["ISRC"], ["JP0200000001"])
+
+        # 3. Symlinked ancestor in _rmdir_empty_tree is rejected without touching external directory!
+        with tempfile.TemporaryDirectory() as external_dir:
+            ext_sub = Path(external_dir).resolve() / "EmptyChild"
+            ext_sub.mkdir()
+            (self.root / "SymParent").symlink_to(Path(external_dir).resolve())
+            with self.assertRaises(guard.GuardError) as c_sym:
+                self.pub_mod._rmdir_empty_tree(self.root, "SymParent/EmptyChild")
+            self.assertEqual(c_sym.exception.issue["code"], "SYMLINK")
+            self.assertTrue(ext_sub.is_dir())
+            (self.root / "SymParent").unlink()
+
+        # 4. Uppercase hex SHA-256 in sidecars & preserved_in_place_files normalizes cleanly during publish-batch.
+        shutil.rmtree(self.root / ".musagetes")
+        (self.root / "UpperAlb").mkdir()
+        (self.root / "UpperAlb/01.flac").write_bytes(_make_minimal_flac())
+        part_u = guard.partition(self.root, run_id="run-up")
+        aid_u = next(u["album_id"] for u in part_u["units"] if u["unit_root"] == "UpperAlb")
+        self._stage_ready_album(
+            run_id="run-up", album_id=aid_u, folder="UpperAlb", album_title="Uppercase SHA", count=1,
+            sidecars=[("rip.log", b"log", "clean")], preserved=[("keep.txt", b"keep")],
+        )
+        # Rewrite sidecar_plan.json and worker_handoff.json with UPPERCASE hex digests (allowed by check-sidecars & stage-album).
+        ev_u = self.root / f".musagetes/runs/run-up/albums/{aid_u}/evidence"
+        sc_p = ev_u / "sidecar_plan.json"
+        sc_d = json.loads(sc_p.read_text(encoding="utf-8"))
+        sc_d["entries"][0]["sha256"] = sc_d["entries"][0]["sha256"].upper()
+        sc_p.write_text(json.dumps(sc_d), encoding="utf-8")
+        ho_p = ev_u / "worker_handoff.json"
+        ho_d = json.loads(ho_p.read_text(encoding="utf-8"))
+        ho_d["preserved_in_place_files"][0]["sha256"] = ho_d["preserved_in_place_files"][0]["sha256"].upper()
+        ho_p.write_text(json.dumps(ho_d), encoding="utf-8")
+        with (
+            mock.patch.object(pipeline, "_verify_flac_integrity", return_value=None),
+            mock.patch.object(pipeline, "_stream_pcm_sha256", return_value=(f"{1:064x}", 2048, "ffmpeg ...")),
+        ):
+            pub_u = self.pub_mod.publish_batch(self.root, "run-up", part_u, options=self.pub_mod.PublishOptions(album_ids=[aid_u], confirm_publish=True, jobs=1))
+        self.assertTrue(pub_u["ok"], pub_u)
+
+        # 5. Mismatched original_audio_files raises structured GuardError("INVALID_HANDOFF"), not raw KeyError.
+        bad_ho = {"album_id": "a", "split_from_images": True, "tracks": [{"source": "A/1.flac"}], "original_audio_files": [{"path": "A/missing.flac", "sha256": "0" * 64}]}
+        with self.assertRaises(guard.GuardError) as c_ih:
+            self.pub_mod._verify_split_image_equivalence(self.root, bad_ho, paths_md)
+        self.assertEqual(c_ih.exception.issue["code"], "INVALID_HANDOFF")
+
 
 if __name__ == "__main__":
     unittest.main()

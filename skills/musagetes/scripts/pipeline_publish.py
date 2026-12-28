@@ -14,7 +14,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
+import tempfile
 from typing import Any
 
 sys.dont_write_bytecode = True
@@ -22,6 +24,8 @@ sys.dont_write_bytecode = True
 import album_pipeline as ap
 import library_guard as guard
 import music_rules as rules
+
+_POLICY_DELETE = "delete-after-verification"
 
 ISO_COUNTRY_NAMES: dict[str, str] = {
     "JP": "Japan",
@@ -144,6 +148,13 @@ def _clean_track_tags(
     return dict(sorted(cleaned.items()))
 
 
+def _disc_cue_isrcs(tag_ctx: dict[str, Any], source_rel: str, disc_total: int) -> dict[str, str]:
+    per_source = (tag_ctx.get("cue_isrcs_by_source") or {}).get(source_rel)
+    if per_source is not None:
+        return per_source
+    return tag_ctx["cue_isrcs"] if disc_total == 1 else {}
+
+
 def _draft_split_tracks(
     audio_by_path: dict[str, dict],
     cue_images: list[dict],
@@ -155,11 +166,12 @@ def _draft_split_tracks(
         ci_tracks = ci.get("tracks") or []
         disc_num = int(ci.get("disc_number") or 1)
         raw_tags = (audio_by_path.get(ci["source"]) or {}).get("tags") or {}
+        disc_ctx = {**tag_ctx, "cue_isrcs": _disc_cue_isrcs(tag_ctx, ci["source"], disc_total)}
         for tr in ci_tracks:
             idx = int(tr.get("track_number") or 1)
             tags = _clean_track_tags(
                 raw_tags, track_idx=idx, total_tracks=len(ci_tracks),
-                disc_num=disc_num, disc_total=disc_total, ctx=tag_ctx,
+                disc_num=disc_num, disc_total=disc_total, ctx=disc_ctx,
             )
             draft_tracks.append({"source": tr["source"], "staged": tr["staged"], "kind": "album", "tags": tags, "omissions": {}})
     orig_audio = [
@@ -257,7 +269,8 @@ def _build_worker_brief(
         "musicbrainz_candidates": (prefetch or {}).get("musicbrainz_candidates") or [],
         "stage_command": (
             f"python3 <skill-directory>/scripts/album_pipeline.py stage-album "
-            f"--root {root} --run-id {run_id} --album-id {aid} --plan {root / plan_target}"
+            f"--root {shlex.quote(str(root))} --run-id {shlex.quote(run_id)} "
+            f"--album-id {shlex.quote(aid)} --plan {shlex.quote(str(root / plan_target))}"
         ),
     }
 
@@ -281,6 +294,7 @@ def _draft_single_unit(
         "allowed": policy_ctx["allowed"],
         "aliases": policy_ctx["aliases"],
         "cue_isrcs": hints.get("cue_isrcs") or {},
+        "cue_isrcs_by_source": hints.get("cue_isrcs_by_source") or {},
         "defaults": _album_prefetch_defaults(prefetch, hints),
     }
     draft_tracks, orig_audio, split_from_images = _draft_tracks_from_prep(inspected, prep, unit, tag_ctx)
@@ -361,9 +375,22 @@ def draft_plan(
 class PublishOptions:
     album_ids: list[str] | None = None
     jobs: int | None = None
-    original_policy: str = "delete-after-verification"
+    original_policy: str = _POLICY_DELETE
     confirm_publish: bool = False
     state_dirs: list[str] | None = None
+
+
+def _atomic_write_text(path: Path, text: str, *, root: Path | None = None) -> None:
+    ap._ensure_safe_target(path, root=root)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def _plan_binding(entry: dict) -> str:
@@ -378,11 +405,11 @@ def _atomic_move_no_clobber(root: Path, src: Path, dst: Path) -> None:
 
 
 def _rmdir_empty_tree(root: Path, rel_root: str) -> list[str]:
-    target = root.joinpath(*guard.parts(rel_root))
-    if not target.exists() or target.is_symlink() or not target.is_dir():
+    target = ap._ensure_safe_dir(root, guard.parts(rel_root), create=False)
+    if not target.exists() or not target.is_dir():
         return []
     removed: list[str] = []
-    for dirpath, _, _ in os.walk(target, topdown=False):
+    for dirpath, _, _ in os.walk(target, topdown=False, followlinks=False):
         d = Path(dirpath)
         if d == root or d.is_symlink():
             continue
@@ -462,7 +489,9 @@ def _verify_split_image_equivalence(root: Path, ho: dict, paths: ap.AlbumRunPath
         by_src.setdefault(tr["source"], []).append(tr)
     entries: list[dict] = []
     for idx, oa in enumerate(_resolved_original_audio_files(ho), 1):
-        disc_tracks = by_src[oa["path"]]
+        disc_tracks = by_src.get(oa["path"])
+        if not disc_tracks:
+            raise guard.GuardError("INVALID_HANDOFF", oa["path"], "original_audio_files path not found in handoff tracks.")
         out_paths = [root.joinpath(*guard.parts(t["target"])) for t in disc_tracks]
         for p in out_paths:
             ap._verify_flac_integrity(p)
@@ -571,9 +600,14 @@ def _append_audio_report_entries(
         buckets["files"].append({"id": fid, "group": aid, "path": tr["target"], "sha256": tr["staged_sha256"], "kind": "audio", "match_status": ms})
         buckets["publications"].append({"file_id": fid, "sequence": 1, "status": "published", "outputs": [fid], "evidence": ev_commit_rel})
     if ho.get("split_from_images"):
-        sources = [(oa["path"], oa["sha256"], pub_by_src[oa["path"]]) for oa in _resolved_original_audio_files(ho)]
+        sources = []
+        for oa in _resolved_original_audio_files(ho):
+            outs = pub_by_src.get(oa["path"])
+            if not outs:
+                raise guard.GuardError("INVALID_HANDOFF", oa["path"], "original_audio_files path not found in handoff tracks.")
+            sources.append((oa["path"], oa["sha256"].lower(), outs))
     else:
-        sources = [(tr["source"], tr["source_sha256"], [out_id]) for tr, out_id in zip(ho["tracks"], pub_ids)]
+        sources = [(tr["source"], tr["source_sha256"].lower(), [out_id]) for tr, out_id in zip(ho["tracks"], pub_ids)]
     for idx, (src_path, src_sha, outs) in enumerate(sources, 1):
         sfid = f"{aid}-src-{idx:02d}"
         buckets["files"].append({"id": sfid, "group": aid, "path": src_path, "sha256": src_sha, "kind": "audio", "match_status": ms})
@@ -594,14 +628,14 @@ def _append_non_audio_report_entries(
     for sc_idx, sc in enumerate(item["sidecars"], 1):
         sfid = f"{aid}-sc-{sc_idx:02d}"
         is_cue = sc["path"].lower().endswith(".cue")
-        buckets["files"].append({"id": sfid, "group": aid, "path": sc["path"], "sha256": sc["sha256"], "kind": "cue" if is_cue else "evidence", "match_status": None})
+        buckets["files"].append({"id": sfid, "group": aid, "path": sc["path"], "sha256": sc["sha256"].lower(), "kind": "cue" if is_cue else "evidence", "match_status": None})
         sc_status = "preserved" if (original_policy == "preserve" or sc["action"] != "clean") else ("removed" if stage == "final" else "pending")
         buckets["cleanups"].append({"file_id": sfid, "sequence": 1, "status": sc_status, "outputs": pub_ids, "evidence": f"{ev_rel}/sidecar_plan.json"})
         if is_cue:
             buckets["cues"].append({"file_id": sfid, "sequence": 1, "status": "resolved", "evidence": f"{ev_rel}/sidecar_plan.json"})
     for po_idx, po in enumerate(ho.get("preserved_in_place_files") or [], 1):
         pfid = f"{aid}-keep-{po_idx:02d}"
-        buckets["files"].append({"id": pfid, "group": aid, "path": po["path"], "sha256": po["sha256"], "kind": "evidence", "match_status": None})
+        buckets["files"].append({"id": pfid, "group": aid, "path": po["path"], "sha256": po["sha256"].lower(), "kind": "evidence", "match_status": None})
         buckets["cleanups"].append({"file_id": pfid, "sequence": 1, "status": "preserved", "outputs": pub_ids, "evidence": f"{ev_rel}/worker_handoff.json"})
 
 
@@ -635,7 +669,7 @@ def _run_five_stage_cleanup(
             entry["stage"] = stage_name
             if stage_name in ("audited", "remove-intent", "removed"):
                 entry["audit"] = {"binding": _plan_binding(entry), **audit_refs}
-        manifest = {"schema_version": 1, "original_policy": "delete-after-verification", "originals": [], "entries": cleanup_entries}
+        manifest = {"schema_version": 1, "original_policy": _POLICY_DELETE, "originals": [], "entries": cleanup_entries}
         ap._atomic_write_json(manifest_path, manifest, root=root)
         res = cleanup_mod.audit(root, manifest, state_dirs)
         if not res["ok"] or any(r["action"] != expected_action for r in res["entries"]):
@@ -644,7 +678,7 @@ def _run_five_stage_cleanup(
 
     step("prepared", "QUARANTINE")
     for entry in cleanup_entries:
-        _atomic_move_no_clobber(root, root.joinpath(*guard.parts(entry["source"]["path"])), root.joinpath(*guard.parts(entry["quarantine"])))
+        _atomic_move_no_clobber(root, guard.source_path(root, entry["source"]["path"]), root.joinpath(*guard.parts(entry["quarantine"])))
     step("quarantined", "RECONCILE")
     step("audited", "RECORD_REMOVE_INTENT")
     step("remove-intent", "REMOVE_QUARANTINE")
@@ -671,7 +705,7 @@ def _process_album_sidecars(
     state_dirs: list[str] | None,
 ) -> tuple[list[str], list[dict], int]:
     paths, sidecars = item["paths"], item["sidecars"]
-    if sidecars and original_policy == "delete-after-verification":
+    if sidecars and original_policy == _POLICY_DELETE:
         sc_plan = ap._read_regular_json_inside_root(root, paths.evidence_dir / "sidecar_plan.json")
         sc_res = guard.check_sidecars(root, sc_plan, state_dirs)
         if not sc_res["ok"]:
@@ -681,23 +715,24 @@ def _process_album_sidecars(
     cleaned_count = 0
     for sc in sidecars:
         sp = guard.source_path(root, sc["path"])
-        if guard.fingerprint(sp) != sc["sha256"]:
+        sc_sha = sc["sha256"].lower()
+        if guard.fingerprint(sp) != sc_sha:
             raise guard.GuardError("SIDECAR_HASH_MISMATCH", sc["path"], "Sidecar SHA-256 changed before cleanup.")
-        if original_policy == "delete-after-verification" and sc["action"] == "clean":
+        if original_policy == _POLICY_DELETE and sc["action"] == "clean":
             sp.unlink()
             removed.append(sc["path"])
             cleaned_count += 1
         else:
-            preserved.append({"path": sc["path"], "sha256": sc["sha256"], "role": "source"})
+            preserved.append({"path": sc["path"], "sha256": sc_sha, "role": "source"})
     preserved.extend(_verify_preserved_in_place(root, item["handoff"]))
     return removed, preserved, cleaned_count
 
 
 def _collect_commit_expected(item: dict) -> list[dict]:
     ho = item["handoff"]
-    src_expected = {oa["path"]: oa["sha256"] for oa in _resolved_original_audio_files(ho)}
+    src_expected = {oa["path"]: oa["sha256"].lower() for oa in _resolved_original_audio_files(ho)}
     for sc in item["sidecars"]:
-        src_expected[sc["path"]] = sc["sha256"]
+        src_expected[sc["path"]] = sc["sha256"].lower()
     for po in ho.get("preserved_in_place_files") or []:
         src_expected[po["path"]] = po["sha256"].lower()
     return (
@@ -733,7 +768,7 @@ def _finalize_single_album(
 
     cleanup_manifest = None
     removed_paths = list(item["staged_removed"])
-    if opts.original_policy == "delete-after-verification":
+    if opts.original_policy == _POLICY_DELETE:
         audit_refs = {
             "snapshot": {"path": ev_commit_rel, "sha256": guard.fingerprint(root / ev_commit_rel)},
             "report": {"path": pre_out.relative_to(root).as_posix(), "sha256": guard.fingerprint(pre_out)},
@@ -744,8 +779,8 @@ def _finalize_single_album(
     sc_removed, preserved_expected, cleaned_sc = _process_album_sidecars(root, item, opts.original_policy, opts.state_dirs)
     removed_paths.extend(sc_removed)
     if opts.original_policy == "preserve":
-        preserved_expected.extend({"path": oa["path"], "sha256": oa["sha256"], "role": "source"} for oa in _resolved_original_audio_files(ho))
-    removed_dirs = _rmdir_empty_tree(root, item["unit"]["unit_root"]) if opts.original_policy == "delete-after-verification" else []
+        preserved_expected.extend({"path": oa["path"], "sha256": oa["sha256"].lower(), "role": "source"} for oa in _resolved_original_audio_files(ho))
+    removed_dirs = _rmdir_empty_tree(root, item["unit"]["unit_root"]) if opts.original_policy == _POLICY_DELETE else []
 
     expected_final = [{"path": tr["target"], "sha256": tr["staged_sha256"], "role": "output"} for tr in ho["tracks"]] + preserved_expected
     ev_final_rel = ap._write_immutable_event(
@@ -818,8 +853,7 @@ def _run_final_batch_audits(
     rep_json = run_dir / "evidence/final_report.json"
     rep_md = run_dir / "evidence/final_report.md"
     ap._atomic_write_json(rep_json, rep_res, root=root)
-    ap._ensure_safe_target(rep_md, root=root)
-    rep_md.write_text(mods["report"].format_markdown(rep_res), encoding="utf-8")
+    _atomic_write_text(rep_md, mods["report"].format_markdown(rep_res), root=root)
     sa_res = guard.staging_audit(root, opts.state_dirs)
     if not sa_res["ok"]:
         raise guard.GuardError("STAGING_AUDIT_FAILED", "", str(sa_res["issues"]))
@@ -843,7 +877,7 @@ def _run_final_batch_audits(
 
 def _validate_publish_options(run_id: str, opts: PublishOptions) -> int:
     ap._validate_opaque_id(run_id, "run_id")
-    if opts.original_policy not in ("delete-after-verification", "preserve"):
+    if opts.original_policy not in (_POLICY_DELETE, "preserve"):
         raise guard.GuardError("INVALID_ORIGINAL_POLICY", opts.original_policy, "original_policy must be delete-after-verification or preserve.")
     workers = opts.jobs if opts.jobs is not None else min(8, max(2, (os.cpu_count() or 4) - 2))
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:

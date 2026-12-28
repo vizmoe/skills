@@ -6,6 +6,7 @@ import { normalizeDate, normalizeIsbn } from "./normalize-fields.js";
 
 export const fields = [
   "title",
+  "title_sort",
   "creator",
   "contributor",
   "publisher",
@@ -204,12 +205,42 @@ function locateEpub(file: MetadataFile): Located[] {
   const counts = new Map<Field, number>();
   const found: Located[] = [];
   for (const node of children(file.metadata)) {
+    if (
+      node.namespaceURI === NS.opf &&
+      node.localName === "meta" &&
+      attr(node, "name") === "calibre:title_sort"
+    ) {
+      found.push({
+        key: nextFieldKey(counts, "title_sort"),
+        field: "title_sort",
+        node,
+      });
+      continue;
+    }
     if (node.namespaceURI !== NS.dc) continue;
     const field = node.localName as Field;
-    if (!fields.includes(field) || field === "imprint") continue;
+    if (
+      !fields.includes(field) ||
+      field === "imprint" ||
+      field === "title_sort"
+    )
+      continue;
     found.push({ key: nextFieldKey(counts, field), field, node });
   }
   return found;
+}
+
+/** True when a sort value matches the title verbatim or via standard English leading-article inversion. */
+export function isCanonicalTitleSort(
+  sortValue: string,
+  titleValue: string,
+): boolean {
+  const sort = sortValue.trim();
+  const title = titleValue.trim();
+  if (!sort || !title) return false;
+  if (sort === title) return true;
+  const article = /^(A|An|The)\s+(.+)$/i.exec(title);
+  return Boolean(article && sort === `${article[2]}, ${article[1]}`);
 }
 
 function locateCbz(file: MetadataFile): Located[] {
